@@ -1,5 +1,5 @@
 use std::io::{copy, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -124,8 +124,16 @@ pub fn relay_bidirectional(client: TcpStream, upstream: TcpStream) -> Result<(),
     let mut u_read = upstream.try_clone().map_err(|e| e.to_string())?;
     let mut u_write = upstream;
 
-    let t1 = thread::spawn(move || copy(&mut c_read, &mut u_write).map_err(|e| e.to_string()));
-    let t2 = thread::spawn(move || copy(&mut u_read, &mut c_write).map_err(|e| e.to_string()));
+    let t1 = thread::spawn(move || {
+        let result = copy(&mut c_read, &mut u_write).map_err(|e| e.to_string());
+        let _ = u_write.shutdown(Shutdown::Write);
+        result
+    });
+    let t2 = thread::spawn(move || {
+        let result = copy(&mut u_read, &mut c_write).map_err(|e| e.to_string());
+        let _ = c_write.shutdown(Shutdown::Write);
+        result
+    });
 
     let _ = t1
         .join()
@@ -333,5 +341,57 @@ fn wait_for_pending_and_continue(
                 return Ok(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::time::Duration;
+
+    /// The client half-closes while the upstream keeps its write half open, which is
+    /// what a keep-alive upstream does. Only a propagated EOF lets the upstream read
+    /// finish; without it the socket stays in `CLOSE-WAIT` and the relay thread lives
+    /// forever.
+    #[test]
+    fn relay_bidirectional_propagates_half_close_to_upstream() {
+        let client_listener = TcpListener::bind("127.0.0.1:0").expect("bind client listener");
+        let client_addr = client_listener.local_addr().expect("client addr");
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").expect("bind upstream listener");
+        let upstream_addr = upstream_listener.local_addr().expect("upstream addr");
+
+        let relay = std::thread::spawn(move || {
+            let (client, _) = client_listener.accept().expect("accept client");
+            let (upstream, _) = upstream_listener.accept().expect("accept upstream");
+            relay_bidirectional(client, upstream)
+        });
+
+        let mut upstream = TcpStream::connect(upstream_addr).expect("connect upstream");
+        upstream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set upstream read timeout");
+
+        let mut client = TcpStream::connect(client_addr).expect("connect client");
+        client.write_all(b"ping").expect("write client payload");
+        client
+            .shutdown(Shutdown::Write)
+            .expect("shutdown client write");
+
+        let mut received = Vec::new();
+        upstream
+            .read_to_end(&mut received)
+            .expect("upstream must observe EOF after the client half-closes");
+        assert_eq!(received, b"ping");
+
+        upstream
+            .shutdown(Shutdown::Write)
+            .expect("shutdown upstream write");
+
+        relay
+            .join()
+            .expect("join relay thread")
+            .expect("relay half-close");
     }
 }

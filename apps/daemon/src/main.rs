@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{copy, BufRead, BufReader, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -157,8 +157,16 @@ fn relay_bidirectional(client: TcpStream, upstream: TcpStream) -> Result<(), Str
     let mut c_write = client;
     let mut u_read = upstream.try_clone().map_err(|e| e.to_string())?;
     let mut u_write = upstream;
-    let t1 = std::thread::spawn(move || copy(&mut c_read, &mut u_write).map_err(|e| e.to_string()));
-    let t2 = std::thread::spawn(move || copy(&mut u_read, &mut c_write).map_err(|e| e.to_string()));
+    let t1 = std::thread::spawn(move || {
+        let result = copy(&mut c_read, &mut u_write).map_err(|e| e.to_string());
+        let _ = u_write.shutdown(Shutdown::Write);
+        result
+    });
+    let t2 = std::thread::spawn(move || {
+        let result = copy(&mut u_read, &mut c_write).map_err(|e| e.to_string());
+        let _ = c_write.shutdown(Shutdown::Write);
+        result
+    });
     let _ = t1
         .join()
         .map_err(|_| "relay thread join failed".to_string())??;
