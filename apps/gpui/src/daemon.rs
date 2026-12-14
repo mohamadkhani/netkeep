@@ -4,7 +4,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::mpsc::Sender;
 
 use control_api::{ControlRequest, ControlResponse, PushNotification};
-use core_types::{Egress, PendingDecision};
+use core_types::{Egress, PendingDecision, ProxyConfig, RouteTarget};
 
 /// Default control socket location. Matches the systemd unit's
 /// `NETKEEP_SOCKET_PATH` (packaging/archlinux + /usr/lib/systemd/system).
@@ -177,8 +177,11 @@ pub fn detect_egresses() -> Vec<core_types::Egress> {
         }
 
         for (name, if_type, operstate) in &ifaces {
-            // "up" or "unknown" (TUN devices often report "unknown") = usable
-            let is_up = operstate == "up" || operstate == "unknown";
+            // Shared with the daemon's `first_available_target()`: "up" or
+            // "unknown" (TUN devices often report "unknown") = usable. A tray
+            // that judged this differently from the daemon would offer the
+            // user a target the packet path refuses.
+            let is_up = RouteTarget::interface_is_up(operstate);
 
             // type 65534 = ARPHRD_NONE (TUN/TAP device)
             if *if_type == 65534 {
@@ -230,6 +233,44 @@ pub fn fetch_egresses() -> Vec<Egress> {
     match send_request(&socket_path, &ControlRequest::ListEgresses) {
         Ok(ControlResponse::EgressList(egresses)) => merge_egress_availability(egresses),
         _ => detect_egresses(),
+    }
+}
+
+/// Egresses and proxies together, as the tray's Egress routes submenus need
+/// them: the egress list gives the targets, the proxies give the names for
+/// `Proxy` targets. A daemon error yields empty lists rather than a stale
+/// guess from the local interface scan, because a submenu built from detected
+/// interfaces would offer targets no rule can refer to.
+pub fn fetch_egresses_and_proxies(socket_path: &str) -> (Vec<Egress>, Vec<ProxyConfig>) {
+    let egresses = match send_request(socket_path, &ControlRequest::ListEgresses) {
+        Ok(ControlResponse::EgressList(rows)) => merge_egress_availability(rows),
+        _ => Vec::new(),
+    };
+    let proxies = match send_request(socket_path, &ControlRequest::ListProxies) {
+        Ok(ControlResponse::ProxyList(rows)) => rows,
+        _ => Vec::new(),
+    };
+    (egresses, proxies)
+}
+
+/// Ask the daemon to route `egress_id` through `target` while it is up.
+///
+/// Returns the daemon's rejection text when the egress or target no longer
+/// exists — the tray menu is a snapshot, and saying why is better than a
+/// menu entry that appears to have worked.
+pub fn move_egress_target_to_front(
+    socket_path: &str,
+    egress_id: &str,
+    target: &RouteTarget,
+) -> anyhow::Result<()> {
+    let request = ControlRequest::MoveEgressTargetToFront {
+        egress_id: egress_id.to_string(),
+        target: target.clone(),
+    };
+    match send_request(socket_path, &request)? {
+        ControlResponse::Ok => Ok(()),
+        ControlResponse::Error(e) => Err(anyhow::anyhow!(e)),
+        other => Err(anyhow::anyhow!("unexpected response: {other:?}")),
     }
 }
 

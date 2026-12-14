@@ -254,7 +254,7 @@ SQLite-backed persistence.
 - `flow_events` table — id, process_name, device_label, destination_ip, destination_domain, protocol, state, timestamp_secs
 - `pending_decisions` table — id, flow_id, created_at, deadline_at, default_action
 - `egresses` table — id, name, color, is_system_default
-- `egress_targets` table — target kind/value, priority, enabled per egress
+- `egress_targets` table — target kind/value, **position** per egress (the routing order: `first_available_target()` walks it front to back)
 - `egress_dns_servers` table — DNS resolver IPs per egress
 - `proxies` table — id, name, protocol, host, port, auth_type, auth_data (JSON), enabled
 
@@ -285,6 +285,7 @@ OpenRoutedTcp { host, port, target }
 UpsertEgress(Egress)
 DeleteEgress { id }
 ListEgresses
+MoveEgressTargetToFront { egress_id, target }     ← intent, not a rewritten Egress
 UpsertProxy(ProxyConfig)
 DeleteProxy { id }
 ListProxies
@@ -479,7 +480,13 @@ Planned (Phase 2 onward):
 
     **Gotcha:** if the daemon is first started while a VPN is up, `ip route get 8.8.8.8` returns the VPN tun device, so the seeded "LAN" egress ends up pointing at the VPN interface, not the actual physical NIC. The user then picks "Route via LAN" and gets the VPN. Fix is the user's: delete and recreate the egress (or edit its targets via the per-target list editor in Settings) once the VPN is down. A future enhancement could prefer `/sys/class/net/<iface>/type == 1` (ethernet) over `65534` (tun) when seeding the LAN row.
 
-16. **Rule priority: built-in ladder + fractional reorder:** Evaluation order is a single `priority: f64` per rule, not a computed specificity score. New rules are seeded from a built-in 13-slot restriction ladder (see [`policy-engine`](#policy-engine)) plus a recency fraction, so a more restricted rule outranks a broader one and — within the same combo class — the newer rule wins.
+16. **Choosing an egress's active target:** The egress's target list *is* the preference: `MoveEgressTargetToFront { egress_id, target }` moves a target to position 0, and `first_available_target()` then uses it while it stays up, falling through to the next available target when it does not. There is no separate "preferred target" field, because that would be a second routing rule whose interaction with availability would need its own definition. The request is an intent, not a rewritten `Egress`, for the same reason `MoveRule` is: a tray menu is a snapshot, and a client that resent the whole entity would clobber fields another window changed in the meantime. Unknown egress or target is rejected before any write.
+
+    Order is persisted in `egress_targets.position`; `load_targets()` reads `ORDER BY position, rowid`. Before this column existed the order was whatever SQLite returned, so "first" in the failover rule had no stable meaning across restarts. The tray submenus and `netkeep-cli egress move-target` are the two front-ends; a move bumps `routing_revision` so NFQUEUE re-resolves on the next SYN.
+
+    The tray marks the first *available* target and disables the rest, mirroring the daemon rather than applying its own policy. DBusMenu delivers `clicked` for a disabled item anyway (verified over `gdbus`), so the handler drops the click explicitly.
+
+17. **Rule priority: built-in ladder + fractional reorder:** Evaluation order is a single `priority: f64` per rule, not a computed specificity score. New rules are seeded from a built-in 13-slot restriction ladder (see [`policy-engine`](#policy-engine)) plus a recency fraction, so a more restricted rule outranks a broader one and — within the same combo class — the newer rule wins.
 
     The ladder is deliberately fixed and not user-tunable: it is tuned, and exposing 13 adjustable bases would complicate the UI for a knob almost no user would understand or want. Users reorder by dragging individual rules instead, which is the concrete operation they actually mean.
 
@@ -543,6 +550,8 @@ The GPUI tray icon uses a **vendored, patched `ksni`** (pure-Rust, at `crates/ks
 **Why ksni (vendored+patched):** the stock crate does not implement the SNI `ProvideXdgActivationToken` D-Bus method. On GNOME/Wayland the AppIndicator shell extension mints an xdg-activation token **inside the compositor** and delivers it to the app via that method immediately before `Activate`; without it the app cannot authoritatively raise its own (non-focused) window, and Mutter falls back to a demand-attention notification. Our fork adds the method and surfaces the token via `Tray::on_activation_token`; the tray stashes it and feeds it to GPUI's `Window::activate_with_token` (GitHub GPUI fork `mohamadkhani/zed`, rev `c612da65`) on "Settings…". See [docs/tray-window-focus-wayland.md](tray-window-focus-wayland.md).
 
 **No GTK dependency:** the tray no longer links GTK/libappindicator. ksni's service runs on a dedicated current-thread `tokio` runtime in its own thread; menu actions are sent over a std::mpsc channel to the GPUI main loop.
+
+**Egress routes submenu:** the tray menu has an "Egress routes" submenu with one submenu per egress, listing that egress's targets as radio items in routing order. The checked item is the first target that is up, which is what `first_available_target()` will pick. Items whose target is down are shown but disabled (and still carry "— unavailable"), because the user needs to see that the target exists and why it is not in use; the click handler rejects them explicitly since DBusMenu delivers `clicked` for disabled items too. `eg-default` (no targets) shows a single disabled "System routing — no targets". A click sends `MoveEgressTargetToFront` and then refetches; the tray never reorders its own copy first, so the menu only ever shows what the daemon will actually do. The egress list is refreshed every 5 s from the existing alert-poll thread (`TrayUpdate::Egresses`); ksni diffs the rebuilt menu, so an unchanged list emits no D-Bus traffic.
 
 **Alert indication:** the tray monitor marks a target as broken when it fails at least three times in five minutes. A new broken episode starts a ten-second amber blink (500 ms half-period); after that the icon returns to its normal colour even while the failures continue, and the tooltip keeps listing the newest three. The icon must not stay amber forever because one flaky proxy would otherwise leave it permanently yellow.
 

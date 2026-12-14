@@ -527,8 +527,8 @@ The key files to understand are:
 - [x] Add egress form dialog (name, color, targets CSV, DNS CSV) — Add + Edit
 - [x] Custom design-system modal header/footer — full-bleed title bar with ✕ button
 - [x] Reusable `table_badge`, `action_btn`, `field_label`, `proto_btn` components in `components/modal.rs`
-- [ ] Implement EgressTarget with priority ordering in table
+- [x] Egress target ordering persisted (`egress_targets.position`) — the Settings editor has no reorder controls yet; the tray "Egress routes" submenu and `netkeep-cli egress move-target` reorder today
 - [ ] Auth fields in proxy form dialog (Basic / Shadowsocks)
-- [ ] Drag-and-drop row reordering for egress priority
+- [ ] Drag-and-drop (or arrow) reordering in the Egress edit dialog — the storage and daemon side are done; only the controls are missing
 - [ ] Search/filter for rules table
 - [ ] Bulk actions (enable/disable multiple rules)

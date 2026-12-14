@@ -477,6 +477,21 @@ pub enum EgressAction {
         #[arg(long, short = 'F', help = "Confirm the deletion")]
         force: bool,
     },
+
+    /// Move an egress target to the front of its list.
+    ///
+    /// The front target is the one traffic uses while it is up: the daemon
+    /// walks the list in order and falls through to the next available target
+    /// only when the front one is down. Same operation as the tray's
+    /// "Egress routes" submenus.
+    MoveTarget {
+        /// Egress ID the target belongs to.
+        #[arg(short, long, help = "Egress ID")]
+        egress: String,
+        /// Target to move to the front, as `tun:<name>`, `dev:<name>` or
+        /// `proxy:<id>`.
+        target: String,
+    },
 }
 
 // ---------- Proxy ----------

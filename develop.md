@@ -197,7 +197,7 @@ Key types: `Rule`, `FlowContext`, `PendingDecision`, `Egress`, `RouteTarget`, `P
 - [x] Egress form dialog: per-target list editor (TUN/DEV/PROXY type buttons + interface input + ADD/remove) replacing CSV text input; TYPE button height fixed to match select element
 - [x] Rules form dialog: egress selector buttons (one per non-system egress, highlighted when selected) replacing free-text route-target input
 - [ ] Auth fields in proxy form dialog (Basic / Shadowsocks)
-- [ ] Egress priority ordering UI
+- [x] Egress target ordering: `egress_targets.position`, `MoveEgressTargetToFront`, tray "Egress routes" submenus and `netkeep-cli egress move-target` (2026-12-15)
 
 ## 4) Open Bugs / Follow-ups
 
@@ -933,3 +933,15 @@ The daemon's transparent proxy and routed TCP relay used two copy threads that o
 - [x] **Propagate EOF on the opposite direction** (`crates/proxy-client/src/transparent.rs`, `apps/daemon/src/main.rs`, `apps/emulator/src/lib.rs`): after each copy finishes, call `shutdown(Shutdown::Write)` on the destination socket. The peer then sees EOF and can close its side, so both relay threads terminate.
 - [x] **Regression test** (`apps/emulator/src/lib.rs::relay_bidirectional_propagates_half_close_to_upstream`): the client half-closes while the upstream keeps its write half open, as a keep-alive upstream does, and the upstream must then read `EOF`. Against the unfixed relay the read blocks and the test fails with `WouldBlock` after its 3s read timeout; with the fix it passes. No Linux socket internals are inspected.
 - [x] **Verification:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -- --test-threads=1` (326 passed, 12 ignored). Installing the daemon and re-sampling live `CLOSE-WAIT` counts is still outstanding.
+
+### 2026-12-15 (tray egress target selection)
+
+An egress has an ordered target list, and `first_available_target()` walks it front to back — but nothing let the user say which target should be in front. The order was not even stable: `load_targets()` had no `ORDER BY` and `egress_targets` had no column to order by, so "first" meant whatever SQLite happened to return.
+
+- [x] **`egress_targets.position`** — written from the list index in `upsert_egress`, read `ORDER BY position, rowid`. Old rows all default to 0 and tie-break on rowid, their original insertion order.
+- [x] **`MoveEgressTargetToFront { egress_id, target }`** — expressed as an intent like `MoveRule`, so a tray snapshot cannot clobber other egress fields. Unknown egress or target is rejected before any write; `routing_revision` is bumped so NFQUEUE re-resolves on the next SYN.
+- [x] **Tray "Egress routes" submenu** — one submenu per egress, targets as radio items in routing order; the checked one is the first available target, unavailable ones are disabled and labelled. `eg-default` shows "System routing — no targets". Refreshed every 5 s from the alert-poll thread.
+- [x] **`netkeep-cli egress move-target -e <egress> proxy:<id>`** — the same operation from the terminal.
+- [x] **Shared availability rule** — `RouteTarget::interface_is_up` / `interface_operstate` in `core-types`, used by the daemon's `first_available_target()` and the GUI's interface scan, so the tray cannot offer a target the packet path refuses.
+- [x] **Verified on a running tray** (non-root daemon on a temp DB and socket): `gdbus ... GetLayout` showed the nested tree, clicking an enabled item moved it to the front and the menu re-rendered, clicking a disabled item changed nothing, and the order survived a daemon restart. Root-only paths (nftables, fwmarks) were not exercised — no interception was enabled.
+- **Gotcha:** DBusMenu delivers `clicked` for an item with `enabled: false` — the handler must reject it, or the menu silently reorders to a target the daemon skips.

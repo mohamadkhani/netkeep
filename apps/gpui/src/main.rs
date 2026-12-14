@@ -153,7 +153,9 @@ fn run_tray_monitor() {
     let nfqueue_enabled = daemon::get_nfqueue_status()
         .map(|(e, _)| e)
         .unwrap_or(false);
-    let (action_rx, state_tx, _stop_tx) = spawn_tray(nfqueue_enabled);
+    let (initial_egresses, initial_proxies) = daemon::fetch_egresses_and_proxies(&socket_path);
+    let (action_rx, state_tx, _stop_tx) =
+        spawn_tray(nfqueue_enabled, initial_egresses, initial_proxies);
 
     // Keep the tray icon honest about the data path: interception can be on
     // while a proxy is down and connections are failing silently.
@@ -192,6 +194,13 @@ fn run_tray_monitor() {
                     tips,
                 });
             }
+            // Egresses can change without the tray knowing: an edit in
+            // Settings, a proxy switched off, a tunnel coming up. The submenus
+            // and the "unavailable" labels are built from this snapshot. ksni
+            // diffs the rebuilt menu, so an unchanged list sends no D-Bus
+            // traffic — polling is cheap, a stale menu is not.
+            let (egresses, proxies) = daemon::fetch_egresses_and_proxies(&alerts_socket);
+            let _ = alerts_tx.send(TrayUpdate::Egresses { egresses, proxies });
         });
     }
 
@@ -265,6 +274,31 @@ fn run_tray_monitor() {
                                 );
                                 cx.activate(true);
                             });
+                        }
+                        TrayAction::MoveEgressTarget { egress_id, target } => {
+                            // The daemon is the only writer: the tray does not
+                            // reorder its own copy first, so what the menu
+                            // shows after this is what the packet path uses.
+                            match daemon::move_egress_target_to_front(
+                                &sock,
+                                &egress_id,
+                                &target,
+                            ) {
+                                Ok(()) => {
+                                    diag_log(&format!(
+                                        "tray: egress {egress_id} now routes via {target:?}"
+                                    ));
+                                    let (egresses, proxies) =
+                                        daemon::fetch_egresses_and_proxies(&sock);
+                                    let _ = state_tx.send(TrayUpdate::Egresses {
+                                        egresses,
+                                        proxies,
+                                    });
+                                }
+                                Err(e) => diag_log(&format!(
+                                    "tray: could not move {target:?} to the front of {egress_id}: {e}"
+                                )),
+                            }
                         }
                         TrayAction::Quit => {
                             app.update(|cx| cx.quit());
