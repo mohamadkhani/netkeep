@@ -320,6 +320,19 @@ fn run_tray_monitor() {
                                 )),
                             }
                         }
+                        TrayAction::RemoveEgressTarget { egress_id, target } => {
+                            match daemon::remove_egress_target(&sock, &egress_id, &target) {
+                                Ok(()) => {
+                                    diag_log(&format!(
+                                        "tray: removed {target:?} from egress {egress_id}"
+                                    ));
+                                    refresh_egress_menu(&sock, &state_tx);
+                                }
+                                Err(e) => diag_log(&format!(
+                                    "tray: could not remove {target:?} from {egress_id}: {e}"
+                                )),
+                            }
+                        }
                         TrayAction::Quit => {
                             app.update(|cx| cx.quit());
                         }

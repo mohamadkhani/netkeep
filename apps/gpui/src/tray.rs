@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use core_types::{Egress, ProxyConfig, RouteTarget};
 use ksni::{
-    menu::{MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu},
+    menu::{MenuItem, StandardItem, SubMenu},
     Category, Icon, Tray,
 };
 
@@ -49,6 +49,11 @@ pub enum TrayAction {
     },
     /// Add `target` to this egress as its last fallback.
     AddEgressTarget {
+        egress_id: String,
+        target: RouteTarget,
+    },
+    /// Remove `target` from this egress's list.
+    RemoveEgressTarget {
         egress_id: String,
         target: RouteTarget,
     },
@@ -330,7 +335,11 @@ impl LogiTray {
                 ..Default::default()
             }));
         } else {
-            items.push(self.target_radio_group(egress));
+            // One submenu per target, not a radio list. Clicking a target
+            // used to switch the route on the spot, which made a misclick
+            // expensive; the actions are now an explicit choice inside the
+            // target's own submenu.
+            items.extend(self.target_submenus(egress));
         }
 
         // Adding is offered for every egress, including one with no targets:
@@ -346,58 +355,99 @@ impl LogiTray {
         items
     }
 
-    fn target_radio_group(&self, egress: &Egress) -> MenuItem<LogiTray> {
-        // The front target that is actually usable is the one traffic uses.
-        // When none is usable the daemon drops the flow (fail-close), so no
-        // option may be marked — a tick would claim a route that does not exist.
-        let active = egress
-            .targets
-            .iter()
-            .position(|t| self.target_is_available(t));
+    /// The target traffic is using right now: the first one that is up, which
+    /// is what `first_available_target()` picks. `None` when every target is
+    /// down (the daemon drops those flows — fail-close).
+    fn active_target_index(available: &[bool]) -> Option<usize> {
+        available.iter().position(|is_up| *is_up)
+    }
+
+    fn target_submenus(&self, egress: &Egress) -> Vec<MenuItem<LogiTray>> {
         let available: Vec<bool> = egress
             .targets
             .iter()
             .map(|t| self.target_is_available(t))
             .collect();
-        let options: Vec<RadioItem> = egress
+        let active = Self::active_target_index(&available);
+        let can_remove = egress.targets.len() > 1;
+
+        egress
             .targets
             .iter()
             .zip(available.iter())
-            .map(|(target, is_up)| {
+            .enumerate()
+            .map(|(index, (target, is_up))| {
+                let is_active = Some(index) == active;
                 let mut label = self.target_label(target);
-                if !is_up {
+                if is_active {
+                    label.push_str(" ✓");
+                } else if !is_up {
                     label.push_str(" — unavailable");
                 }
-                RadioItem {
+                MenuItem::SubMenu(SubMenu {
                     label,
-                    enabled: *is_up,
+                    submenu: self
+                        .target_action_items(egress, target, *is_up, is_active, can_remove),
                     ..Default::default()
-                }
+                })
             })
-            .collect();
+            .collect()
+    }
+
+    fn target_action_items(
+        &self,
+        egress: &Egress,
+        target: &RouteTarget,
+        is_up: bool,
+        is_active: bool,
+        can_remove: bool,
+    ) -> Vec<MenuItem<LogiTray>> {
+        let label = self.target_label(target);
         let egress_id = egress.id.clone();
-        let targets = egress.targets.clone();
-        let available_for_click = available;
-        let action_tx = self.action_tx.clone();
-        MenuItem::RadioGroup(RadioGroup {
-            selected: active.unwrap_or(0),
-            select: Box::new(move |_this: &mut LogiTray, index: usize| {
-                // `enabled: false` stops the host from graying the item, but
-                // DBusMenu still delivers the click, so the check lives here as
-                // well. A target the daemon would skip must not become the
-                // front of the list: it would look like the menu did nothing.
-                if !available_for_click.get(index).copied().unwrap_or(false) {
-                    return;
-                }
-                if let Some(target) = targets.get(index) {
-                    let _ = action_tx.send(TrayAction::MoveEgressTarget {
+
+        let use_item = {
+            let tx = self.action_tx.clone();
+            let egress_id = egress_id.clone();
+            let target = target.clone();
+            MenuItem::Standard(StandardItem {
+                label: if is_active {
+                    "In use".into()
+                } else {
+                    "Use this route".into()
+                },
+                // The daemon would skip a target that is down, and it is
+                // already in use when it is the active one.
+                enabled: is_up && !is_active,
+                activate: Box::new(move |_this: &mut LogiTray| {
+                    let _ = tx.send(TrayAction::MoveEgressTarget {
                         egress_id: egress_id.clone(),
                         target: target.clone(),
                     });
-                }
-            }),
-            options,
-        })
+                }),
+                ..Default::default()
+            })
+        };
+
+        let remove_item = {
+            let tx = self.action_tx.clone();
+            let target = target.clone();
+            MenuItem::Standard(StandardItem {
+                label: format!("Remove {label}"),
+                // The last target cannot go: an egress with no targets means
+                // system routing, so that would silently detach it. The
+                // daemon refuses it too; this keeps the menu honest.
+                enabled: can_remove,
+                activate: Box::new(move |_this: &mut LogiTray| {
+                    let _ = tx.send(TrayAction::RemoveEgressTarget {
+                        egress_id: egress_id.clone(),
+                        target: target.clone(),
+                    });
+                }),
+                ..Default::default()
+            })
+        };
+
+        vec![use_item, remove_item]
     }
 
     /// "Add target…" listing every output the egress does not already have.
@@ -834,13 +884,60 @@ mod tests {
         }
     }
 
-    /// Pull the radio group out of an egress submenu's items.
-    fn radio_group_of(tray: &LogiTray, egress: &Egress) -> RadioGroup<LogiTray> {
-        let items = tray.target_menu_items(egress);
-        match items.into_iter().next() {
-            Some(MenuItem::RadioGroup(group)) => group,
-            other => panic!("expected a radio group, got {}", other.is_some()),
-        }
+    /// The per-target submenus as `(label, items)`, in target order (the
+    /// "Add target…" submenu is filtered out here).
+    fn target_submenus_of(
+        tray: &LogiTray,
+        egress: &Egress,
+    ) -> Vec<(String, Vec<MenuItem<LogiTray>>)> {
+        tray.target_menu_items(egress)
+            .into_iter()
+            .filter_map(|item| match item {
+                MenuItem::SubMenu(sub) if sub.label != "Add target…" => {
+                    Some((sub.label, sub.submenu))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn target_submenu_labels(tray: &LogiTray, egress: &Egress) -> Vec<String> {
+        target_submenus_of(tray, egress)
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect()
+    }
+
+    /// The action items inside one target's submenu: "Use this route" and
+    /// "Remove …".
+    fn actions_of(
+        items: Vec<MenuItem<LogiTray>>,
+    ) -> (StandardItem<LogiTray>, StandardItem<LogiTray>) {
+        let mut standards: Vec<StandardItem<LogiTray>> = items
+            .into_iter()
+            .filter_map(|item| match item {
+                MenuItem::Standard(standard) => Some(standard),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(standards.len(), 2, "use + remove");
+        let remove = standards.pop().expect("remove item");
+        let use_item = standards.pop().expect("use item");
+        (use_item, remove)
+    }
+
+    /// The two action items of the target at `index`.
+    fn actions_at(
+        tray: &LogiTray,
+        egress: &Egress,
+        index: usize,
+    ) -> (StandardItem<LogiTray>, StandardItem<LogiTray>) {
+        let subs = target_submenus_of(tray, egress);
+        let (_, items) = subs
+            .into_iter()
+            .nth(index)
+            .unwrap_or_else(|| panic!("no target submenu at index {index}"));
+        actions_of(items)
     }
 
     /// The submenu that lets the user append a new target.
@@ -867,7 +964,7 @@ mod tests {
     /// The daemon walks the target list in order, so the menu must mark the
     /// first *available* target, not simply the first one.
     #[test]
-    fn submenu_marks_the_first_available_target_as_selected() {
+    fn submenu_marks_the_first_available_target_as_in_use() {
         let tray = tray_with(Vec::new(), vec![proxy("down", false), proxy("up", true)]);
         let eg = egress(
             "eg-proxy",
@@ -876,28 +973,32 @@ mod tests {
                 RouteTarget::Proxy("up".into()),
             ],
         );
-        let group = radio_group_of(&tray, &eg);
-        assert_eq!(group.selected, 1, "the unavailable target is skipped");
+        let labels = target_submenu_labels(&tray, &eg);
+        assert!(!labels[0].ends_with('✓'), "a disabled proxy is not in use");
         assert!(
-            !group.options[0].enabled,
-            "a disabled proxy cannot be picked"
+            labels[1].ends_with('✓'),
+            "the first available target is the one in use, got {labels:?}"
         );
-        assert!(group.options[1].enabled);
+
+        let (down_use, _) = actions_at(&tray, &eg, 0);
+        assert!(!down_use.enabled, "a disabled proxy cannot be switched to");
+        let (up_use, _) = actions_at(&tray, &eg, 1);
+        assert!(
+            !up_use.enabled,
+            "the target already in use has nothing to do"
+        );
+        assert_eq!(up_use.label, "In use");
     }
 
-    /// A disabled item is visible so the user can see the target exists and
-    /// why it is not in use — the same thing Settings does with INACTIVE rows.
+    /// A disabled target is visible so the user can see it exists and why it
+    /// is not in use — the same thing Settings does with INACTIVE rows.
     #[test]
-    fn unavailable_targets_are_listed_but_labelled() {
+    fn unavailable_target_is_listed_but_labelled() {
         let tray = tray_with(Vec::new(), vec![proxy("down", false)]);
         let eg = egress("eg-proxy", vec![RouteTarget::Proxy("down".into())]);
-        let group = radio_group_of(&tray, &eg);
-        assert_eq!(group.options.len(), 1);
-        assert!(!group.options[0].enabled);
-        assert!(
-            group.options[0].label.ends_with("— unavailable"),
-            "label was {:?}",
-            group.options[0].label
+        assert_eq!(
+            target_submenu_labels(&tray, &eg),
+            vec!["PROXY: proxy-name-down — unavailable"]
         );
     }
 
@@ -905,8 +1006,10 @@ mod tests {
     fn proxy_targets_are_named_by_their_human_name() {
         let tray = tray_with(Vec::new(), vec![proxy("px1", true)]);
         let eg = egress("eg-proxy", vec![RouteTarget::Proxy("px1".into())]);
-        let group = radio_group_of(&tray, &eg);
-        assert_eq!(group.options[0].label, "PROXY: proxy-name-px1");
+        assert_eq!(
+            target_submenu_labels(&tray, &eg),
+            vec!["PROXY: proxy-name-px1 ✓"]
+        );
     }
 
     /// A proxy the tray has no record of must not be assumed usable: the
@@ -915,9 +1018,8 @@ mod tests {
     fn unknown_proxy_is_not_offered() {
         let tray = tray_with(Vec::new(), Vec::new());
         let eg = egress("eg-proxy", vec![RouteTarget::Proxy("ghost".into())]);
-        let group = radio_group_of(&tray, &eg);
-        assert!(!group.options[0].enabled);
-        assert_eq!(group.selected, 0);
+        let (use_item, _) = actions_at(&tray, &eg, 0);
+        assert!(!use_item.enabled);
     }
 
     /// `eg-default` has no targets by design — the submenu says so instead of
@@ -950,11 +1052,10 @@ mod tests {
     /// DBusMenu delivers `clicked` even for an item marked hidden or disabled
     /// (observed with `gdbus ... Event 13 clicked` while px-b was down). The
     /// handler must drop it, or the menu reorders to a target the daemon skips.
+    /// An item that is already in use has nothing to do either.
     #[test]
     fn clicking_an_unavailable_target_sends_nothing() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut tray = LogiTray::new(tx, Arc::new(Mutex::new(None)), false);
-        tray.proxies = vec![proxy("down", false), proxy("up", true)];
+        let tray = tray_with(Vec::new(), vec![proxy("down", false), proxy("up", true)]);
         let eg = egress(
             "eg-proxy",
             vec![
@@ -962,26 +1063,53 @@ mod tests {
                 RouteTarget::Proxy("up".into()),
             ],
         );
-        let group = radio_group_of(&tray, &eg);
-
-        (group.select)(&mut tray, 0);
+        let (down_use, _) = actions_at(&tray, &eg, 0);
         assert!(
-            rx.try_recv().is_err(),
-            "a disabled target must not become the front of the list"
+            !down_use.enabled,
+            "an unavailable target has no switch action"
         );
 
-        (group.select)(&mut tray, 1);
+        // The first available target is already the one in use, so switching
+        // to it is meaningless and must not be offered.
+        let (up_use, _) = actions_at(&tray, &eg, 1);
+        assert_eq!(up_use.label, "In use");
+        assert!(!up_use.enabled);
+    }
+
+    /// Moving a later target to the front only changes the route when an
+    /// earlier target is also up — that is exactly when "Use this route" is
+    /// enabled.
+    #[test]
+    fn choosing_another_up_target_sends_a_move_request() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut tray = LogiTray::new(tx, Arc::new(Mutex::new(None)), false);
+        tray.proxies = vec![proxy("px1", true), proxy("px2", true)];
+        let eg = egress(
+            "eg-proxy",
+            vec![
+                RouteTarget::Proxy("px1".into()),
+                RouteTarget::Proxy("px2".into()),
+            ],
+        );
+        let (first_use, _) = actions_at(&tray, &eg, 0);
+        assert_eq!(first_use.label, "In use");
+
+        let (second_use, _) = actions_at(&tray, &eg, 1);
+        assert_eq!(second_use.label, "Use this route");
+        assert!(second_use.enabled);
+        (second_use.activate)(&mut tray);
         match rx.try_recv() {
             Ok(TrayAction::MoveEgressTarget { egress_id, target }) => {
                 assert_eq!(egress_id, "eg-proxy");
-                assert_eq!(target, RouteTarget::Proxy("up".into()));
+                assert_eq!(target, RouteTarget::Proxy("px2".into()));
             }
             _ => panic!("an available target must send the move request"),
         }
     }
 
-    /// With every target down the daemon drops the flow (fail-close). Marking
-    /// the first one selected would tell the user traffic is going through it.
+    /// With every target down the daemon drops the flow (fail-close). No
+    /// target may be marked in use, or the user would read traffic as going
+    /// through the active-looking one.
     #[test]
     fn nothing_is_marked_when_no_target_is_available() {
         let tray = tray_with(Vec::new(), vec![proxy("down", false)]);
@@ -992,11 +1120,55 @@ mod tests {
                 RouteTarget::Proxy("ghost".into()),
             ],
         );
-        let group = radio_group_of(&tray, &eg);
-        assert_eq!(group.selected, 0);
-        // Item 0 happens to be index 0; the point is that every option is
-        // disabled, so no tick can be read as "this one is in use".
-        assert!(group.options.iter().all(|o| !o.enabled));
+        let labels = target_submenu_labels(&tray, &eg);
+        assert!(
+            labels.iter().all(|label| !label.ends_with('✓')),
+            "no target may be marked in use, got {labels:?}"
+        );
+        for (_, items) in target_submenus_of(&tray, &eg) {
+            let (use_item, _) = actions_of(items);
+            assert_eq!(use_item.label, "Use this route");
+            assert!(!use_item.enabled);
+        }
+    }
+
+    /// Each target's own submenu carries Remove, so a misclick on the target
+    /// itself never removes anything.
+    #[test]
+    fn removing_a_target_sends_a_remove_request() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut tray = LogiTray::new(tx, Arc::new(Mutex::new(None)), false);
+        tray.proxies = vec![proxy("px1", true), proxy("px2", true)];
+        let eg = egress(
+            "eg-proxy",
+            vec![
+                RouteTarget::Proxy("px1".into()),
+                RouteTarget::Proxy("px2".into()),
+            ],
+        );
+
+        let (_, remove) = actions_at(&tray, &eg, 1);
+        assert_eq!(remove.label, "Remove PROXY: proxy-name-px2");
+        assert!(remove.enabled);
+        (remove.activate)(&mut tray);
+        match rx.try_recv() {
+            Ok(TrayAction::RemoveEgressTarget { egress_id, target }) => {
+                assert_eq!(egress_id, "eg-proxy");
+                assert_eq!(target, RouteTarget::Proxy("px2".into()));
+            }
+            _ => panic!("expected a remove request"),
+        }
+    }
+
+    /// An egress with no targets means system routing, so removing the last
+    /// one would silently change what the egress does. The daemon refuses it;
+    /// the menu must not offer it.
+    #[test]
+    fn removing_the_only_target_is_disabled() {
+        let tray = tray_with(Vec::new(), vec![proxy("px1", true)]);
+        let eg = egress("eg-proxy", vec![RouteTarget::Proxy("px1".into())]);
+        let (_, remove) = actions_at(&tray, &eg, 0);
+        assert!(!remove.enabled);
     }
 
     #[test]

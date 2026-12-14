@@ -293,6 +293,24 @@ pub fn add_egress_target(
     }
 }
 
+/// Remove `target` from `egress_id`. The daemon refuses to remove the last
+/// target and says so, which is why the error is surfaced rather than ignored.
+pub fn remove_egress_target(
+    socket_path: &str,
+    egress_id: &str,
+    target: &RouteTarget,
+) -> anyhow::Result<()> {
+    let request = ControlRequest::RemoveEgressTarget {
+        egress_id: egress_id.to_string(),
+        target: target.clone(),
+    };
+    match send_request(socket_path, &request)? {
+        ControlResponse::Ok => Ok(()),
+        ControlResponse::Error(e) => Err(anyhow::anyhow!(e)),
+        other => Err(anyhow::anyhow!("unexpected response: {other:?}")),
+    }
+}
+
 /// Ask the daemon to route `egress_id` through `target` while it is up.
 ///
 /// Returns the daemon's rejection text when the egress or target no longer
