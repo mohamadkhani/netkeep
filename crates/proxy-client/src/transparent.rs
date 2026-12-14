@@ -1,5 +1,5 @@
 use std::io::{copy, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
@@ -236,8 +236,16 @@ fn relay_bidirectional(client: TcpStream, upstream: TcpStream) -> Result<(), Str
     let mut u_read = upstream.try_clone().map_err(|e| e.to_string())?;
     let mut u_write = upstream;
 
-    let t1 = std::thread::spawn(move || copy(&mut c_read, &mut u_write).map_err(|e| e.to_string()));
-    let t2 = std::thread::spawn(move || copy(&mut u_read, &mut c_write).map_err(|e| e.to_string()));
+    let t1 = std::thread::spawn(move || {
+        let result = copy(&mut c_read, &mut u_write).map_err(|e| e.to_string());
+        let _ = u_write.shutdown(Shutdown::Write);
+        result
+    });
+    let t2 = std::thread::spawn(move || {
+        let result = copy(&mut u_read, &mut c_write).map_err(|e| e.to_string());
+        let _ = c_write.shutdown(Shutdown::Write);
+        result
+    });
 
     let _ = t1
         .join()
