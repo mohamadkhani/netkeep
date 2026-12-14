@@ -61,6 +61,14 @@ pub trait EgressRepository {
     /// relative order of the others. Returns `false` when the egress or the
     /// target is unknown, so a stale tray menu cannot invent a target.
     fn move_target_to_front(&mut self, egress_id: &str, target: &RouteTarget) -> bool;
+    /// Append `target` to the end of the egress's target list.
+    ///
+    /// Appending, not inserting at the front: a new fallback that is down
+    /// would otherwise be skipped, but one that is up would silently take over
+    /// from the target the user had chosen. Returns `false` when the egress is
+    /// unknown or already lists the target, so a stale menu cannot add a
+    /// duplicate.
+    fn add_target_to_back(&mut self, egress_id: &str, target: &RouteTarget) -> bool;
 }
 
 // ---------------------------------------------------------------------------
@@ -223,6 +231,17 @@ impl EgressRepository for InMemoryRuleRepository {
         };
         let target = egress.targets.remove(index);
         egress.targets.insert(0, target);
+        true
+    }
+
+    fn add_target_to_back(&mut self, egress_id: &str, target: &RouteTarget) -> bool {
+        let Some(egress) = self.egresses.get_mut(egress_id) else {
+            return false;
+        };
+        if egress.targets.contains(target) {
+            return false;
+        }
+        egress.targets.push(target.clone());
         true
     }
 }
@@ -948,6 +967,21 @@ impl EgressRepository for SqliteRuleRepository {
         self.upsert_egress(&egress);
         true
     }
+
+    fn add_target_to_back(&mut self, egress_id: &str, target: &RouteTarget) -> bool {
+        let Some(mut egress) = self.get_egress(egress_id) else {
+            return false;
+        };
+        // The table's primary key is (egress, kind, value); refusing here
+        // turns a duplicate click into a clear rejection instead of a silent
+        // no-op that leaves the form looking saved.
+        if egress.targets.contains(target) {
+            return false;
+        }
+        egress.targets.push(target.clone());
+        self.upsert_egress(&egress);
+        true
+    }
 }
 
 impl SqliteRuleRepository {
@@ -1510,6 +1544,74 @@ mod tests {
             vec![
                 RouteTarget::Device("eth1".into()),
                 RouteTarget::Tun("tun0".into()),
+                RouteTarget::Proxy("px1".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn sqlite_add_target_appends_and_persists() {
+        // A new target becomes the last fallback, never the first — adding it
+        // must not change which target traffic uses right now.
+        let file = NamedTempFile::new().expect("temp file");
+        let path = file.path().to_string_lossy().to_string();
+        let mut repo = SqliteRuleRepository::open(&path).expect("sqlite open");
+        repo.upsert_egress(&mk_egress(
+            "eg-vpn",
+            "VPN",
+            "#22c55e",
+            vec![RouteTarget::Tun("wg0".into())],
+            false,
+        ));
+        assert!(repo.add_target_to_back("eg-vpn", &RouteTarget::Proxy("px1".into())));
+
+        let reopened = SqliteRuleRepository::open(&path).expect("sqlite reopen");
+        assert_eq!(
+            reopened.get_egress("eg-vpn").expect("exists").targets,
+            vec![
+                RouteTarget::Tun("wg0".into()),
+                RouteTarget::Proxy("px1".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn add_target_rejects_duplicates_and_unknown_egresses() {
+        let file = NamedTempFile::new().expect("temp file");
+        let path = file.path().to_string_lossy().to_string();
+        let mut repo = SqliteRuleRepository::open(&path).expect("sqlite open");
+        repo.upsert_egress(&mk_egress(
+            "eg-vpn",
+            "VPN",
+            "#22c55e",
+            vec![RouteTarget::Tun("wg0".into())],
+            false,
+        ));
+        assert!(!repo.add_target_to_back("eg-vpn", &RouteTarget::Tun("wg0".into())));
+        assert!(!repo.add_target_to_back("eg-missing", &RouteTarget::Tun("wg0".into())));
+        assert_eq!(
+            repo.get_egress("eg-vpn").expect("exists").targets,
+            vec![RouteTarget::Tun("wg0".into())]
+        );
+    }
+
+    #[test]
+    fn adding_a_target_can_give_a_single_target_egress_a_second_one() {
+        // The case that motivated this: every egress had one target, so the
+        // tray submenu had nothing to switch between and no way to add one.
+        let mut repo = InMemoryRuleRepository::default();
+        repo.upsert_egress(&mk_egress(
+            "eg-wifi",
+            "Wifi",
+            "#3b82f6",
+            vec![RouteTarget::Device("wlan0".into())],
+            false,
+        ));
+        assert!(repo.add_target_to_back("eg-wifi", &RouteTarget::Proxy("px1".into())));
+        assert_eq!(
+            repo.get_egress("eg-wifi").expect("exists").targets,
+            vec![
+                RouteTarget::Device("wlan0".into()),
                 RouteTarget::Proxy("px1".into()),
             ]
         );

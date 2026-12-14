@@ -76,6 +76,16 @@ pub enum ControlRequest {
         egress_id: String,
         target: RouteTarget,
     },
+    /// Append a target to an egress's list as the last fallback.
+    ///
+    /// Appending rather than prepending: the user adds a fallback, and a
+    /// target that happens to be up must not silently take over from the one
+    /// traffic is using. Rejected when the egress is unknown or already lists
+    /// the target.
+    AddEgressTarget {
+        egress_id: String,
+        target: RouteTarget,
+    },
     // Proxy management
     UpsertProxy(ProxyConfig),
     DeleteProxy {
@@ -327,6 +337,9 @@ pub fn validate_request(req: &ControlRequest) -> Result<(), String> {
         {
             Err("egress id cannot be empty".to_string())
         }
+        ControlRequest::AddEgressTarget { egress_id, .. } if egress_id.trim().is_empty() => {
+            Err("egress id cannot be empty".to_string())
+        }
         ControlRequest::UpsertEgress(eg) if eg.id.trim().is_empty() => {
             Err("egress id cannot be empty".to_string())
         }
@@ -460,6 +473,29 @@ mod tests {
         let encoded = serde_json::to_string(&req).expect("serialize");
         let decoded = serde_json::from_str::<ControlRequest>(&encoded).expect("deserialize");
         assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn add_egress_target_round_trips_through_json() {
+        let req = ControlRequest::AddEgressTarget {
+            egress_id: "eg-vpn".to_string(),
+            target: RouteTarget::Tun("wg0".to_string()),
+        };
+        let encoded = serde_json::to_string(&req).expect("serialize");
+        let decoded = serde_json::from_str::<ControlRequest>(&encoded).expect("deserialize");
+        assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn rejects_add_egress_target_with_empty_egress_id() {
+        let req = ControlRequest::AddEgressTarget {
+            egress_id: "  ".to_string(),
+            target: RouteTarget::Tun("wg0".to_string()),
+        };
+        assert_eq!(
+            validate_request(&req),
+            Err("egress id cannot be empty".to_string())
+        );
     }
 
     #[test]
