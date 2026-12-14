@@ -544,6 +544,8 @@ The GPUI tray icon uses a **vendored, patched `ksni`** (pure-Rust, at `crates/ks
 
 **No GTK dependency:** the tray no longer links GTK/libappindicator. ksni's service runs on a dedicated current-thread `tokio` runtime in its own thread; menu actions are sent over a std::mpsc channel to the GPUI main loop.
 
+**Alert indication:** the tray monitor marks a target as broken when it fails at least three times in five minutes. A new broken episode starts a ten-second amber blink (500 ms half-period); after that the icon returns to its normal colour even while the failures continue, and the tooltip keeps listing the newest three. The icon must not stay amber forever because one flaky proxy would otherwise leave it permanently yellow.
+
 ## Settings Window Architecture
 
 The settings window runs **in the same GPUI process** as the tray (the earlier `--settings` subprocess was removed). It uses gpui-component's `Table` and `Dialog` components for data management.

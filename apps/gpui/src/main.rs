@@ -167,9 +167,10 @@ fn run_tray_monitor() {
                 &control_api::ControlRequest::EgressAlertStatus,
             ) {
                 // One failed connection is normal life; a proxy failing over
-                // and over is a broken path. Only the latter turns the icon
-                // amber, otherwise it would be amber permanently on a machine
-                // whose proxies are flaky.
+                // and over is a broken path. Only the latter starts the short
+                // amber blink; the tray returns to its normal colour after the
+                // blink even if the failures continue, so a flaky proxy cannot
+                // leave the icon amber forever.
                 let failing: Vec<_> = rows
                     .iter()
                     .filter(|r| r.recent_count >= control_api::ALERT_SUSTAINED_THRESHOLD)
