@@ -153,9 +153,14 @@ fn run_tray_monitor() {
     let nfqueue_enabled = daemon::get_nfqueue_status()
         .map(|(e, _)| e)
         .unwrap_or(false);
-    let (initial_egresses, initial_proxies) = daemon::fetch_egresses_and_proxies(&socket_path);
-    let (action_rx, state_tx, _stop_tx) =
-        spawn_tray(nfqueue_enabled, initial_egresses, initial_proxies);
+    let (initial_egresses, initial_proxies, initial_interfaces) =
+        daemon::fetch_egresses_and_proxies(&socket_path);
+    let (action_rx, state_tx, _stop_tx) = spawn_tray(
+        nfqueue_enabled,
+        initial_egresses,
+        initial_proxies,
+        initial_interfaces,
+    );
 
     // Keep the tray icon honest about the data path: interception can be on
     // while a proxy is down and connections are failing silently.
@@ -199,8 +204,13 @@ fn run_tray_monitor() {
             // and the "unavailable" labels are built from this snapshot. ksni
             // diffs the rebuilt menu, so an unchanged list sends no D-Bus
             // traffic — polling is cheap, a stale menu is not.
-            let (egresses, proxies) = daemon::fetch_egresses_and_proxies(&alerts_socket);
-            let _ = alerts_tx.send(TrayUpdate::Egresses { egresses, proxies });
+            let (egresses, proxies, interfaces) =
+                daemon::fetch_egresses_and_proxies(&alerts_socket);
+            let _ = alerts_tx.send(TrayUpdate::Egresses {
+                egresses,
+                proxies,
+                interfaces,
+            });
         });
     }
 
@@ -288,15 +298,25 @@ fn run_tray_monitor() {
                                     diag_log(&format!(
                                         "tray: egress {egress_id} now routes via {target:?}"
                                     ));
-                                    let (egresses, proxies) =
-                                        daemon::fetch_egresses_and_proxies(&sock);
-                                    let _ = state_tx.send(TrayUpdate::Egresses {
-                                        egresses,
-                                        proxies,
-                                    });
+                                    refresh_egress_menu(&sock, &state_tx);
                                 }
                                 Err(e) => diag_log(&format!(
                                     "tray: could not move {target:?} to the front of {egress_id}: {e}"
+                                )),
+                            }
+                        }
+                        TrayAction::AddEgressTarget { egress_id, target } => {
+                            // Appended by the daemon, not prepended: adding a
+                            // fallback must not switch the route in use.
+                            match daemon::add_egress_target(&sock, &egress_id, &target) {
+                                Ok(()) => {
+                                    diag_log(&format!(
+                                        "tray: added {target:?} to egress {egress_id}"
+                                    ));
+                                    refresh_egress_menu(&sock, &state_tx);
+                                }
+                                Err(e) => diag_log(&format!(
+                                    "tray: could not add {target:?} to {egress_id}: {e}"
                                 )),
                             }
                         }
@@ -310,6 +330,22 @@ fn run_tray_monitor() {
 
             cx.activate(true);
         });
+}
+
+/// Re-read the egress/proxy/interface snapshot and hand it to the tray.
+///
+/// Called after the tray or Settings changed something: the menu must show
+/// the daemon's state, not an optimistic copy of the click.
+fn refresh_egress_menu(
+    socket_path: &str,
+    state_tx: &tokio::sync::mpsc::UnboundedSender<TrayUpdate>,
+) {
+    let (egresses, proxies, interfaces) = daemon::fetch_egresses_and_proxies(socket_path);
+    let _ = state_tx.send(TrayUpdate::Egresses {
+        egresses,
+        proxies,
+        interfaces,
+    });
 }
 
 /// Open (or raise) the activity-log window inside an already-running GPUI app.

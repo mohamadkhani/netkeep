@@ -236,12 +236,35 @@ pub fn fetch_egresses() -> Vec<Egress> {
     }
 }
 
-/// Egresses and proxies together, as the tray's Egress routes submenus need
-/// them: the egress list gives the targets, the proxies give the names for
-/// `Proxy` targets. A daemon error yields empty lists rather than a stale
-/// guess from the local interface scan, because a submenu built from detected
-/// interfaces would offer targets no rule can refer to.
-pub fn fetch_egresses_and_proxies(socket_path: &str) -> (Vec<Egress>, Vec<ProxyConfig>) {
+/// Network interfaces an egress can be given as a target: every TUN device
+/// and every physical NIC the Settings dialog offers, in its order.
+///
+/// Labels match what Settings writes into the target list, so a target added
+/// from the tray reads the same as one added from the dialog.
+pub fn egress_target_interfaces() -> Vec<(RouteTarget, String)> {
+    use core_types::RouteTarget;
+    let (tuns, devs) = list_net_interfaces();
+    let mut out: Vec<(RouteTarget, String)> = Vec::new();
+    out.extend(
+        tuns.into_iter()
+            .map(|name| (RouteTarget::Tun(name.clone()), format!("TUN: {name}"))),
+    );
+    out.extend(
+        devs.into_iter()
+            .map(|name| (RouteTarget::Device(name.clone()), format!("DEV: {name}"))),
+    );
+    out
+}
+
+/// Egresses, proxies and the interface candidates, as the tray's Egress routes
+/// submenus need them: the egress list gives the targets, the proxies give the
+/// names for `Proxy` targets, and the interfaces are what "Add target…" can
+/// offer. A daemon error yields empty lists rather than a stale guess from the
+/// local interface scan, because a submenu built from detected interfaces
+/// would offer targets no rule can refer to.
+pub fn fetch_egresses_and_proxies(
+    socket_path: &str,
+) -> (Vec<Egress>, Vec<ProxyConfig>, Vec<(RouteTarget, String)>) {
     let egresses = match send_request(socket_path, &ControlRequest::ListEgresses) {
         Ok(ControlResponse::EgressList(rows)) => merge_egress_availability(rows),
         _ => Vec::new(),
@@ -250,7 +273,24 @@ pub fn fetch_egresses_and_proxies(socket_path: &str) -> (Vec<Egress>, Vec<ProxyC
         Ok(ControlResponse::ProxyList(rows)) => rows,
         _ => Vec::new(),
     };
-    (egresses, proxies)
+    (egresses, proxies, egress_target_interfaces())
+}
+
+/// Add `target` to `egress_id` as its last fallback.
+pub fn add_egress_target(
+    socket_path: &str,
+    egress_id: &str,
+    target: &RouteTarget,
+) -> anyhow::Result<()> {
+    let request = ControlRequest::AddEgressTarget {
+        egress_id: egress_id.to_string(),
+        target: target.clone(),
+    };
+    match send_request(socket_path, &request)? {
+        ControlResponse::Ok => Ok(()),
+        ControlResponse::Error(e) => Err(anyhow::anyhow!(e)),
+        other => Err(anyhow::anyhow!("unexpected response: {other:?}")),
+    }
 }
 
 /// Ask the daemon to route `egress_id` through `target` while it is up.

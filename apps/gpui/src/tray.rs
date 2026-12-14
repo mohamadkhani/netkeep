@@ -47,6 +47,11 @@ pub enum TrayAction {
         egress_id: String,
         target: RouteTarget,
     },
+    /// Add `target` to this egress as its last fallback.
+    AddEgressTarget {
+        egress_id: String,
+        target: RouteTarget,
+    },
     /// Quit the whole app.
     Quit,
 }
@@ -59,10 +64,11 @@ pub enum TrayUpdate {
     /// A data-path failure was reported recently; `tips` are the newest ones.
     Alerts { active: bool, tips: Vec<String> },
     /// Egresses and proxies changed (edited in Settings, or a target was
-    /// chosen here), so the submenus are rebuilt.
+    /// chosen or added here), so the submenus are rebuilt.
     Egresses {
         egresses: Vec<Egress>,
         proxies: Vec<ProxyConfig>,
+        interfaces: Vec<(RouteTarget, String)>,
     },
 }
 
@@ -131,6 +137,10 @@ pub struct LogiTray {
     pub egresses: Vec<Egress>,
     /// Proxies, for naming `Proxy` targets by their human name.
     pub proxies: Vec<ProxyConfig>,
+    /// Network interfaces an egress can be given as a target, as
+    /// `(RouteTarget, label)` in the same order the Settings dialog lists them.
+    /// Mixed with `proxies` this is the candidate set for "Add target…".
+    pub interfaces: Vec<(RouteTarget, String)>,
     /// Transient amber blink for a new sustained-failure episode.
     blink: AlertBlink,
 }
@@ -149,6 +159,7 @@ impl LogiTray {
             alert_tips: Vec::new(),
             egresses: Vec::new(),
             proxies: Vec::new(),
+            interfaces: Vec::new(),
             blink: AlertBlink::default(),
         }
     }
@@ -311,13 +322,31 @@ impl LogiTray {
     }
 
     fn target_menu_items(&self, egress: &Egress) -> Vec<MenuItem<LogiTray>> {
+        let mut items: Vec<MenuItem<LogiTray>> = Vec::new();
         if egress.targets.is_empty() {
-            return vec![MenuItem::Standard(StandardItem {
+            items.push(MenuItem::Standard(StandardItem {
                 label: "System routing — no targets".into(),
                 enabled: false,
                 ..Default::default()
-            })];
+            }));
+        } else {
+            items.push(self.target_radio_group(egress));
         }
+
+        // Adding is offered for every egress, including one with no targets:
+        // that is the case where the user has nothing to pick and needs one.
+        // `eg-default` is the exception — its empty list *is* the system
+        // routing table, and the daemon refuses to give it outputs.
+        let add_items = if egress.is_system_default {
+            Vec::new()
+        } else {
+            self.add_target_menu_items(egress)
+        };
+        items.extend(add_items);
+        items
+    }
+
+    fn target_radio_group(&self, egress: &Egress) -> MenuItem<LogiTray> {
         // The front target that is actually usable is the one traffic uses.
         // When none is usable the daemon drops the flow (fail-close), so no
         // option may be marked — a tick would claim a route that does not exist.
@@ -350,7 +379,7 @@ impl LogiTray {
         let targets = egress.targets.clone();
         let available_for_click = available;
         let action_tx = self.action_tx.clone();
-        vec![MenuItem::RadioGroup(RadioGroup {
+        MenuItem::RadioGroup(RadioGroup {
             selected: active.unwrap_or(0),
             select: Box::new(move |_this: &mut LogiTray, index: usize| {
                 // `enabled: false` stops the host from graying the item, but
@@ -368,6 +397,60 @@ impl LogiTray {
                 }
             }),
             options,
+        })
+    }
+
+    /// "Add target…" listing every output the egress does not already have.
+    ///
+    /// The candidates are the same set the Settings dialog offers — TUN and
+    /// device interfaces from `/sys/class/net`, plus every configured proxy —
+    /// so the tray cannot add something Settings could not.
+    fn add_target_menu_items(&self, egress: &Egress) -> Vec<MenuItem<LogiTray>> {
+        let mut candidates: Vec<RouteTarget> = self
+            .interfaces
+            .iter()
+            .map(|(target, _)| target.clone())
+            .collect();
+        candidates.extend(
+            self.proxies
+                .iter()
+                .map(|p| RouteTarget::Proxy(p.id.clone())),
+        );
+        candidates.retain(|candidate| !egress.targets.contains(candidate));
+
+        let submenu: Vec<MenuItem<LogiTray>> = if candidates.is_empty() {
+            vec![MenuItem::Standard(StandardItem {
+                label: "Every output is already a target".into(),
+                enabled: false,
+                ..Default::default()
+            })]
+        } else {
+            candidates
+                .into_iter()
+                .map(|target| {
+                    let label = self.target_label(&target);
+                    // A target that is down can still be added: it is a
+                    // fallback for later, and `first_available_target()`
+                    // skips it while it is down.
+                    let egress_id = egress.id.clone();
+                    let action_tx = self.action_tx.clone();
+                    MenuItem::Standard(StandardItem {
+                        label,
+                        activate: Box::new(move |_this: &mut LogiTray| {
+                            let _ = action_tx.send(TrayAction::AddEgressTarget {
+                                egress_id: egress_id.clone(),
+                                target: target.clone(),
+                            });
+                        }),
+                        ..Default::default()
+                    })
+                })
+                .collect()
+        };
+        vec![MenuItem::SubMenu(SubMenu {
+            label: "Add target…".into(),
+            submenu,
+            ..Default::default()
         })]
     }
 
@@ -562,6 +645,7 @@ pub fn spawn_tray(
     nfqueue_enabled: bool,
     egresses: Vec<Egress>,
     proxies: Vec<ProxyConfig>,
+    interfaces: Vec<(RouteTarget, String)>,
 ) -> (
     std::sync::mpsc::Receiver<TrayAction>,
     tokio::sync::mpsc::UnboundedSender<TrayUpdate>,
@@ -577,6 +661,7 @@ pub fn spawn_tray(
     let mut tray = LogiTray::new(action_tx, token, nfqueue_enabled);
     tray.egresses = egresses;
     tray.proxies = proxies;
+    tray.interfaces = interfaces;
     std::thread::Builder::new()
         .name("ksni-tray".into())
         .spawn(move || {
@@ -618,12 +703,17 @@ pub fn spawn_tray(
                                                 t.alert_tips = tips;
                                                 t.blink.apply(active, Instant::now());
                                             }
-                                            TrayUpdate::Egresses { egresses, proxies } => {
+                                            TrayUpdate::Egresses {
+                                                egresses,
+                                                proxies,
+                                                interfaces,
+                                            } => {
                                                 // `menu()` is rebuilt from these
                                                 // fields, and ksni diffs the new
                                                 // tree against the old one.
                                                 t.egresses = egresses;
                                                 t.proxies = proxies;
+                                                t.interfaces = interfaces;
                                             }
                                         })
                                         .await;
@@ -713,6 +803,10 @@ mod tests {
         let mut tray = LogiTray::new(tx, Arc::new(Mutex::new(None)), false);
         tray.egresses = egresses;
         tray.proxies = proxies;
+        tray.interfaces = vec![
+            (RouteTarget::Tun("wg0".into()), "TUN: wg0".to_string()),
+            (RouteTarget::Device("eth0".into()), "DEV: eth0".to_string()),
+        ];
         tray
     }
 
@@ -743,11 +837,31 @@ mod tests {
     /// Pull the radio group out of an egress submenu's items.
     fn radio_group_of(tray: &LogiTray, egress: &Egress) -> RadioGroup<LogiTray> {
         let items = tray.target_menu_items(egress);
-        assert_eq!(items.len(), 1, "an egress with targets has one radio group");
         match items.into_iter().next() {
             Some(MenuItem::RadioGroup(group)) => group,
             other => panic!("expected a radio group, got {}", other.is_some()),
         }
+    }
+
+    /// The submenu that lets the user append a new target.
+    fn add_submenu_of(tray: &LogiTray, egress: &Egress) -> Option<Vec<MenuItem<LogiTray>>> {
+        tray.target_menu_items(egress)
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::SubMenu(sub) if sub.label == "Add target…" => Some(sub.submenu),
+                _ => None,
+            })
+    }
+
+    fn add_candidate_labels(tray: &LogiTray, egress: &Egress) -> Vec<String> {
+        add_submenu_of(tray, egress)
+            .expect("every non-default egress offers Add target…")
+            .into_iter()
+            .filter_map(|item| match item {
+                MenuItem::Standard(standard) => Some(standard.label),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The daemon walks the target list in order, so the menu must mark the
@@ -904,5 +1018,109 @@ mod tests {
             })
             .collect();
         assert_eq!(labels, vec!["name-eg-a", "name-eg-b"]);
+    }
+
+    // -------------------------------------------------------------------
+    // Add target
+    // -------------------------------------------------------------------
+
+    /// The motivating case: an egress with one target has nothing to pick
+    /// between, so the submenu has to let the user add a second one.
+    #[test]
+    fn single_target_egress_offers_the_outputs_it_does_not_have() {
+        let tray = tray_with(Vec::new(), vec![proxy("px1", true)]);
+        let eg = egress("eg-wifi", vec![RouteTarget::Device("wlan0".into())]);
+        assert_eq!(
+            add_candidate_labels(&tray, &eg),
+            vec!["TUN: wg0", "DEV: eth0", "PROXY: proxy-name-px1"]
+        );
+    }
+
+    #[test]
+    fn targets_the_egress_already_has_are_not_offered_again() {
+        let tray = tray_with(Vec::new(), vec![proxy("px1", true)]);
+        let eg = egress(
+            "eg-vpn",
+            vec![
+                RouteTarget::Tun("wg0".into()),
+                RouteTarget::Proxy("px1".into()),
+            ],
+        );
+        assert_eq!(add_candidate_labels(&tray, &eg), vec!["DEV: eth0"]);
+    }
+
+    /// Adding is also how an egress with no targets gets its first one — that
+    /// is the only way out of "System routing — no targets" from the tray.
+    #[test]
+    fn targetless_egress_can_still_add_a_first_target() {
+        let tray = tray_with(Vec::new(), vec![proxy("px1", true)]);
+        let eg = egress("eg-empty", Vec::new());
+        assert_eq!(
+            add_candidate_labels(&tray, &eg),
+            vec!["TUN: wg0", "DEV: eth0", "PROXY: proxy-name-px1"]
+        );
+    }
+
+    /// `eg-default`'s empty target list *is* the system routing table; the
+    /// daemon refuses to give it outputs, so the tray must not offer any.
+    #[test]
+    fn system_default_egress_offers_no_add_menu() {
+        let tray = tray_with(Vec::new(), vec![proxy("px1", true)]);
+        let mut eg = egress("eg-default", Vec::new());
+        eg.is_system_default = true;
+        assert!(add_submenu_of(&tray, &eg).is_none());
+    }
+
+    #[test]
+    fn add_submenu_says_so_when_nothing_is_left_to_add() {
+        let tray = tray_with(Vec::new(), vec![proxy("px1", true)]);
+        let eg = egress(
+            "eg-all",
+            vec![
+                RouteTarget::Tun("wg0".into()),
+                RouteTarget::Device("eth0".into()),
+                RouteTarget::Proxy("px1".into()),
+            ],
+        );
+        let items = add_submenu_of(&tray, &eg).expect("submenu is present");
+        match items.into_iter().next() {
+            Some(MenuItem::Standard(item)) => {
+                assert!(!item.enabled);
+                assert!(item.label.contains("already a target"));
+            }
+            _ => panic!("expected a disabled explanation item"),
+        }
+    }
+
+    #[test]
+    fn choosing_a_candidate_sends_an_add_request() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut tray = LogiTray::new(tx, Arc::new(Mutex::new(None)), false);
+        tray.proxies = vec![proxy("px1", true)];
+        tray.interfaces = vec![(RouteTarget::Tun("wg0".into()), "TUN: wg0".into())];
+        let eg = egress("eg-wifi", vec![RouteTarget::Device("wlan0".into())]);
+        // Rebuild with this tray's channel: the helpers above build a
+        // different tray, so take the items straight from `tray`.
+        let items = tray.target_menu_items(&eg);
+        let mut candidate = items
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::SubMenu(sub) if sub.label == "Add target…" => {
+                    sub.submenu.into_iter().next()
+                }
+                _ => None,
+            })
+            .expect("a candidate");
+        match &mut candidate {
+            MenuItem::Standard(standard) => (standard.activate)(&mut tray),
+            _ => panic!("expected a standard item"),
+        }
+        match rx.try_recv() {
+            Ok(TrayAction::AddEgressTarget { egress_id, target }) => {
+                assert_eq!(egress_id, "eg-wifi");
+                assert_eq!(target, RouteTarget::Tun("wg0".into()));
+            }
+            _ => panic!("expected an add request"),
+        }
     }
 }

@@ -157,6 +157,13 @@ fn build_request(cmd: args::Command) -> Result<ControlRequest, CliError> {
                     target,
                 })
             }
+            args::EgressAction::AddTarget { egress, target } => {
+                let target = parse_route_target(&target)?;
+                Ok(ControlRequest::AddEgressTarget {
+                    egress_id: egress,
+                    target,
+                })
+            }
         },
 
         args::Command::Proxy { action } => match action {

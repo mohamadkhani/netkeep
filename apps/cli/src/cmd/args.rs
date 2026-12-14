@@ -492,6 +492,18 @@ pub enum EgressAction {
         /// `proxy:<id>`.
         target: String,
     },
+
+    /// Add a target to an egress as its last fallback.
+    ///
+    /// The new target cannot change the route in use: it is appended, and
+    /// `move-target` is what makes it the active one.
+    AddTarget {
+        /// Egress ID to add to.
+        #[arg(short, long, help = "Egress ID")]
+        egress: String,
+        /// Target to add, as `tun:<name>`, `dev:<name>` or `proxy:<id>`.
+        target: String,
+    },
 }
 
 // ---------- Proxy ----------
