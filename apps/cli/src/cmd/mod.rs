@@ -164,6 +164,13 @@ fn build_request(cmd: args::Command) -> Result<ControlRequest, CliError> {
                     target,
                 })
             }
+            args::EgressAction::RemoveTarget { egress, target } => {
+                let target = parse_route_target(&target)?;
+                Ok(ControlRequest::RemoveEgressTarget {
+                    egress_id: egress,
+                    target,
+                })
+            }
         },
 
         args::Command::Proxy { action } => match action {

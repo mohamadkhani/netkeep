@@ -504,6 +504,18 @@ pub enum EgressAction {
         /// Target to add, as `tun:<name>`, `dev:<name>` or `proxy:<id>`.
         target: String,
     },
+
+    /// Remove a target from an egress.
+    ///
+    /// The last target cannot be removed: an egress with no targets means
+    /// system routing, so delete the egress instead.
+    RemoveTarget {
+        /// Egress ID to remove from.
+        #[arg(short, long, help = "Egress ID")]
+        egress: String,
+        /// Target to remove, as `tun:<name>`, `dev:<name>` or `proxy:<id>`.
+        target: String,
+    },
 }
 
 // ---------- Proxy ----------
