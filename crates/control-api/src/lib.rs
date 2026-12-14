@@ -86,6 +86,16 @@ pub enum ControlRequest {
         egress_id: String,
         target: RouteTarget,
     },
+    /// Remove a target from an egress's list.
+    ///
+    /// Refused when it is the egress's only target: an ordinary egress with no
+    /// targets is saved as "system routing", which would detach it from the
+    /// network without the user asking. `eg-default` and targetless egresses
+    /// have nothing to remove.
+    RemoveEgressTarget {
+        egress_id: String,
+        target: RouteTarget,
+    },
     // Proxy management
     UpsertProxy(ProxyConfig),
     DeleteProxy {
@@ -340,6 +350,9 @@ pub fn validate_request(req: &ControlRequest) -> Result<(), String> {
         ControlRequest::AddEgressTarget { egress_id, .. } if egress_id.trim().is_empty() => {
             Err("egress id cannot be empty".to_string())
         }
+        ControlRequest::RemoveEgressTarget { egress_id, .. } if egress_id.trim().is_empty() => {
+            Err("egress id cannot be empty".to_string())
+        }
         ControlRequest::UpsertEgress(eg) if eg.id.trim().is_empty() => {
             Err("egress id cannot be empty".to_string())
         }
@@ -490,6 +503,29 @@ mod tests {
     fn rejects_add_egress_target_with_empty_egress_id() {
         let req = ControlRequest::AddEgressTarget {
             egress_id: "  ".to_string(),
+            target: RouteTarget::Tun("wg0".to_string()),
+        };
+        assert_eq!(
+            validate_request(&req),
+            Err("egress id cannot be empty".to_string())
+        );
+    }
+
+    #[test]
+    fn remove_egress_target_round_trips_through_json() {
+        let req = ControlRequest::RemoveEgressTarget {
+            egress_id: "eg-vpn".to_string(),
+            target: RouteTarget::Device("eth0".to_string()),
+        };
+        let encoded = serde_json::to_string(&req).expect("serialize");
+        let decoded = serde_json::from_str::<ControlRequest>(&encoded).expect("deserialize");
+        assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn rejects_remove_egress_target_with_empty_egress_id() {
+        let req = ControlRequest::RemoveEgressTarget {
+            egress_id: String::new(),
             target: RouteTarget::Tun("wg0".to_string()),
         };
         assert_eq!(

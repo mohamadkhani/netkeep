@@ -409,6 +409,7 @@ impl<R: Repository> ControlService<R> {
             ControlRequest::DeleteEgress { .. } => "delete_egress",
             ControlRequest::MoveEgressTargetToFront { .. } => "move_egress_target_to_front",
             ControlRequest::AddEgressTarget { .. } => "add_egress_target",
+            ControlRequest::RemoveEgressTarget { .. } => "remove_egress_target",
             ControlRequest::UpsertProxy(_) => "upsert_proxy",
             ControlRequest::DeleteProxy { .. } => "delete_proxy",
             ControlRequest::ListProxies => "list_proxies",
@@ -726,6 +727,35 @@ impl<R: Repository> ControlService<R> {
                 } else {
                     ControlResponse::Error(format!(
                         "egress '{egress_id}' already has target {target:?}"
+                    ))
+                }
+            }
+            ControlRequest::RemoveEgressTarget { egress_id, target } => {
+                let Some(egress) = self.repo.get_egress(&egress_id) else {
+                    return ControlResponse::Error(format!("egress '{egress_id}' not found"));
+                };
+                if !egress.targets.contains(&target) {
+                    return ControlResponse::Error(format!(
+                        "egress '{egress_id}' has no such target: {target:?}"
+                    ));
+                }
+                // An ordinary egress with no targets is written as "system
+                // routing" by the UI. Removing the last one would silently
+                // detach it from the network; deleting the egress is the
+                // operation that means that.
+                if egress.targets.len() == 1 {
+                    return ControlResponse::Error(format!(
+                        "egress '{egress_id}' would have no targets left; delete the egress instead"
+                    ));
+                }
+                if self.repo.remove_target(&egress_id, &target) {
+                    // The route in use may have been the removed target, so
+                    // new connections have to re-resolve.
+                    self.routing_revision = self.routing_revision.wrapping_add(1);
+                    ControlResponse::Ok
+                } else {
+                    ControlResponse::Error(format!(
+                        "egress '{egress_id}' has no such target: {target:?}"
                     ))
                 }
             }
@@ -2625,5 +2655,119 @@ mod tests {
             egresses[0].targets.is_empty(),
             "the default egress must still mean system routing"
         );
+    }
+
+    /// Removing a target is how the tray's "Remove target" ends up. The
+    /// remaining targets keep their relative order, so the route in use does
+    /// not change unless the removed one was at the front.
+    #[test]
+    fn removing_a_target_keeps_the_others_in_order() {
+        let mut service = ControlService::new(InMemoryRuleRepository::default());
+        service.handle(ControlRequest::UpsertEgress(mk_egress(
+            "eg-multi",
+            vec![
+                RouteTarget::Tun("tun0".into()),
+                RouteTarget::Device("eth1".into()),
+                RouteTarget::Proxy("px1".into()),
+            ],
+        )));
+
+        let response = service.handle(ControlRequest::RemoveEgressTarget {
+            egress_id: "eg-multi".into(),
+            target: RouteTarget::Device("eth1".into()),
+        });
+        assert_eq!(response, ControlResponse::Ok);
+
+        let egresses = match service.handle(ControlRequest::ListEgresses) {
+            ControlResponse::EgressList(rows) => rows,
+            _ => panic!("expected egress list"),
+        };
+        assert_eq!(
+            egresses[0].targets,
+            vec![
+                RouteTarget::Tun("tun0".into()),
+                RouteTarget::Proxy("px1".into())
+            ]
+        );
+    }
+
+    /// Removing the front target must make the packet path fall through to
+    /// the next one, not keep using an interface that is no longer a target.
+    #[test]
+    fn removing_the_front_target_moves_the_route_to_the_next_one() {
+        let mut repo = InMemoryRuleRepository::default();
+        repo.upsert_proxy(&enabled_proxy("px-a"));
+        repo.upsert_proxy(&enabled_proxy("px-b"));
+        let mut service = ControlService::new(repo);
+        service.handle(ControlRequest::UpsertEgress(mk_egress(
+            "eg-vpn",
+            vec![
+                RouteTarget::Proxy("px-a".into()),
+                RouteTarget::Proxy("px-b".into()),
+            ],
+        )));
+        let flow = route_flow_to("eg-vpn");
+        service.handle(ControlRequest::AddRule(route_rule_for(
+            "eg-vpn",
+            "eg-vpn.example.com",
+        )));
+
+        service.handle(ControlRequest::RemoveEgressTarget {
+            egress_id: "eg-vpn".into(),
+            target: RouteTarget::Proxy("px-a".into()),
+        });
+
+        assert_eq!(
+            service.register(flow, 10),
+            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-b".into()))),
+            "the packet path must use the target that is still there"
+        );
+    }
+
+    /// An egress with no targets means "system routing" in the UI, so
+    /// removing the last target would detach it from the network silently.
+    #[test]
+    fn removing_the_last_target_is_refused() {
+        let mut service = ControlService::new(InMemoryRuleRepository::default());
+        service.handle(ControlRequest::UpsertEgress(mk_egress(
+            "eg-vpn",
+            vec![RouteTarget::Tun("wg0".into())],
+        )));
+
+        let response = service.handle(ControlRequest::RemoveEgressTarget {
+            egress_id: "eg-vpn".into(),
+            target: RouteTarget::Tun("wg0".into()),
+        });
+        assert!(matches!(response, ControlResponse::Error(_)));
+
+        let egresses = match service.handle(ControlRequest::ListEgresses) {
+            ControlResponse::EgressList(rows) => rows,
+            _ => panic!("expected egress list"),
+        };
+        assert_eq!(egresses[0].targets, vec![RouteTarget::Tun("wg0".into())]);
+    }
+
+    #[test]
+    fn removing_an_unknown_target_or_egress_is_rejected() {
+        let mut service = ControlService::new(InMemoryRuleRepository::default());
+        service.handle(ControlRequest::UpsertEgress(mk_egress(
+            "eg-multi",
+            vec![
+                RouteTarget::Tun("wg0".into()),
+                RouteTarget::Device("eth0".into()),
+            ],
+        )));
+
+        let bad_target = service.handle(ControlRequest::RemoveEgressTarget {
+            egress_id: "eg-multi".into(),
+            target: RouteTarget::Device("eth9".into()),
+        });
+        assert!(matches!(bad_target, ControlResponse::Error(_)));
+
+        let bad_egress = service.handle(ControlRequest::RemoveEgressTarget {
+            egress_id: "eg-missing".into(),
+            target: RouteTarget::Tun("wg0".into()),
+        });
+        assert!(matches!(bad_egress, ControlResponse::Error(_)));
     }
 }
