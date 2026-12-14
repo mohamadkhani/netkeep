@@ -145,7 +145,7 @@ Rows are shown in daemon-returned order (priority-descending); do not re-sort cl
 - Col 2: Comma-separated target list (via `route_summary_with_proxy_lookup` — displays proxy names, not IDs)
 - Col 3: DNS servers (or `—`)
 - Col 4: `table_badge` — ACTIVE/INACTIVE
-- Col 5: Edit button + Delete button (`action_btn`); hidden for system-default egress
+- Col 5: Edit button + Delete button (`action_btn`). The system-default egress shows Edit only, because its DNS list is the machine-wide default resolver and it has no output to delete.
 
 **Proxy name resolution:** `EgressDelegate` holds a `proxies: Vec<ProxyConfig>` field (synced alongside egresses in `sync_tables`) so the Targets column can resolve proxy IDs to human-readable names.
 
@@ -322,7 +322,9 @@ fn open_proxy_form_dialog(
 }
 ```
 
-**Pattern for egress form** (`open_egress_form_dialog`) is identical — fields differ (Name, Color, Targets CSV, DNS CSV). The `parse_targets_csv` helper converts the targets text field into `Vec<RouteTarget>`.
+**Pattern for egress form** (`open_egress_form_dialog`) is identical for user egresses — fields differ (Name, Color, Targets CSV, DNS CSV). The `parse_targets_csv` helper converts the targets text field into `Vec<RouteTarget>`.
+
+**Default DNS** lives on the system-default egress (`eg-default`, the "Default Route" row). Its form hides the routing-target picker and keeps only the Name/Color/DNS fields; saving preserves `is_system_default` and writes an empty target list. Those DNS servers are used for queries with no matching rule and for a matched egress that has no resolvers of its own, before the system resolver. See [`docs/dns-forwarder.md`](dns-forwarder.md#default-dns) for the precedence.
 
 **Rule form** (`open_rule_form_dialog`) adds one conditional field: a **PROCESS PRIORITY** HIGH/LOW selector, shown only when destination type is `Any` (a `process + Any` rule). This is the ladder slot choice — `High` (base 7) or `Low` (base 2). The selector is hidden for every other destination, since those are ranked by destination specificity and the choice does not apply.
 

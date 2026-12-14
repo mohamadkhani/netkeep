@@ -970,10 +970,10 @@ impl SettingsApp {
         if let TableEvent::DoubleClickedRow(row_ix) = event {
             let egresses = &self.state.read(cx).egresses;
             if let Some(egress) = egresses.get(*row_ix) {
-                if !egress.is_system_default {
-                    let egress = egress.clone();
-                    self.open_egress_form_dialog(Some(egress), window, cx);
-                }
+                // The system-default egress has no output, but its DNS list is
+                // the configurable fallback resolver; keep it editable.
+                let egress = egress.clone();
+                self.open_egress_form_dialog(Some(egress), window, cx);
             }
         }
     }
@@ -1006,6 +1006,10 @@ impl SettingsApp {
         let socket_path = self.state.read(cx).socket_path.clone();
 
         let is_edit = existing.is_some();
+        let is_default = existing
+            .as_ref()
+            .map(|e| e.is_system_default)
+            .unwrap_or(false);
         let existing_id = existing.as_ref().map(|e| e.id.clone());
         let init_name = existing
             .as_ref()
@@ -1068,7 +1072,13 @@ impl SettingsApp {
         let dns_c = dns_input.clone();
 
         let hdr_icon = if is_edit { "✏" } else { "⊕" };
-        let hdr_title = if is_edit { "EDIT EGRESS" } else { "ADD EGRESS" };
+        let hdr_title = if is_default {
+            "EDIT DEFAULT DNS"
+        } else if is_edit {
+            "EDIT EGRESS"
+        } else {
+            "ADD EGRESS"
+        };
         let ok_label = if is_edit { "Save" } else { "Add Egress" };
 
         window.open_dialog(cx, move |dialog, _, _cx| {
@@ -1282,15 +1292,23 @@ impl SettingsApp {
                     let name = name_i.read(cx).value().to_string();
                     let color = color_i.read(cx).value().to_string();
                     let dns_s = dns_i.read(cx).value().to_string();
-                    let targets_vec = match tl_ok.lock().unwrap().targets_for_save() {
-                        Ok(targets) => targets,
-                        Err(message) => {
-                            *error_ok.lock().unwrap() = Some(message.into());
-                            cx.refresh_windows();
-                            return false;
-                        }
+                    // The default route deliberately has no output; only its
+                    // DNS list is configurable. Every other egress must keep
+                    // at least one output, or saving would silently detach it
+                    // from the network.
+                    let targets = if is_default {
+                        Vec::new()
+                    } else {
+                        let targets_vec = match tl_ok.lock().unwrap().targets_for_save() {
+                            Ok(targets) => targets,
+                            Err(message) => {
+                                *error_ok.lock().unwrap() = Some(message.into());
+                                cx.refresh_windows();
+                                return false;
+                            }
+                        };
+                        helpers::parse_targets_csv(&targets_vec.join(","))
                     };
-                    let targets = helpers::parse_targets_csv(&targets_vec.join(","));
                     let dns = helpers::parse_dns_csv(&dns_s);
                     let id = eid
                         .clone()
@@ -1309,8 +1327,8 @@ impl SettingsApp {
                         },
                         targets,
                         dns_servers: dns,
-                        is_system_default: false,
-                        is_available: false,
+                        is_system_default: is_default,
+                        is_available: is_default,
                     };
                     let to_send = egress.clone();
                     let sock_c = sock.clone();
@@ -1432,11 +1450,13 @@ impl SettingsApp {
                                         ),
                                 ),
                         )
-                        // Routing Targets
-                        .child(
-                            v_flex()
-                                .gap(px(6.))
-                                .child(field_label("ROUTING TARGETS"))
+                        // Routing Targets. The system-default egress has no
+                        // output; only its fallback DNS list is configurable.
+                        .when(!is_default, |el| {
+                            el.child(
+                                v_flex()
+                                    .gap(px(6.))
+                                    .child(field_label("ROUTING TARGETS"))
                                 // Current target list
                                 .child(
                                     div()
@@ -1611,14 +1631,25 @@ impl SettingsApp {
                                 .when_some(current_error.clone(), |el, message| {
                                     el.child(div().text_size(px(12.)).text_color(colors::error()).child(message))
                                 }),
-                        )
+                            )
+                        })
+                        .when(is_default, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(colors::muted())
+                                    .child("The default route has no output. Its DNS servers are used when no egress DNS is configured."),
+                            )
+                        })
                         // DNS
                         .child(
                             v_flex()
                                 .gap(px(4.))
-                                .child(field_label(
-                                    "DNS SERVERS  (comma-separated, empty = system)",
-                                ))
+                                .child(field_label(if is_default {
+                                    "DEFAULT DNS SERVERS  (comma-separated, empty = system)"
+                                } else {
+                                    "DNS SERVERS  (comma-separated, empty = system)"
+                                }))
                                 .child(Input::new(&dns_c)),
                         ),
                 )
