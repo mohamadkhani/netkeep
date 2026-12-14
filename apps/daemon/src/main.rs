@@ -11,7 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod metrics;
 mod proxy_routes;
 
-use dns_tracker::forwarder::{DnsForwarder, EgressResolver, FwmarkResolver, SystemDns};
+use dns_tracker::forwarder::{
+    DefaultDns, DnsForwarder, DnsForwarderConfig, EgressResolver, FwmarkResolver, SystemDns,
+};
 use dns_tracker::{DnsTracker, DnsTrackerSlot, SockTracker};
 
 use control_api::{ControlRequest, ControlResponse, PushNotification};
@@ -729,6 +731,8 @@ struct DaemonRuntime {
     route_mark_base: u32,
     /// Live proxy redirects, including outputs selected after startup.
     proxy_routes: Arc<Mutex<proxy_routes::ProxyRoutes>>,
+    /// User-configured fallback resolvers, shared with the DNS forwarder.
+    default_dns: DefaultDns,
 }
 
 /// Decision returned by [`plan_nfqueue_toggle`]. Splitting the gate logic from
@@ -783,6 +787,17 @@ fn handle_client(
         serde_json::from_str(line.trim_end()).map_err(|e| e.to_string())?;
 
     let is_subscribe = matches!(request, ControlRequest::SubscribeToPending);
+    // The system-default egress is where the settings UI stores the fallback
+    // DNS. Pick the new list out before the request is consumed, and apply it
+    // to the shared forwarder cell only after the service accepts the write.
+    let default_dns_update = match &request {
+        ControlRequest::UpsertEgress(egress)
+            if egress.is_system_default || egress.id == "eg-default" =>
+        {
+            Some(egress.dns_servers.clone())
+        }
+        _ => None,
+    };
 
     let response = if matches!(request, ControlRequest::Unlock) {
         let on_console = peer_pid(&stream).map(is_physical_console).unwrap_or(false);
@@ -842,6 +857,14 @@ fn handle_client(
             .map_err(|_| "service lock poisoned".to_string())?;
         svc.handle(request)
     };
+
+    if matches!(&response, ControlResponse::Ok) {
+        if let Some(servers) = default_dns_update {
+            if let Ok(mut current) = runtime.default_dns.lock() {
+                *current = servers;
+            }
+        }
+    }
 
     let mut writer = &stream;
     let payload = serde_json::to_string(&response).map_err(|e| e.to_string())?;
@@ -978,6 +1001,15 @@ fn main() {
 
     // Bug 5: restore pending decisions that haven't expired.
     let live_pending = repo.list_live_pending(startup_now);
+
+    // The system-default egress carries the user-configured fallback DNS.
+    // Read it before the repository moves into the service; the forwarder
+    // shares the cell so a settings change applies without a restart.
+    let default_dns: DefaultDns = Arc::new(Mutex::new(
+        repo.get_default_egress()
+            .map(|egress| egress.dns_servers)
+            .unwrap_or_default(),
+    ));
 
     let decision_engine = DecisionEngine::new(
         DEFAULT_PENDING_LIMIT,
@@ -1141,15 +1173,16 @@ fn main() {
         let fwmark_resolver: FwmarkResolver =
             Arc::new(|target: &RouteTarget| ensure_route_mark(target).ok());
 
-        match DnsForwarder::bind(
-            dns_tracker_slot,
+        match DnsForwarder::bind(DnsForwarderConfig {
+            tracker: dns_tracker_slot,
             egress_resolver,
             fwmark_resolver,
             system_dns,
-            dns_cache.clone(),
-            enforcer::DAEMON_BYPASS_MARK,
-            Some(Arc::clone(&alert_sink)),
-        ) {
+            default_dns: default_dns.clone(),
+            dns_cache: dns_cache.clone(),
+            daemon_mark: enforcer::DAEMON_BYPASS_MARK,
+            alerts: Some(Arc::clone(&alert_sink)),
+        }) {
             Ok(forwarder) => {
                 std::thread::spawn(move || forwarder.run());
                 eprintln!("dns-forwarder: started on 127.0.0.1:53");
@@ -1407,6 +1440,7 @@ fn main() {
         nfqueue_num,
         route_mark_base,
         proxy_routes,
+        default_dns,
     };
 
     for stream in listener.incoming() {

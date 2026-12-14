@@ -651,7 +651,14 @@ impl<R: Repository> ControlService<R> {
                 egresses.sort_by(|a, b| a.id.cmp(&b.id));
                 ControlResponse::EgressList(egresses)
             }
-            ControlRequest::UpsertEgress(egress) => {
+            ControlRequest::UpsertEgress(mut egress) => {
+                // The seeded system-default row is the home of the fallback
+                // DNS list. A client that omits the flag (the CLI does unless
+                // `--default` is passed) must not turn it into an ordinary
+                // egress and silently drop the default resolvers.
+                if egress.id == "eg-default" {
+                    egress.is_system_default = true;
+                }
                 self.repo.upsert_egress(&egress);
                 self.routing_revision = self.routing_revision.wrapping_add(1);
                 ControlResponse::Ok
@@ -1232,8 +1239,8 @@ impl<R: Repository> FlowRegistrar for ControlService<R> {
 mod tests {
     use control_api::{ControlRequest, ControlResponse};
     use core_types::{
-        DestinationMatcher, DomainSource, FlowContext, FlowDirection, FlowState, ProcessPriority,
-        Rule, RuleAction, RuleDuration, TransportProtocol,
+        DestinationMatcher, DomainSource, Egress, FlowContext, FlowDirection, FlowState,
+        ProcessPriority, Rule, RuleAction, RuleDuration, TransportProtocol,
     };
     use state_store::InMemoryRuleRepository;
 
@@ -2267,5 +2274,30 @@ mod tests {
             service.decision_engine.is_pending(&ssh_pending),
             "a curl rule must never answer an ssh dialog"
         );
+    }
+
+    #[test]
+    fn upserting_eg_default_keeps_the_system_default_flag() {
+        let mut service = ControlService::new(InMemoryRuleRepository::default());
+        service.handle(ControlRequest::UpsertEgress(Egress {
+            id: "eg-default".into(),
+            name: "Default Route".into(),
+            color: "#6b7280".into(),
+            targets: Vec::new(),
+            dns_servers: vec!["9.9.9.9".into()],
+            is_system_default: false,
+            is_available: true,
+        }));
+
+        let egresses = match service.handle(ControlRequest::ListEgresses) {
+            ControlResponse::EgressList(rows) => rows,
+            _ => panic!("expected egress list"),
+        };
+        let default = egresses
+            .iter()
+            .find(|e| e.id == "eg-default")
+            .expect("default egress");
+        assert!(default.is_system_default);
+        assert_eq!(default.dns_servers, vec!["9.9.9.9"]);
     }
 }

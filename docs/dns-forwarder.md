@@ -14,7 +14,10 @@ The correct behaviour is: **DNS for a domain must be resolved through the same e
 
 A DNS forwarder on `127.0.0.1:53` intercepts all DNS queries from the system, identifies the source process via eBPF, matches the `(process, domain)` pair against the rule engine, and resolves through the egress's configured DNS servers.
 
-If no rule matches, the query is forwarded to the system default DNS.
+If no rule matches, the query goes to the configured default DNS; when no
+default is configured, it is forwarded to the system default DNS. A matched
+egress with no `dns_servers` uses the same default before falling back to the
+system resolver.
 
 ## Components
 
@@ -61,7 +64,7 @@ fn lookup(&self, src_ip: Ipv4Addr, src_port: u16) -> Option<DnsQueryInfo>
      - Proxy   → SOCKS5 CONNECT to dns_server:53, send raw query, relay response
      - Tun     → UDP socket with SO_MARK, hickory-resolver to egress DNS servers
      - Device  → UDP socket with SO_BINDTODEVICE, hickory-resolver to egress DNS servers
-5. No match  → forward raw query to system default DNS (read from /etc/resolv.conf before we overwrite it)
+5. No match  → resolve through the configured default DNS; if none is set, forward the raw query to system default DNS (read from /etc/resolv.conf before we overwrite it)
 6. sendto()  → response back to app
 7. Populate SniDnsCache: ip → domain (helps transparent proxy use hostnames for SOCKS CONNECT)
 ```
@@ -83,21 +86,49 @@ resolution", not "resolution via the wrong network".
 configured.** Answering SERVFAIL there is permanent, not transient, and it used
 to take every domain that egress covers offline once exe-pinned `Route` rules
 started matching DNS queries (1 205 SERVFAIL lines on 2026-11-15, 9 972 on
-2026-11-16). For that case only, the forwarder resolves through system DNS,
-logs
+2026-11-16). For that case the forwarder uses the configured default DNS; when
+none is configured it resolves through system DNS, logs
 
 ```
 egress <target> matched for '<domain>' but has no DNS servers configured;
-resolving through system DNS instead (configure DNS servers on this egress to
-keep the query on its path)
+resolving through system DNS instead (configure DNS servers on this egress, or
+a default DNS in settings, to keep the query on its path)
 ```
 
 and emits an `EgressAlertKind::NoResolver` alert, so the tray and the activity
 log show it. The leak is deliberate and visible, not silent; configure
-`dns_servers` on the egress to keep its domains on its path. The decision is
-recorded in
+`dns_servers` on the egress or a default DNS to keep its domains on a chosen
+path. The decision is recorded in
 [`docs/investigations/2026-11-misattribution.md`](investigations/2026-11-misattribution.md)
 §10.
+
+### Default DNS
+
+The system-default egress (`eg-default`, the "Default Route" row in Settings →
+Egress) carries an optional `dns_servers` list. That list is the machine-wide
+default resolver; it is stored in the same `egress_dns_servers` table as every
+other egress and can be edited from the egress form (the form hides the output
+picker for this row because the default route has no output).
+
+Precedence:
+
+1. A matched egress with `dns_servers` → those servers.
+2. A matched egress with no `dns_servers`, or no matching rule → the default
+   DNS list.
+3. No default configured → system DNS.
+
+The default is sent as plain UDP (with the daemon bypass mark), not through a
+proxy. To keep a domain on a proxy path, configure resolvers on that egress or
+add a `Route` rule; the default is the fallback for everything else. A failing
+default is logged, emits an `EgressAlertKind::DnsFailed` alert with target
+`default-dns`, and falls back to system DNS so a temporarily unreachable
+default does not leave the machine unresolvable.
+
+CLI:
+
+```bash
+netkeep-cli egress upsert --id eg-default "Default Route" --default --dns 1.1.1.1
+```
 
 ### 3. Daemon Integration
 
@@ -138,7 +169,8 @@ DNS rule matching uses the same `policy_engine::resolve_action` function used by
 | `process=brave, domain=*.foo.com → Route → Proxy` | brave sends query for `sub.foo.com` | Resolve via proxy DNS |
 | `process=brave, domain=None → Route → Proxy` | brave sends any query | Resolve via proxy DNS |
 | `process=None, domain=*.foo.com → Route → Tun` | any process queries `sub.foo.com` | Resolve via tun DNS |
-| No matching rule | anything | Forward to system DNS |
+| No matching rule | anything | Default DNS, else system DNS |
+| Matched egress with no `dns_servers` | anything | Default DNS, else system DNS |
 
 Process-only rules (no domain filter) match all DNS queries from that process. Domain-only rules match regardless of process. Both/neither follow the same specificity rules as NFQUEUE.
 

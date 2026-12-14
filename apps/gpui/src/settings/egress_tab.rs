@@ -173,12 +173,30 @@ impl TableDelegate for EgressDelegate {
                 };
                 table_badge(label, color)
             }
-            // Controls (test + edit + delete for non-system)
+            // Controls (test + edit + delete for non-system; the default
+            // route has only an edit action, for its fallback DNS list)
             6 => {
-                if egress.is_system_default {
-                    return div().into_any_element();
-                }
                 let eid = egress.id.clone();
+                if egress.is_system_default {
+                    let egress_edit = egress.clone();
+                    let state_edit = self.state_weak.clone();
+                    return div()
+                        .flex()
+                        .items_center()
+                        .child(
+                            action_btn(format!("eg-edit-{eid}"), "Edit", colors::primary())
+                                .on_click(move |_, _, cx| {
+                                    let egress = egress_edit.clone();
+                                    if let Some(st) = state_edit.upgrade() {
+                                        cx.update_entity(&st, |s: &mut SettingsState, cx| {
+                                            s.egress_edit_request = Some(egress);
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        )
+                        .into_any_element();
+                }
                 let socket_path = self.socket_path.clone();
                 let weak = self.state_weak.clone();
 

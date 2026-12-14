@@ -11,11 +11,19 @@
 //! gnome-appindicator-provide-xdg-activation-token memory.
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ksni::{
     menu::{MenuItem, StandardItem},
     Category, Icon, Tray,
 };
+
+/// How long the icon blinks after a sustained-failure episode starts. After
+/// this window the icon returns to its normal state even while failures
+/// continue; the tooltip keeps listing them.
+const ALERT_BLINK_SECS: u64 = 10;
+/// Half-period of the blink (one on/off step).
+const ALERT_BLINK_INTERVAL_MS: u64 = 500;
 
 /// The last compositor-provided activation token, shared between the SNI
 /// service thread (which receives it) and the menu-item click handlers.
@@ -45,6 +53,52 @@ pub enum TrayUpdate {
     Alerts { active: bool, tips: Vec<String> },
 }
 
+/// Transient blink state for a sustained-failure episode.
+///
+/// Amber is shown only while the blink is in its on phase. When the window
+/// expires, `until` clears and the icon returns to the normal colour even if
+/// `active` stays true; the tooltip still reports the failures.
+#[derive(Debug, Default)]
+struct AlertBlink {
+    active: bool,
+    until: Option<Instant>,
+    on: bool,
+}
+
+impl AlertBlink {
+    /// Start a blink when the episode transitions from quiet to active.
+    /// Repeated `active` updates do not restart an ongoing or finished blink.
+    fn apply(&mut self, active: bool, now: Instant) {
+        if active && !self.active {
+            self.until = Some(now + Duration::from_secs(ALERT_BLINK_SECS));
+            self.on = true;
+        } else if !active {
+            self.until = None;
+            self.on = false;
+        }
+        self.active = active;
+    }
+
+    /// Advance the animation. Returns true when the visible state changed.
+    fn tick(&mut self, now: Instant) -> bool {
+        let Some(until) = self.until else {
+            return false;
+        };
+        if now >= until {
+            self.until = None;
+            self.on = false;
+            true
+        } else {
+            self.on = !self.on;
+            true
+        }
+    }
+
+    fn amber(&self) -> bool {
+        self.active && self.until.is_some() && self.on
+    }
+}
+
 /// Netkeep's SNI tray.
 pub struct LogiTray {
     /// Last token delivered by the host before a click; consumed by menu handlers.
@@ -53,11 +107,14 @@ pub struct LogiTray {
     pub action_tx: std::sync::mpsc::Sender<TrayAction>,
     /// Whether network interception is currently enabled (drives the icon).
     pub nfqueue_enabled: bool,
-    /// A proxy or egress failed in the last few minutes. Turns the icon amber:
-    /// interception can be "on" while connections are silently breaking.
+    /// A proxy or egress failed repeatedly in the recent window. Starts a
+    /// short amber blink and keeps the failures in the tooltip: interception
+    /// can be "on" while connections are silently breaking.
     pub alert_active: bool,
     /// Newest failures, one line each, shown in the tooltip.
     pub alert_tips: Vec<String>,
+    /// Transient amber blink for a new sustained-failure episode.
+    blink: AlertBlink,
 }
 
 impl LogiTray {
@@ -72,6 +129,7 @@ impl LogiTray {
             nfqueue_enabled,
             alert_active: false,
             alert_tips: Vec::new(),
+            blink: AlertBlink::default(),
         }
     }
 }
@@ -97,7 +155,10 @@ impl Tray for LogiTray {
         String::new()
     }
     fn icon_pixmap(&self) -> Vec<Icon> {
-        let color = if self.alert_active {
+        // `blink.amber()` is true only during the short on-phase of a new
+        // alert episode. A long-running failure leaves `alert_active` true so
+        // the tooltip stays honest, but the icon returns to its normal colour.
+        let color = if self.blink.amber() {
             crate::colors::TRAY_ALERT
         } else if self.nfqueue_enabled {
             crate::colors::TRAY_ACTIVE
@@ -370,6 +431,12 @@ pub fn spawn_tray(
                 match handle {
                     Ok(handle) => {
                         crate::diag_log("tray: ksni service spawned");
+                        // Half-period timer for the transient amber blink.
+                        // ksni only re-emits properties that actually changed,
+                        // so ticking outside a blink is a cheap no-op.
+                        let mut blink_tick =
+                            tokio::time::interval(Duration::from_millis(ALERT_BLINK_INTERVAL_MS));
+                        blink_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         // Hold the handle until stopped. Meanwhile, apply any
                         // incoming NFQUEUE-state updates so the icon refreshes.
                         loop {
@@ -387,7 +454,15 @@ pub fn spawn_tray(
                                             TrayUpdate::Alerts { active, tips } => {
                                                 t.alert_active = active;
                                                 t.alert_tips = tips;
+                                                t.blink.apply(active, Instant::now());
                                             }
+                                        })
+                                        .await;
+                                }
+                                _ = blink_tick.tick() => {
+                                    handle
+                                        .update(|t| {
+                                            t.blink.tick(Instant::now());
                                         })
                                         .await;
                                 }
@@ -404,4 +479,59 @@ pub fn spawn_tray(
         .expect("spawn ksni thread");
 
     (action_rx, state_tx, stop_tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alert_blink_starts_only_on_a_new_episode() {
+        let t0 = Instant::now();
+        let mut blink = AlertBlink::default();
+
+        blink.apply(true, t0);
+        assert!(blink.amber(), "a fresh episode starts in the amber phase");
+        let first_until = blink.until.expect("blink window set");
+
+        // Repeated active updates must not extend or restart the window.
+        blink.apply(true, t0 + Duration::from_secs(1));
+        assert_eq!(blink.until, Some(first_until));
+    }
+
+    #[test]
+    fn alert_blink_toggles_and_then_returns_to_normal() {
+        let t0 = Instant::now();
+        let mut blink = AlertBlink::default();
+        blink.apply(true, t0);
+
+        // Both phases are visible within the window.
+        assert!(blink.tick(t0 + Duration::from_millis(500)));
+        assert!(!blink.amber());
+        assert!(blink.tick(t0 + Duration::from_millis(1000)));
+        assert!(blink.amber());
+
+        // After the window the icon is normal even though the episode is live.
+        assert!(blink.tick(t0 + Duration::from_secs(ALERT_BLINK_SECS + 1)));
+        assert!(!blink.amber());
+        assert!(blink.active);
+        assert_eq!(blink.until, None);
+
+        // A still-active update does not start a second blink.
+        blink.apply(true, t0 + Duration::from_secs(ALERT_BLINK_SECS + 2));
+        assert!(!blink.amber());
+    }
+
+    #[test]
+    fn alert_blink_clears_when_the_episode_ends() {
+        let t0 = Instant::now();
+        let mut blink = AlertBlink::default();
+        blink.apply(true, t0);
+        assert!(blink.amber());
+
+        blink.apply(false, t0 + Duration::from_millis(100));
+        assert!(!blink.amber());
+        assert!(!blink.active);
+        assert_eq!(blink.until, None);
+    }
 }

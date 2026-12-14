@@ -130,6 +130,45 @@ pub type EgressResolver =
 /// Returns `None` if no mark is available (fall back to plain UDP).
 pub type FwmarkResolver = Arc<dyn Fn(&RouteTarget) -> Option<u32> + Send + Sync>;
 
+/// Servers used when no rule matches, or when the matched egress has no
+/// resolvers of its own. Shared with the control service so the settings UI
+/// can update it without restarting the forwarder.
+pub type DefaultDns = Arc<Mutex<Vec<String>>>;
+
+/// Dependencies the forwarder needs at startup. Grouped so the constructor
+/// does not grow a positional argument list as more data-path sinks land.
+pub struct DnsForwarderConfig {
+    pub tracker: Arc<DnsTrackerSlot>,
+    pub egress_resolver: EgressResolver,
+    pub fwmark_resolver: FwmarkResolver,
+    pub system_dns: Option<SystemDns>,
+    pub default_dns: DefaultDns,
+    pub dns_cache: SniDnsCache,
+    pub daemon_mark: u32,
+    pub alerts: Option<EgressAlertSink>,
+}
+
+/// Which resolvers a query should use, in precedence order.
+#[derive(Debug, PartialEq, Eq)]
+enum DnsPlan {
+    /// The matched egress has its own resolvers.
+    Egress,
+    /// No egress resolvers, or no rule matched: use the configured default.
+    Default,
+    /// Nothing configured: use the system resolver.
+    System,
+}
+
+fn select_dns_plan(egress_dns: Option<&[String]>, default_dns: &[String]) -> DnsPlan {
+    match egress_dns {
+        Some(servers) if !servers.is_empty() => DnsPlan::Egress,
+        Some(_) if !default_dns.is_empty() => DnsPlan::Default,
+        Some(_) => DnsPlan::System,
+        None if !default_dns.is_empty() => DnsPlan::Default,
+        None => DnsPlan::System,
+    }
+}
+
 /// The system DNS address to use when no rule matches.
 /// Read from `/etc/resolv.conf` before we bind on port 53.
 #[derive(Clone, Debug)]
@@ -206,6 +245,9 @@ pub struct DnsForwarder {
     egress_resolver: EgressResolver,
     fwmark_resolver: FwmarkResolver,
     system_dns: Option<SystemDns>,
+    /// Configured default resolvers (from the settings UI). Used before
+    /// system DNS for unmatched queries and for egresses with no resolvers.
+    default_dns: DefaultDns,
     dns_cache: SniDnsCache,
     /// Cache of proxy configs keyed by proxy_id to avoid per-query SQLite opens.
     proxy_cache: Arc<Mutex<HashMap<String, ProxyConfig>>>,
@@ -223,25 +265,29 @@ impl DnsForwarder {
     /// Create a new forwarder bound to `127.0.0.1:53`.
     ///
     /// `egress_resolver` — called with `(process_name, domain)` to find the
-    /// routing target and DNS servers. Returns `None` to fall through to system DNS.
+    /// routing target and DNS servers. Returns `None` to use the configured
+    /// default DNS, then system DNS if no default is set.
     ///
     /// `fwmark_resolver` — called with `&RouteTarget` to obtain the fwmark for
     /// policy routing (used by Tun egress). Returns `None` to fall back to plain UDP.
     ///
-    /// `dns_cache` — shared IP→domain cache populated from DNS response A/AAAA records.
+    /// `default_dns` — configured resolvers used before system DNS for
+    /// unmatched queries and for egresses without their own resolvers.
     ///
     /// `daemon_mark` — fwmark stamped on all daemon-originated sockets so
     /// nftables bypasses NFQUEUE. Must be `>= ROUTE_MARK_BASE` (20000).
     /// Pass 0 to disable marking (e.g. in tests).
-    pub fn bind(
-        tracker: Arc<DnsTrackerSlot>,
-        egress_resolver: EgressResolver,
-        fwmark_resolver: FwmarkResolver,
-        system_dns: Option<SystemDns>,
-        dns_cache: SniDnsCache,
-        daemon_mark: u32,
-        alerts: Option<EgressAlertSink>,
-    ) -> std::io::Result<Self> {
+    pub fn bind(config: DnsForwarderConfig) -> std::io::Result<Self> {
+        let DnsForwarderConfig {
+            tracker,
+            egress_resolver,
+            fwmark_resolver,
+            system_dns,
+            default_dns,
+            dns_cache,
+            daemon_mark,
+            alerts,
+        } = config;
         let socket = UdpSocket::bind("127.0.0.1:53")?;
         socket.set_read_timeout(Some(Duration::from_secs(30)))?;
         eprintln!(
@@ -255,6 +301,7 @@ impl DnsForwarder {
             egress_resolver,
             fwmark_resolver,
             system_dns,
+            default_dns,
             dns_cache,
             proxy_cache: Arc::new(Mutex::new(HashMap::new())),
             daemon_mark,
@@ -324,41 +371,71 @@ impl DnsForwarder {
             domain
         );
 
-        // Match rule: (process, domain) → (egress target, dns servers).
+        // Resolve with the egress's own resolvers when it has any. A matched
+        // egress with no resolvers, and a query with no matching rule, use the
+        // configured default DNS before the network resolver. The default is
+        // an explicit user choice; system DNS remains the last resort so a
+        // broken default does not take the whole machine offline.
+        let default_dns = self
+            .default_dns
+            .lock()
+            .map(|servers| servers.clone())
+            .unwrap_or_default();
         let response = if let Some(app) = &app {
-            if let Some((target, dns_servers)) =
-                (self.egress_resolver)(&app.name, app.exe.as_deref(), &domain)
-            {
-                if dns_servers.is_empty() {
-                    // The egress cannot resolve on its own path. Answering
-                    // SERVFAIL here used to be the only option, but once
-                    // exe-pinned Route rules started matching DNS queries that
-                    // turned into a machine-wide outage: every domain covered
-                    // by such a rule failed to resolve (1 205 SERVFAIL lines on
-                    // 2026-11-15, 9 972 on 2026-11-16). Prefer a working
-                    // resolver and say so; the query leaves the egress's path,
-                    // which is what the old code was trying to prevent.
-                    eprintln!(
-                        "dns-forwarder: egress {target:?} matched for '{domain}' but has no DNS servers configured; resolving through system DNS instead (configure DNS servers on this egress to keep the query on its path)"
-                    );
-                    if let Some(alerts) = &self.alerts {
-                        alerts(EgressAlert {
-                            kind: EgressAlertKind::NoResolver,
-                            target_id: Some(route_target_id(&target)),
-                            detail: domain.clone(),
-                        });
-                    }
-                    self.forward_system(&query)?
-                } else {
+            let matched = (self.egress_resolver)(&app.name, app.exe.as_deref(), &domain);
+            match select_dns_plan(
+                matched.as_ref().map(|(_, dns)| dns.as_slice()),
+                &default_dns,
+            ) {
+                DnsPlan::Egress => {
+                    let Some((target, dns_servers)) = matched else {
+                        return Err("internal error: egress plan without a match".to_string());
+                    };
                     self.resolve_via_egress(&query, &target, &dns_servers)?
                 }
-            } else {
-                self.warn_rules_not_evaluated(&domain, Some(&app.name));
-                self.forward_system(&query)?
+                DnsPlan::Default => {
+                    if let Some((target, _)) = matched.as_ref() {
+                        eprintln!(
+                            "dns-forwarder: egress {target:?} matched for '{domain}' but has no DNS servers configured; using default DNS {default_dns:?}"
+                        );
+                    }
+                    self.resolve_via_default(&query, &default_dns)?
+                }
+                DnsPlan::System => {
+                    if let Some((target, _)) = matched.as_ref() {
+                        // The egress cannot resolve on its own path. Answering
+                        // SERVFAIL here used to be the only option, but once
+                        // exe-pinned Route rules started matching DNS queries
+                        // that turned into a machine-wide outage: every domain
+                        // covered by such a rule failed to resolve (1 205
+                        // SERVFAIL lines on 2026-11-15, 9 972 on 2026-11-16).
+                        // Prefer a working resolver and say so; the query
+                        // leaves the egress's path, which is what the old code
+                        // was trying to prevent.
+                        eprintln!(
+                            "dns-forwarder: egress {target:?} matched for '{domain}' but has no DNS servers configured; resolving through system DNS instead (configure DNS servers on this egress, or a default DNS in settings, to keep the query on its path)"
+                        );
+                        if let Some(alerts) = &self.alerts {
+                            alerts(EgressAlert {
+                                kind: EgressAlertKind::NoResolver,
+                                target_id: Some(route_target_id(target)),
+                                detail: domain.clone(),
+                            });
+                        }
+                    } else {
+                        self.warn_rules_not_evaluated(&domain, Some(&app.name));
+                    }
+                    self.forward_system(&query)?
+                }
             }
         } else {
-            self.warn_rules_not_evaluated(&domain, None);
-            self.forward_system(&query)?
+            match select_dns_plan(None, &default_dns) {
+                DnsPlan::Default => self.resolve_via_default(&query, &default_dns)?,
+                _ => {
+                    self.warn_rules_not_evaluated(&domain, None);
+                    self.forward_system(&query)?
+                }
+            }
         };
 
         // Populate SniDnsCache: extract (ip, domain, ttl) from DNS response
@@ -565,6 +642,29 @@ impl DnsForwarder {
             .as_ref()
             .ok_or_else(|| "no system DNS configured".to_string())?;
         forward_udp(query, upstream.addr, self.daemon_mark)
+    }
+
+    /// Resolve through the configured default DNS servers. A failure is
+    /// reported and falls back to the system resolver: the default is an
+    /// explicit preference, not a rule-pinned egress, so it must not make the
+    /// machine unresolvable when it is temporarily down.
+    fn resolve_via_default(&self, query: &[u8], dns_servers: &[String]) -> Result<Vec<u8>, String> {
+        match forward_to_servers(query, dns_servers, self.daemon_mark) {
+            Ok(response) => Ok(response),
+            Err(e) => {
+                eprintln!(
+                    "dns-forwarder: default DNS failed (servers: {dns_servers:?}): {e}; using system DNS"
+                );
+                if let Some(alerts) = &self.alerts {
+                    alerts(EgressAlert {
+                        kind: EgressAlertKind::DnsFailed,
+                        target_id: Some("default-dns".to_string()),
+                        detail: format!("default DNS {dns_servers:?}: {e}"),
+                    });
+                }
+                self.forward_system(query)
+            }
+        }
     }
 
     /// Send DNS query via SOCKS5 (DNS-over-SOCKS5).
@@ -814,6 +914,42 @@ fn resolve_via_bindtodevice(
 const UDP_RETRY_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum number of send attempts for a single UDP DNS query.
 const UDP_MAX_RETRIES: usize = 2;
+
+/// Parse a configured DNS server. Accepts a bare IP (port 53) or an explicit
+/// `IP:port` / `[IPv6]:port` socket address.
+fn dns_server_addr(server: &str) -> Option<SocketAddr> {
+    let server = server.trim();
+    if let Ok(addr) = server.parse::<SocketAddr>() {
+        return Some(addr);
+    }
+    let ip: IpAddr = server.parse().ok()?;
+    Some(SocketAddr::new(ip, 53))
+}
+
+/// Send a query to the first configured server that answers. Servers are
+/// tried in order so a dead primary does not hide a working secondary.
+fn forward_to_servers(
+    query: &[u8],
+    servers: &[String],
+    daemon_mark: u32,
+) -> Result<Vec<u8>, String> {
+    let mut last_err = String::new();
+    for server in servers {
+        let Some(addr) = dns_server_addr(server) else {
+            last_err = format!("invalid DNS server '{server}'");
+            continue;
+        };
+        match forward_udp(query, addr, daemon_mark) {
+            Ok(response) => return Ok(response),
+            Err(e) => last_err = format!("{server}: {e}"),
+        }
+    }
+    if last_err.is_empty() {
+        Err("no DNS servers configured".to_string())
+    } else {
+        Err(last_err)
+    }
+}
 
 /// Forward a UDP DNS query to `upstream` and return the response.
 ///
@@ -1243,5 +1379,39 @@ mod tests {
             pick_behind_resolver_comm(["chromium".to_string(), "codex".to_string()]),
             None
         );
+    }
+
+    #[test]
+    fn dns_plan_prefers_egress_then_default_then_system() {
+        let egress = vec!["1.1.1.1".to_string()];
+        let default = vec!["9.9.9.9".to_string()];
+
+        // An egress with resolvers always wins.
+        assert_eq!(select_dns_plan(Some(&egress), &default), DnsPlan::Egress);
+        // An egress without resolvers uses the configured default.
+        assert_eq!(select_dns_plan(Some(&[]), &default), DnsPlan::Default);
+        // No egress and a configured default → default.
+        assert_eq!(select_dns_plan(None, &default), DnsPlan::Default);
+        // Nothing configured → system resolver.
+        assert_eq!(select_dns_plan(Some(&[]), &[]), DnsPlan::System);
+        assert_eq!(select_dns_plan(None, &[]), DnsPlan::System);
+    }
+
+    #[test]
+    fn dns_server_addr_accepts_bare_ip_and_explicit_port() {
+        assert_eq!(
+            dns_server_addr("1.1.1.1"),
+            Some("1.1.1.1:53".parse().unwrap())
+        );
+        assert_eq!(
+            dns_server_addr("1.1.1.1:5353"),
+            Some("1.1.1.1:5353".parse().unwrap())
+        );
+        assert_eq!(dns_server_addr("::1"), Some("[::1]:53".parse().unwrap()));
+        assert_eq!(
+            dns_server_addr("[::1]:5353"),
+            Some("[::1]:5353".parse().unwrap())
+        );
+        assert_eq!(dns_server_addr("not a server"), None);
     }
 }
