@@ -67,6 +67,15 @@ pub enum ControlRequest {
     DeleteEgress {
         id: String,
     },
+    /// Move one of an egress's targets to the front of its list.
+    ///
+    /// `first_available_target()` walks the list in order, so the front target
+    /// is the one used while it stays up. Expressed as an intent rather than a
+    /// rewritten `Egress` so a stale client cannot clobber other fields.
+    MoveEgressTargetToFront {
+        egress_id: String,
+        target: RouteTarget,
+    },
     // Proxy management
     UpsertProxy(ProxyConfig),
     DeleteProxy {
@@ -313,6 +322,11 @@ pub fn validate_request(req: &ControlRequest) -> Result<(), String> {
         ControlRequest::DeleteEgress { id } if id.trim().is_empty() => {
             Err("egress id cannot be empty".to_string())
         }
+        ControlRequest::MoveEgressTargetToFront { egress_id, .. }
+            if egress_id.trim().is_empty() =>
+        {
+            Err("egress id cannot be empty".to_string())
+        }
         ControlRequest::UpsertEgress(eg) if eg.id.trim().is_empty() => {
             Err("egress id cannot be empty".to_string())
         }
@@ -421,6 +435,31 @@ mod tests {
             validate_request(&req),
             Err("egress id cannot be empty".to_string())
         );
+    }
+
+    #[test]
+    fn rejects_move_egress_target_with_empty_egress_id() {
+        let req = ControlRequest::MoveEgressTargetToFront {
+            egress_id: " ".to_string(),
+            target: RouteTarget::Tun("wg0".to_string()),
+        };
+        assert_eq!(
+            validate_request(&req),
+            Err("egress id cannot be empty".to_string())
+        );
+    }
+
+    #[test]
+    fn move_egress_target_round_trips_through_json() {
+        // The request crosses the socket as JSON; the target must survive as a
+        // typed value, not a string the daemon has to re-parse.
+        let req = ControlRequest::MoveEgressTargetToFront {
+            egress_id: "eg-vpn".to_string(),
+            target: RouteTarget::Proxy("px1".to_string()),
+        };
+        let encoded = serde_json::to_string(&req).expect("serialize");
+        let decoded = serde_json::from_str::<ControlRequest>(&encoded).expect("deserialize");
+        assert_eq!(decoded, req);
     }
 
     #[test]
