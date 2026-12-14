@@ -19,6 +19,32 @@ pub enum RouteTarget {
     Proxy(String),
 }
 
+impl RouteTarget {
+    /// Whether an interface target is usable, judged from its `operstate`.
+    ///
+    /// TUN devices commonly report `unknown` rather than `up`, so both mean
+    /// usable. Anything else — including an interface that does not exist —
+    /// means traffic must not be sent through it.
+    pub fn interface_is_up(operstate: &str) -> bool {
+        let state = operstate.trim();
+        state == "up" || state == "unknown"
+    }
+
+    /// Read `/sys/class/net/<name>/operstate` for a `Tun`/`Device` target.
+    ///
+    /// Returns `None` for `Proxy` targets, whose availability is the proxy's
+    /// own `enabled` flag rather than a netdev state.
+    pub fn interface_operstate(&self) -> Option<String> {
+        match self {
+            RouteTarget::Tun(name) | RouteTarget::Device(name) => Some(
+                std::fs::read_to_string(format!("/sys/class/net/{name}/operstate"))
+                    .unwrap_or_default(),
+            ),
+            RouteTarget::Proxy(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RuleDuration {
     UntilRestart,
@@ -315,4 +341,29 @@ pub struct ProxyConfig {
     pub port: u16,
     pub auth: ProxyAuth,
     pub enabled: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RouteTarget;
+
+    #[test]
+    fn tun_unknown_operstate_counts_as_up() {
+        // TUN devices commonly report "unknown"; treating that as down would
+        // make the daemon refuse every VPN egress.
+        assert!(RouteTarget::interface_is_up("up"));
+        assert!(RouteTarget::interface_is_up("unknown"));
+        assert!(RouteTarget::interface_is_up(" up\n"));
+        assert!(!RouteTarget::interface_is_up("down"));
+        assert!(!RouteTarget::interface_is_up("dormant"));
+        assert!(!RouteTarget::interface_is_up(""));
+    }
+
+    #[test]
+    fn proxy_targets_have_no_netdev_state() {
+        assert_eq!(RouteTarget::Proxy("px1".into()).interface_operstate(), None);
+        assert!(RouteTarget::Device("definitely-not-an-iface".into())
+            .interface_operstate()
+            .is_some());
+    }
 }
