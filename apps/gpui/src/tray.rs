@@ -413,7 +413,7 @@ impl LogiTray {
                 label: if is_active {
                     "In use".into()
                 } else {
-                    "Use this route".into()
+                    "Move to top".into()
                 },
                 // The daemon would skip a target that is down, and it is
                 // already in use when it is the active one.
@@ -908,7 +908,7 @@ mod tests {
             .collect()
     }
 
-    /// The action items inside one target's submenu: "Use this route" and
+    /// The action items inside one target's submenu: "Move to top" and
     /// "Remove …".
     fn actions_of(
         items: Vec<MenuItem<LogiTray>>,
@@ -1077,7 +1077,7 @@ mod tests {
     }
 
     /// Moving a later target to the front only changes the route when an
-    /// earlier target is also up — that is exactly when "Use this route" is
+    /// earlier target is also up — that is exactly when "Move to top" is
     /// enabled.
     #[test]
     fn choosing_another_up_target_sends_a_move_request() {
@@ -1095,7 +1095,7 @@ mod tests {
         assert_eq!(first_use.label, "In use");
 
         let (second_use, _) = actions_at(&tray, &eg, 1);
-        assert_eq!(second_use.label, "Use this route");
+        assert_eq!(second_use.label, "Move to top");
         assert!(second_use.enabled);
         (second_use.activate)(&mut tray);
         match rx.try_recv() {
@@ -1127,7 +1127,7 @@ mod tests {
         );
         for (_, items) in target_submenus_of(&tray, &eg) {
             let (use_item, _) = actions_of(items);
-            assert_eq!(use_item.label, "Use this route");
+            assert_eq!(use_item.label, "Move to top");
             assert!(!use_item.enabled);
         }
     }
