@@ -150,6 +150,27 @@ fn build_request(cmd: args::Command) -> Result<ControlRequest, CliError> {
                 }
                 Ok(ControlRequest::DeleteEgress { id })
             }
+            args::EgressAction::MoveTarget { egress, target } => {
+                let target = parse_route_target(&target)?;
+                Ok(ControlRequest::MoveEgressTargetToFront {
+                    egress_id: egress,
+                    target,
+                })
+            }
+            args::EgressAction::AddTarget { egress, target } => {
+                let target = parse_route_target(&target)?;
+                Ok(ControlRequest::AddEgressTarget {
+                    egress_id: egress,
+                    target,
+                })
+            }
+            args::EgressAction::RemoveTarget { egress, target } => {
+                let target = parse_route_target(&target)?;
+                Ok(ControlRequest::RemoveEgressTarget {
+                    egress_id: egress,
+                    target,
+                })
+            }
         },
 
         args::Command::Proxy { action } => match action {
@@ -455,6 +476,27 @@ fn resolve_egress(socket: &str, via: &str) -> Result<String, crate::CliError> {
     }
     Err(crate::CliError::Usage(format!(
         "unknown egress {via:?}; run `netkeep-cli egress list` to see available egresses"
+    )))
+}
+
+/// Parse a `tun:<name>`, `dev:<name>` or `proxy:<id>` target string.
+///
+/// The prefix is required here: unlike the egress `--targets` argument, a
+/// bare name is ambiguous between an interface and a proxy id, and moving the
+/// wrong one to the front would silently reroute traffic.
+fn parse_route_target(s: &str) -> Result<core_types::RouteTarget, CliError> {
+    let s = s.trim();
+    if let Some(name) = s.strip_prefix("tun:") {
+        return Ok(core_types::RouteTarget::Tun(name.to_string()));
+    }
+    if let Some(name) = s.strip_prefix("dev:") {
+        return Ok(core_types::RouteTarget::Device(name.to_string()));
+    }
+    if let Some(id) = s.strip_prefix("proxy:") {
+        return Ok(core_types::RouteTarget::Proxy(id.to_string()));
+    }
+    Err(CliError::Usage(format!(
+        "target {s:?} must be tun:<name>, dev:<name> or proxy:<id>"
     )))
 }
 

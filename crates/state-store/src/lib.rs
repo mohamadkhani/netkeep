@@ -57,6 +57,25 @@ pub trait EgressRepository {
     fn get_egress(&self, id: &str) -> Option<Egress>;
     /// Return the system-default egress (empty targets, standard routing).
     fn get_default_egress(&self) -> Option<Egress>;
+    /// Move `target` to the front of the egress's target list, preserving the
+    /// relative order of the others. Returns `false` when the egress or the
+    /// target is unknown, so a stale tray menu cannot invent a target.
+    fn move_target_to_front(&mut self, egress_id: &str, target: &RouteTarget) -> bool;
+    /// Append `target` to the end of the egress's target list.
+    ///
+    /// Appending, not inserting at the front: a new fallback that is down
+    /// would otherwise be skipped, but one that is up would silently take over
+    /// from the target the user had chosen. Returns `false` when the egress is
+    /// unknown or already lists the target, so a stale menu cannot add a
+    /// duplicate.
+    fn add_target_to_back(&mut self, egress_id: &str, target: &RouteTarget) -> bool;
+    /// Remove `target` from the egress's list, preserving the order of the
+    /// rest. Returns `false` when the egress or the target is unknown.
+    ///
+    /// The "an ordinary egress keeps at least one target" rule lives in
+    /// `control-service`, next to the other rules about what a valid egress
+    /// looks like, so every front-end gets the same rejection text.
+    fn remove_target(&mut self, egress_id: &str, target: &RouteTarget) -> bool;
 }
 
 // ---------------------------------------------------------------------------
@@ -209,6 +228,40 @@ impl EgressRepository for InMemoryRuleRepository {
             .find(|e| e.is_system_default)
             .cloned()
     }
+
+    fn move_target_to_front(&mut self, egress_id: &str, target: &RouteTarget) -> bool {
+        let Some(egress) = self.egresses.get_mut(egress_id) else {
+            return false;
+        };
+        let Some(index) = egress.targets.iter().position(|t| t == target) else {
+            return false;
+        };
+        let target = egress.targets.remove(index);
+        egress.targets.insert(0, target);
+        true
+    }
+
+    fn add_target_to_back(&mut self, egress_id: &str, target: &RouteTarget) -> bool {
+        let Some(egress) = self.egresses.get_mut(egress_id) else {
+            return false;
+        };
+        if egress.targets.contains(target) {
+            return false;
+        }
+        egress.targets.push(target.clone());
+        true
+    }
+
+    fn remove_target(&mut self, egress_id: &str, target: &RouteTarget) -> bool {
+        let Some(egress) = self.egresses.get_mut(egress_id) else {
+            return false;
+        };
+        let Some(index) = egress.targets.iter().position(|t| t == target) else {
+            return false;
+        };
+        egress.targets.remove(index);
+        true
+    }
 }
 
 impl ProxyRepository for InMemoryRuleRepository {
@@ -282,6 +335,7 @@ impl SqliteRuleRepository {
                  egress_id TEXT NOT NULL,
                  target_kind INTEGER NOT NULL,
                  target_value TEXT NOT NULL,
+                 position INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY (egress_id, target_kind, target_value),
                  FOREIGN KEY (egress_id) REFERENCES egresses(id) ON DELETE CASCADE
              );
@@ -315,6 +369,13 @@ impl SqliteRuleRepository {
         );
         let _ = conn.execute_batch(
             "ALTER TABLE flow_events ADD COLUMN destination_port INTEGER NOT NULL DEFAULT 0;",
+        );
+        // `egress_targets.position` records the order the user chose. Old rows
+        // all default to 0, and 0 is also the position of the first target in
+        // a fresh egress, so the tie is broken by rowid — the insertion order
+        // of the rows written before this column existed.
+        let _ = conn.execute_batch(
+            "ALTER TABLE egress_targets ADD COLUMN position INTEGER NOT NULL DEFAULT 0;",
         );
         // One-time backfill: rules from pre-priority DBs carry the
         // column default 1.0; re-seed them from the hardcoded restriction
@@ -813,12 +874,12 @@ impl EgressRepository for SqliteRuleRepository {
             "DELETE FROM egress_dns_servers WHERE egress_id = ?1",
             params![egress.id],
         );
-        for target in &egress.targets {
+        for (position, target) in egress.targets.iter().enumerate() {
             let (kind, value) = route_target_to_parts(target);
             let _ = self.conn.execute(
-                "INSERT INTO egress_targets (egress_id, target_kind, target_value)
-                 VALUES (?1, ?2, ?3)",
-                params![egress.id, kind, value],
+                "INSERT INTO egress_targets (egress_id, target_kind, target_value, position)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![egress.id, kind, value, position as i64],
             );
         }
         for dns in &egress.dns_servers {
@@ -907,14 +968,60 @@ impl EgressRepository for SqliteRuleRepository {
             is_available: true,
         })
     }
+
+    fn move_target_to_front(&mut self, egress_id: &str, target: &RouteTarget) -> bool {
+        let Some(mut egress) = self.get_egress(egress_id) else {
+            return false;
+        };
+        let Some(index) = egress.targets.iter().position(|t| t == target) else {
+            return false;
+        };
+        if index == 0 {
+            // Already first — nothing to write, but the request is valid.
+            return true;
+        }
+        let target = egress.targets.remove(index);
+        egress.targets.insert(0, target);
+        self.upsert_egress(&egress);
+        true
+    }
+
+    fn add_target_to_back(&mut self, egress_id: &str, target: &RouteTarget) -> bool {
+        let Some(mut egress) = self.get_egress(egress_id) else {
+            return false;
+        };
+        // The table's primary key is (egress, kind, value); refusing here
+        // turns a duplicate click into a clear rejection instead of a silent
+        // no-op that leaves the form looking saved.
+        if egress.targets.contains(target) {
+            return false;
+        }
+        egress.targets.push(target.clone());
+        self.upsert_egress(&egress);
+        true
+    }
+
+    fn remove_target(&mut self, egress_id: &str, target: &RouteTarget) -> bool {
+        let Some(mut egress) = self.get_egress(egress_id) else {
+            return false;
+        };
+        let Some(index) = egress.targets.iter().position(|t| t == target) else {
+            return false;
+        };
+        egress.targets.remove(index);
+        // `upsert_egress` rewrites the whole target list with fresh positions,
+        // so the rows after the removed one close the gap.
+        self.upsert_egress(&egress);
+        true
+    }
 }
 
 impl SqliteRuleRepository {
     fn load_targets(&self, egress_id: &str) -> Vec<RouteTarget> {
-        let mut stmt = match self
-            .conn
-            .prepare("SELECT target_kind, target_value FROM egress_targets WHERE egress_id = ?1")
-        {
+        let mut stmt = match self.conn.prepare(
+            "SELECT target_kind, target_value FROM egress_targets
+             WHERE egress_id = ?1 ORDER BY position, rowid",
+        ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
@@ -1395,5 +1502,198 @@ mod tests {
         repo.upsert_egress(&mk_egress("eg-vpn", "VPN", "#22c55e", vec![], false));
         let default = repo.get_default_egress().expect("should exist");
         assert_eq!(default.id, "eg-def");
+    }
+
+    #[test]
+    fn sqlite_target_order_survives_reopen() {
+        // The order is what `first_available_target()` walks, so a reordered
+        // egress must come back in the same order after the daemon restarts.
+        let file = NamedTempFile::new().expect("temp file");
+        let path = file.path().to_string_lossy().to_string();
+        let mut repo = SqliteRuleRepository::open(&path).expect("sqlite open");
+        repo.upsert_egress(&mk_egress(
+            "eg-multi",
+            "Bonded",
+            "#f59e0b",
+            vec![
+                RouteTarget::Tun("tun0".into()),
+                RouteTarget::Device("eth1".into()),
+                RouteTarget::Proxy("px1".into()),
+            ],
+            false,
+        ));
+        assert!(repo.move_target_to_front("eg-multi", &RouteTarget::Proxy("px1".into())));
+
+        let reopened = SqliteRuleRepository::open(&path).expect("sqlite reopen");
+        assert_eq!(
+            reopened.get_egress("eg-multi").expect("exists").targets,
+            vec![
+                RouteTarget::Proxy("px1".into()),
+                RouteTarget::Tun("tun0".into()),
+                RouteTarget::Device("eth1".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn move_target_to_front_rejects_unknown_target() {
+        // A stale tray menu must not invent a target or write a partial row.
+        let file = NamedTempFile::new().expect("temp file");
+        let path = file.path().to_string_lossy().to_string();
+        let mut repo = SqliteRuleRepository::open(&path).expect("sqlite open");
+        repo.upsert_egress(&mk_egress(
+            "eg-vpn",
+            "VPN",
+            "#22c55e",
+            vec![RouteTarget::Tun("tun0".into())],
+            false,
+        ));
+        assert!(!repo.move_target_to_front("eg-missing", &RouteTarget::Tun("tun0".into())));
+        assert!(!repo.move_target_to_front("eg-vpn", &RouteTarget::Device("eth9".into())));
+        assert_eq!(
+            repo.get_egress("eg-vpn").expect("exists").targets,
+            vec![RouteTarget::Tun("tun0".into())]
+        );
+    }
+
+    #[test]
+    fn in_memory_move_target_to_front_keeps_other_order() {
+        let mut repo = InMemoryRuleRepository::default();
+        repo.upsert_egress(&mk_egress(
+            "eg-multi",
+            "Bonded",
+            "#f59e0b",
+            vec![
+                RouteTarget::Tun("tun0".into()),
+                RouteTarget::Device("eth1".into()),
+                RouteTarget::Proxy("px1".into()),
+            ],
+            false,
+        ));
+        assert!(repo.move_target_to_front("eg-multi", &RouteTarget::Device("eth1".into())));
+        assert_eq!(
+            repo.get_egress("eg-multi").expect("exists").targets,
+            vec![
+                RouteTarget::Device("eth1".into()),
+                RouteTarget::Tun("tun0".into()),
+                RouteTarget::Proxy("px1".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn sqlite_add_target_appends_and_persists() {
+        // A new target becomes the last fallback, never the first — adding it
+        // must not change which target traffic uses right now.
+        let file = NamedTempFile::new().expect("temp file");
+        let path = file.path().to_string_lossy().to_string();
+        let mut repo = SqliteRuleRepository::open(&path).expect("sqlite open");
+        repo.upsert_egress(&mk_egress(
+            "eg-vpn",
+            "VPN",
+            "#22c55e",
+            vec![RouteTarget::Tun("wg0".into())],
+            false,
+        ));
+        assert!(repo.add_target_to_back("eg-vpn", &RouteTarget::Proxy("px1".into())));
+
+        let reopened = SqliteRuleRepository::open(&path).expect("sqlite reopen");
+        assert_eq!(
+            reopened.get_egress("eg-vpn").expect("exists").targets,
+            vec![
+                RouteTarget::Tun("wg0".into()),
+                RouteTarget::Proxy("px1".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn add_target_rejects_duplicates_and_unknown_egresses() {
+        let file = NamedTempFile::new().expect("temp file");
+        let path = file.path().to_string_lossy().to_string();
+        let mut repo = SqliteRuleRepository::open(&path).expect("sqlite open");
+        repo.upsert_egress(&mk_egress(
+            "eg-vpn",
+            "VPN",
+            "#22c55e",
+            vec![RouteTarget::Tun("wg0".into())],
+            false,
+        ));
+        assert!(!repo.add_target_to_back("eg-vpn", &RouteTarget::Tun("wg0".into())));
+        assert!(!repo.add_target_to_back("eg-missing", &RouteTarget::Tun("wg0".into())));
+        assert_eq!(
+            repo.get_egress("eg-vpn").expect("exists").targets,
+            vec![RouteTarget::Tun("wg0".into())]
+        );
+    }
+
+    #[test]
+    fn adding_a_target_can_give_a_single_target_egress_a_second_one() {
+        // The case that motivated this: every egress had one target, so the
+        // tray submenu had nothing to switch between and no way to add one.
+        let mut repo = InMemoryRuleRepository::default();
+        repo.upsert_egress(&mk_egress(
+            "eg-wifi",
+            "Wifi",
+            "#3b82f6",
+            vec![RouteTarget::Device("wlan0".into())],
+            false,
+        ));
+        assert!(repo.add_target_to_back("eg-wifi", &RouteTarget::Proxy("px1".into())));
+        assert_eq!(
+            repo.get_egress("eg-wifi").expect("exists").targets,
+            vec![
+                RouteTarget::Device("wlan0".into()),
+                RouteTarget::Proxy("px1".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn sqlite_remove_target_keeps_the_rest_in_order() {
+        let file = NamedTempFile::new().expect("temp file");
+        let path = file.path().to_string_lossy().to_string();
+        let mut repo = SqliteRuleRepository::open(&path).expect("sqlite open");
+        repo.upsert_egress(&mk_egress(
+            "eg-multi",
+            "Bonded",
+            "#f59e0b",
+            vec![
+                RouteTarget::Tun("tun0".into()),
+                RouteTarget::Device("eth1".into()),
+                RouteTarget::Proxy("px1".into()),
+            ],
+            false,
+        ));
+        assert!(repo.remove_target("eg-multi", &RouteTarget::Device("eth1".into())));
+
+        let reopened = SqliteRuleRepository::open(&path).expect("sqlite reopen");
+        assert_eq!(
+            reopened.get_egress("eg-multi").expect("exists").targets,
+            vec![
+                RouteTarget::Tun("tun0".into()),
+                RouteTarget::Proxy("px1".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn remove_target_rejects_unknown_target_or_egress() {
+        let file = NamedTempFile::new().expect("temp file");
+        let path = file.path().to_string_lossy().to_string();
+        let mut repo = SqliteRuleRepository::open(&path).expect("sqlite open");
+        repo.upsert_egress(&mk_egress(
+            "eg-vpn",
+            "VPN",
+            "#22c55e",
+            vec![RouteTarget::Tun("wg0".into())],
+            false,
+        ));
+        assert!(!repo.remove_target("eg-vpn", &RouteTarget::Device("eth9".into())));
+        assert!(!repo.remove_target("eg-missing", &RouteTarget::Tun("wg0".into())));
+        assert_eq!(
+            repo.get_egress("eg-vpn").expect("exists").targets,
+            vec![RouteTarget::Tun("wg0".into())]
+        );
     }
 }

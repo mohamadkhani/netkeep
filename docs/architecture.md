@@ -254,7 +254,7 @@ SQLite-backed persistence.
 - `flow_events` table — id, process_name, device_label, destination_ip, destination_domain, protocol, state, timestamp_secs
 - `pending_decisions` table — id, flow_id, created_at, deadline_at, default_action
 - `egresses` table — id, name, color, is_system_default
-- `egress_targets` table — target kind/value, priority, enabled per egress
+- `egress_targets` table — target kind/value, **position** per egress (the routing order: `first_available_target()` walks it front to back)
 - `egress_dns_servers` table — DNS resolver IPs per egress
 - `proxies` table — id, name, protocol, host, port, auth_type, auth_data (JSON), enabled
 
@@ -285,6 +285,9 @@ OpenRoutedTcp { host, port, target }
 UpsertEgress(Egress)
 DeleteEgress { id }
 ListEgresses
+MoveEgressTargetToFront { egress_id, target }     ← intent, not a rewritten Egress
+AddEgressTarget { egress_id, target }             ← append as last fallback; rejected for eg-default
+RemoveEgressTarget { egress_id, target }          ← refused when it would leave the egress empty
 UpsertProxy(ProxyConfig)
 DeleteProxy { id }
 ListProxies
@@ -479,7 +482,13 @@ Planned (Phase 2 onward):
 
     **Gotcha:** if the daemon is first started while a VPN is up, `ip route get 8.8.8.8` returns the VPN tun device, so the seeded "LAN" egress ends up pointing at the VPN interface, not the actual physical NIC. The user then picks "Route via LAN" and gets the VPN. Fix is the user's: delete and recreate the egress (or edit its targets via the per-target list editor in Settings) once the VPN is down. A future enhancement could prefer `/sys/class/net/<iface>/type == 1` (ethernet) over `65534` (tun) when seeding the LAN row.
 
-16. **Rule priority: built-in ladder + fractional reorder:** Evaluation order is a single `priority: f64` per rule, not a computed specificity score. New rules are seeded from a built-in 13-slot restriction ladder (see [`policy-engine`](#policy-engine)) plus a recency fraction, so a more restricted rule outranks a broader one and — within the same combo class — the newer rule wins.
+16. **Choosing an egress's active target:** The egress's target list *is* the preference: `MoveEgressTargetToFront { egress_id, target }` moves a target to position 0, and `first_available_target()` then uses it while it stays up, falling through to the next available target when it does not. There is no separate "preferred target" field, because that would be a second routing rule whose interaction with availability would need its own definition. `AddEgressTarget` appends instead of prepending: the user is adding a fallback, and a target that happens to be up must not silently take over from the one traffic is using. `RemoveEgressTarget` deletes one target and closes the gap in `position`; it refuses to remove the last target because an egress with an empty list is written as "system routing" by the UI, so that would silently change what the egress does. The user deletes the egress instead. The request is an intent, not a rewritten `Egress`, for the same reason `MoveRule` is: a tray menu is a snapshot, and a client that resent the whole entity would clobber fields another window changed in the meantime. Unknown egress or target is rejected before any write.
+
+    Order is persisted in `egress_targets.position`; `load_targets()` reads `ORDER BY position, rowid`. Before this column existed the order was whatever SQLite returned, so "first" in the failover rule had no stable meaning across restarts. The tray submenus and `netkeep-cli egress move-target` are the two front-ends; a move bumps `routing_revision` so NFQUEUE re-resolves on the next SYN.
+
+    The tray marks the first *available* target with a `✓` and appends "— unavailable" to the rest, mirroring the daemon rather than applying its own policy. Each target is its own submenu, not a clickable radio row: clicking the target used to switch the route on the spot, so a misclick reordered routing. Inside the submenu the options are "Move to top" (disabled when the target is down or already in use), which sends `MoveEgressTargetToFront`, and "Remove …", which sends `RemoveEgressTarget` and is disabled when only one target remains. DBusMenu delivers `clicked` for a disabled item anyway (verified over `gdbus`), so the handlers and the daemon both reject it.
+
+17. **Rule priority: built-in ladder + fractional reorder:** Evaluation order is a single `priority: f64` per rule, not a computed specificity score. New rules are seeded from a built-in 13-slot restriction ladder (see [`policy-engine`](#policy-engine)) plus a recency fraction, so a more restricted rule outranks a broader one and — within the same combo class — the newer rule wins.
 
     The ladder is deliberately fixed and not user-tunable: it is tuned, and exposing 13 adjustable bases would complicate the UI for a knob almost no user would understand or want. Users reorder by dragging individual rules instead, which is the concrete operation they actually mean.
 
@@ -543,6 +552,8 @@ The GPUI tray icon uses a **vendored, patched `ksni`** (pure-Rust, at `crates/ks
 **Why ksni (vendored+patched):** the stock crate does not implement the SNI `ProvideXdgActivationToken` D-Bus method. On GNOME/Wayland the AppIndicator shell extension mints an xdg-activation token **inside the compositor** and delivers it to the app via that method immediately before `Activate`; without it the app cannot authoritatively raise its own (non-focused) window, and Mutter falls back to a demand-attention notification. Our fork adds the method and surfaces the token via `Tray::on_activation_token`; the tray stashes it and feeds it to GPUI's `Window::activate_with_token` (GitHub GPUI fork `mohamadkhani/zed`, rev `c612da65`) on "Settings…". See [docs/tray-window-focus-wayland.md](tray-window-focus-wayland.md).
 
 **No GTK dependency:** the tray no longer links GTK/libappindicator. ksni's service runs on a dedicated current-thread `tokio` runtime in its own thread; menu actions are sent over a std::mpsc channel to the GPUI main loop.
+
+**Egress routes submenu:** the tray menu has an "Egress routes" submenu with one submenu per egress, listing that egress's targets in routing order. Each target is itself a submenu; its label carries a `✓` when it is the first target that is up (what `first_available_target()` will pick) and "— unavailable" when it is down. Clicking the target's own label does nothing — the actions live one level deeper so a misclick cannot reorder routing. Inside a target's submenu: **Move to top**, enabled only when the target is up and not already in use, sends `MoveEgressTargetToFront`; **Remove <label>**, enabled only when the egress has more than one target, sends `RemoveEgressTarget`. Both then refetch, so the tray never reorders its own copy first and the menu only ever shows what the daemon will actually do. DBusMenu delivers `clicked` for disabled items too, so the daemon rejects those requests on its own. `eg-default` (no targets) shows a single disabled "System routing — no targets" and no Add target entry — its empty list *is* the system routing table, and the daemon rejects adding to it. Every other egress, including one with no targets at all, gets **Add target…**, listing the TUN/device interfaces and proxies it does not already have; choosing one appends it as the last fallback, so adding never changes the route in use — `MoveEgressTargetToFront` is what switches. The egress list is refreshed every 5 s from the existing alert-poll thread (`TrayUpdate::Egresses`); ksni diffs the rebuilt menu, so an unchanged list emits no D-Bus traffic.
 
 **Alert indication:** the tray monitor marks a target as broken when it fails at least three times in five minutes. A new broken episode starts a ten-second amber blink (500 ms half-period); after that the icon returns to its normal colour even while the failures continue, and the tooltip keeps listing the newest three. The icon must not stay amber forever because one flaky proxy would otherwise leave it permanently yellow.
 
