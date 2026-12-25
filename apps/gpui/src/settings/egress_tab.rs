@@ -95,15 +95,10 @@ fn egress_status(egress: &Egress) -> (&'static str, gpui::Hsla) {
         return ("UNROUTED", colors::muted());
     }
     if !egress.target_states.is_empty() {
-        let active = egress
-            .targets
-            .iter()
-            .zip(egress.target_states.iter())
-            .find(|(_, state)| state.is_available())
-            .map(|(target, _)| target);
-        return match active {
-            Some(_) => ("ACTIVE", colors::green()),
-            None => ("NO TARGET", colors::error()),
+        return if egress.target_states.iter().any(|s| s.is_available()) {
+            ("ACTIVE", colors::green())
+        } else {
+            ("NO TARGET", colors::error())
         };
     }
     if egress.is_available {

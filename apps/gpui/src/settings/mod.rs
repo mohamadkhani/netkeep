@@ -286,7 +286,7 @@ impl SettingsApp {
 
         let targets_table = cx.new(|cx| {
             TableState::new(
-                TargetsDelegate::new(vec![], vec![], weak.clone(), socket_path.clone()),
+                TargetsDelegate::new(vec![], vec![], weak.clone()),
                 window,
                 cx,
             )
@@ -436,7 +436,6 @@ impl SettingsApp {
             table.delegate_mut().egresses = egresses;
             table.delegate_mut().proxies = proxies.clone();
             table.delegate_mut().state_weak = weak.clone();
-            table.delegate_mut().socket_path = socket.clone();
         });
         self.proxy_table.update(cx, |table, _| {
             table.delegate_mut().proxies = proxies;

@@ -107,7 +107,6 @@ pub struct TargetsDelegate {
     pub egresses: Vec<Egress>,
     pub proxies: Vec<ProxyConfig>,
     pub state_weak: WeakEntity<SettingsState>,
-    pub socket_path: String,
     columns: Vec<Column>,
 }
 
@@ -116,13 +115,11 @@ impl TargetsDelegate {
         egresses: Vec<Egress>,
         proxies: Vec<ProxyConfig>,
         state_weak: WeakEntity<SettingsState>,
-        socket_path: String,
     ) -> Self {
         Self {
             egresses,
             proxies,
             state_weak,
-            socket_path,
             columns: vec![
                 Column::new("target", "Target").width(px(200.)),
                 Column::new("kind", "Kind").width(px(70.)),
