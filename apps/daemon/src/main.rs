@@ -191,7 +191,12 @@ fn ensure_route_mark(target: &RouteTarget) -> Result<u32, String> {
 /// The caller has already validated `host` and `port`. Blocking up to the
 /// routed-connect timeout (8s) plus DNS resolution; the connection handler
 /// calls this outside the service lock so packet decisions are not stalled.
-fn test_route_target(target: &RouteTarget, host_port: &str) -> Result<u64, String> {
+fn test_route_target(
+    target: &RouteTarget,
+    host: &str,
+    port: u16,
+    db_path: &str,
+) -> Result<u64, String> {
     let mark = match target {
         RouteTarget::Device(iface) => ensure_route_mark(&RouteTarget::Device(iface.clone()))?,
         RouteTarget::Tun(iface) => ensure_route_mark(&RouteTarget::Tun(iface.clone()))?,
@@ -199,45 +204,91 @@ fn test_route_target(target: &RouteTarget, host_port: &str) -> Result<u64, Strin
             return Err("proxy targets are tested through TestProxyHttp".into())
         }
     };
-    let addrs: Vec<SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(host_port)
-        .map_err(|e| format!("resolve {host_port}: {e}"))?
-        .collect();
-    let first = addrs
-        .first()
-        .ok_or_else(|| format!("{host_port} resolved to no address"))?;
-    let started = std::time::Instant::now();
-    let socket = socket2::Socket::new(
-        socket2::Domain::for_address(*first),
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )
-    .map_err(|e| format!("socket create failed: {e}"))?;
-    if let RouteTarget::Device(iface) = target {
-        linux_socket_bind_to_device(socket.as_raw_fd(), iface)
-            .map_err(|e| format!("SO_BINDTODEVICE({iface}) failed: {e}"))?;
+    let addrs = resolve_target_test_addrs(host, port, target, db_path)?;
+    if addrs.is_empty() {
+        return Err(format!("{host} resolved to no address"));
     }
-    unsafe {
-        let ret = libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_MARK,
-            &mark as *const u32 as *const _,
-            std::mem::size_of::<u32>() as u32,
-        );
-        if ret < 0 {
-            return Err(format!(
-                "SO_MARK failed for {target:?} mark={mark}: {}",
-                std::io::Error::last_os_error()
-            ));
+    let started = std::time::Instant::now();
+    let mut last_err: Option<String> = None;
+    for addr in &addrs {
+        let socket = socket2::Socket::new(
+            socket2::Domain::for_address(*addr),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .map_err(|e| format!("socket create failed: {e}"))?;
+        if let RouteTarget::Device(iface) = target {
+            linux_socket_bind_to_device(socket.as_raw_fd(), iface)
+                .map_err(|e| format!("SO_BINDTODEVICE({iface}) failed: {e}"))?;
+        }
+        unsafe {
+            let ret = libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                &mark as *const u32 as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+            if ret < 0 {
+                return Err(format!(
+                    "SO_MARK failed for {target:?} mark={mark}: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        match socket.connect_timeout(
+            &socket2::SockAddr::from(*addr),
+            Duration::from_secs(ROUTED_CONNECT_TIMEOUT_SECS),
+        ) {
+            Ok(()) => return Ok(started.elapsed().as_millis() as u64),
+            Err(e) => last_err = Some(format!("connect via {target:?} to {addr} failed: {e}")),
         }
     }
-    socket
-        .connect_timeout(
-            &socket2::SockAddr::from(*first),
-            Duration::from_secs(ROUTED_CONNECT_TIMEOUT_SECS),
-        )
-        .map_err(|e| format!("connect via {target:?} to {first} failed: {e}"))?;
-    Ok(started.elapsed().as_millis() as u64)
+    Err(last_err.unwrap_or_else(|| format!("connect via {target:?} failed")))
+}
+
+/// How long a manual target test waits for DNS resolution.
+const TARGET_TEST_DNS_TIMEOUT_SECS: u64 = 5;
+
+/// Resolve `host` for a manual target test. The resolution runs on its own
+/// thread with a bounded wait: with the daemon's DNS forwarder enabled, a
+/// hostname query is answered by the daemon itself, and the connection
+/// handler must not block on it indefinitely. With no egress DNS servers the
+/// system resolver is used.
+fn resolve_target_test_addrs(
+    host: &str,
+    port: u16,
+    target: &RouteTarget,
+    db_path: &str,
+) -> Result<Vec<SocketAddr>, String> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let host_owned = host.to_string();
+    let target_owned = target.clone();
+    let db_owned = db_path.to_string();
+    std::thread::spawn(move || {
+        let servers = load_dns_servers_for_target(&db_owned, &target_owned).unwrap_or_default();
+        let result: Result<Vec<SocketAddr>, String> = if servers.is_empty() {
+            std::net::ToSocketAddrs::to_socket_addrs(&(host_owned.as_str(), port))
+                .map(|it| it.collect())
+                .map_err(|e| format!("resolve {host_owned}: {e}"))
+        } else {
+            resolve_with_dns_servers(&host_owned, &servers).map(|ips| {
+                ips.into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect()
+            })
+        };
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(Duration::from_secs(TARGET_TEST_DNS_TIMEOUT_SECS)) {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "resolve {host}: timed out after {TARGET_TEST_DNS_TIMEOUT_SECS}s"
+        )),
+    }
 }
 
 fn parse_env_u64(name: &str, default: u64) -> u64 {
@@ -365,8 +416,12 @@ fn resolve_with_dns_servers(host: &str, dns_servers: &[String]) -> Result<Vec<Ip
             bind_addr: None,
         });
     }
-    let resolver = Resolver::new(cfg, ResolverOpts::default())
-        .map_err(|e| format!("create resolver failed: {e}"))?;
+    let mut opts = ResolverOpts::default();
+    // Routed connects and target tests use this; an unbounded DNS wait would
+    // stall the caller when the configured servers are unreachable.
+    opts.timeout = Duration::from_secs(TARGET_TEST_DNS_TIMEOUT_SECS);
+    opts.attempts = 1;
+    let resolver = Resolver::new(cfg, opts).map_err(|e| format!("create resolver failed: {e}"))?;
     let lookup = resolver
         .lookup_ip(host)
         .map_err(|e| format!("dns lookup for {host} failed: {e}"))?;
@@ -945,7 +1000,7 @@ fn run_target_test(
             }
         },
         RouteTarget::Device(_) | RouteTarget::Tun(_) => {
-            match test_route_target(target, &format!("{host}:{port}")) {
+            match test_route_target(target, host, port, db_path) {
                 Ok(ms) => (true, ms, None),
                 Err(e) => (false, 0, Some(e)),
             }
@@ -1765,6 +1820,17 @@ mod tests {
             other => panic!("unexpected response: {other:?}"),
         }
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn target_test_resolves_ip_literals_and_ipv6_without_dns() {
+        // An IPv6 literal must not be formatted as "host:port" without
+        // brackets; parsing it directly sidesteps that.
+        let target = RouteTarget::Tun("wg0".into());
+        let v4 = resolve_target_test_addrs("1.1.1.1", 443, &target, "/nonexistent").unwrap();
+        assert_eq!(v4, vec!["1.1.1.1:443".parse::<SocketAddr>().unwrap()]);
+        let v6 = resolve_target_test_addrs("::1", 443, &target, "/nonexistent").unwrap();
+        assert_eq!(v6, vec!["[::1]:443".parse::<SocketAddr>().unwrap()]);
     }
 
     #[test]
