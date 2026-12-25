@@ -238,6 +238,14 @@ impl<R: Repository> ControlService<R> {
             .collect()
     }
 
+    /// Forget a proxy's last test result after its config changes or it is
+    /// deleted, so a corrected proxy is usable again.
+    fn clear_proxy_test(&self, proxy_id: &str) {
+        if let Some(health) = &self.target_health {
+            health.write(|h| h.clear_proxy_test(proxy_id));
+        }
+    }
+
     /// Update the shared health map after a manual proxy test and bump the
     /// routing revision so the next decision uses the new state. A passing
     /// test marks the proxy `Up`; a failing one marks it `Unreachable`, which
@@ -932,11 +940,15 @@ impl<R: Repository> ControlService<R> {
                     return response;
                 }
                 self.repo.upsert_proxy(&proxy);
+                // A changed proxy must be tested again: its old failure must
+                // not keep the egress skipping it after the user fixes it.
+                self.clear_proxy_test(&proxy.id);
                 self.routing_revision = self.routing_revision.wrapping_add(1);
                 ControlResponse::Ok
             }
             ControlRequest::DeleteProxy { id } => {
                 if self.repo.delete_proxy(&id) {
+                    self.clear_proxy_test(&id);
                     self.routing_revision = self.routing_revision.wrapping_add(1);
                     ControlResponse::Ok
                 } else {
@@ -3088,6 +3100,50 @@ mod tests {
             after,
             FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-b".into()))),
             "a proxy whose last test failed is skipped on the next decision"
+        );
+    }
+
+    #[test]
+    fn editing_or_deleting_a_proxy_clears_its_failed_test() {
+        let repo = InMemoryRuleRepository::default();
+        let mut service = ControlService::new(repo);
+        let health = health_with(|_| {});
+        service.set_target_health(Arc::clone(&health));
+        let mut px = enabled_proxy("px-a");
+        service.handle(ControlRequest::UpsertProxy(px.clone()));
+        service.handle(ControlRequest::UpsertEgress(mk_egress(
+            "eg-vpn",
+            vec![
+                RouteTarget::Proxy("px-a".into()),
+                RouteTarget::Proxy("px-b".into()),
+            ],
+        )));
+        service.handle(ControlRequest::UpsertProxy(enabled_proxy("px-b")));
+        service.handle(ControlRequest::AddRule(route_rule_for(
+            "eg-vpn",
+            "eg-vpn.example.com",
+        )));
+        service.record_proxy_test("px-a", false);
+        assert_eq!(
+            service.register(route_flow_to("eg-vpn"), 10),
+            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-b".into())))
+        );
+        // The user fixes the proxy address: the old failure must not stick.
+        px.host = "10.0.0.9".into();
+        service.handle(ControlRequest::UpsertProxy(px));
+        assert_eq!(
+            service.register(route_flow_to("eg-vpn"), 11),
+            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-a".into()))),
+            "editing a proxy clears its previous test result"
+        );
+        service.record_proxy_test("px-a", false);
+        service.handle(ControlRequest::DeleteProxy { id: "px-a".into() });
+        // Re-creating with the same id starts untested too.
+        service.handle(ControlRequest::UpsertProxy(enabled_proxy("px-a")));
+        assert_eq!(
+            service.register(route_flow_to("eg-vpn"), 12),
+            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-a".into()))),
+            "a deleted and re-created proxy starts without a stale failure"
         );
     }
 
