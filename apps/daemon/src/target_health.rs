@@ -65,6 +65,8 @@ pub fn handle_netlink_message(
                 LinkAttribute::IfName(n) => Some(n.clone()),
                 _ => None,
             })?;
+            // Missing operstate is not proof the interface is usable: fail
+            // closed and report `Down` until the kernel says otherwise.
             let state = link
                 .attributes
                 .iter()
@@ -72,7 +74,7 @@ pub fn handle_netlink_message(
                     LinkAttribute::OperState(s) => Some(state_from_link_state(*s)),
                     _ => None,
                 })
-                .unwrap_or(TargetState::Up);
+                .unwrap_or(TargetState::Down);
             let changed = health.apply_link(&name, link.header.index, state);
             if name == "lo" || !changed {
                 return None;
@@ -339,6 +341,22 @@ mod tests {
         assert_eq!(health.link_state("wlan0"), TargetState::Absent);
         // A target whose interface never appeared is Absent too.
         assert_eq!(health.link_state("utun420"), TargetState::Absent);
+    }
+
+    #[test]
+    fn missing_operstate_is_down() {
+        let mut health = TargetHealth::new();
+        let mut link = netlink_packet_route::link::LinkMessage::default();
+        link.header.index = 9;
+        link.attributes.push(LinkAttribute::IfName("wg1".into()));
+        let ev = handle_netlink_message(&mut health, RouteNetlinkMessage::NewLink(link)).unwrap();
+        assert!(matches!(
+            ev,
+            HealthEvent::Link {
+                state: TargetState::Down,
+                ..
+            }
+        ));
     }
 
     #[test]
