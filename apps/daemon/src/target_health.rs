@@ -186,6 +186,13 @@ pub fn spawn_listener(
                     if e.kind() == std::io::ErrorKind::Interrupted {
                         continue;
                     }
+                    // The kernel reports dropped events as ENOBUFS, not as an
+                    // NLMSG_OVERRUN message. Rebuild and repair every table.
+                    if is_overrun_error(&e) {
+                        shared.write(|h| h.snapshot_links());
+                        on_event(HealthEvent::Resync);
+                        continue;
+                    }
                     eprintln!("target-health: netlink recv failed: {e}");
                     std::thread::sleep(std::time::Duration::from_secs(1));
                     continue;
@@ -199,6 +206,12 @@ pub fn spawn_listener(
         }
     });
     Ok(())
+}
+
+/// The kernel reports a full netlink receive buffer by failing `recv` with
+/// `ENOBUFS`; `NLMSG_OVERRUN` is not sent in practice.
+fn is_overrun_error(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(libc::ENOBUFS)
 }
 
 /// Decode one netlink message from a received datagram and apply it. Split
@@ -412,6 +425,16 @@ mod tests {
             }
         );
         assert_eq!(shared.read(|h| h.link_state("wlan0")), TargetState::Up);
+    }
+
+    #[test]
+    fn enobufs_is_treated_as_overrun() {
+        let e = std::io::Error::from_raw_os_error(libc::ENOBUFS);
+        assert!(is_overrun_error(&e));
+        assert!(!is_overrun_error(&std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "interrupted"
+        )));
     }
 
     #[test]
