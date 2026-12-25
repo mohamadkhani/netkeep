@@ -2,8 +2,8 @@ use control_api::{
     validate_request, ControlRequest, ControlResponse, EgressAlertRecord, PushNotification,
 };
 use core_types::{
-    Egress, EgressAlert, FlowContext, FlowEvent, FlowState, ProcessPriority, RouteTarget, Rule,
-    RuleAction, TransportProtocol,
+    Egress, EgressAlert, EgressAlertKind, FlowContext, FlowEvent, FlowState, ProcessPriority,
+    RouteTarget, Rule, RuleAction, TargetHealth, TargetState, TransportProtocol,
 };
 use decision_engine::{DecisionEngine, DecisionOutcome, OverflowPolicy};
 use enforcer::{FlowDecision, FlowRegistrar};
@@ -12,6 +12,7 @@ use policy_engine::{resolve_action, seed_priority, ResolvedRule};
 use state_store::Repository;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 const POLICY_LOG_DEDUP_SECS: u64 = 300;
@@ -36,6 +37,31 @@ impl PolicyLogKey {
 /// Callback returning the fwmark to use for a `RouteTarget`, if any.
 type RouteMarkFn = Box<dyn Fn(&RouteTarget) -> Option<u32> + Send>;
 
+/// Health map shared between the daemon listener and the control service.
+/// The small wrapper gives the service a `&mut`-style API through a shared
+/// reference without locking the service from the listener.
+#[derive(Debug, Default)]
+pub struct SharedTargetHealth(std::sync::Mutex<TargetHealth>);
+
+impl SharedTargetHealth {
+    pub fn new(health: TargetHealth) -> Self {
+        Self(std::sync::Mutex::new(health))
+    }
+
+    /// Lock the map for a read. Poisoned locks are recovered with the inner
+    /// value: the map is plain data and a panicking reader cannot corrupt it.
+    pub fn read<R>(&self, f: impl FnOnce(&TargetHealth) -> R) -> R {
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        f(&guard)
+    }
+
+    /// Lock the map for a write.
+    pub fn write<R>(&self, f: impl FnOnce(&mut TargetHealth) -> R) -> R {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+}
+
 pub struct ControlService<R: Repository> {
     repo: R,
     decision_engine: DecisionEngine,
@@ -51,6 +77,10 @@ pub struct ControlService<R: Repository> {
     /// Lazily install and return the fwmark for a RouteTarget.
     /// Set by the daemon to call `ensure_route_mark`; None in tests.
     route_mark_fn: Option<RouteMarkFn>,
+    /// Shared target health map fed by the daemon's netlink listener.
+    /// When `None` (tests without a listener), availability falls back to the
+    /// live `operstate`/`enabled` check so existing tests keep working.
+    target_health: Option<Arc<SharedTargetHealth>>,
     /// Version of egress/proxy configuration used by NFQUEUE's verdict cache.
     routing_revision: u64,
     /// Suppress repeated `policy:` stderr lines for the same flow identity.
@@ -140,6 +170,7 @@ impl<R: Repository> ControlService<R> {
             nfqueue_enabled: AtomicBool::new(nfqueue_enabled),
             nfqueue_num,
             route_mark_fn: None,
+            target_health: None,
             routing_revision: 0,
             policy_log_dedup: HashMap::new(),
             egress_alerts: Vec::new(),
@@ -159,6 +190,83 @@ impl<R: Repository> ControlService<R> {
     /// Must be called before the NFQUEUE processor starts.
     pub fn set_route_mark_fn(&mut self, f: impl Fn(&RouteTarget) -> Option<u32> + Send + 'static) {
         self.route_mark_fn = Some(Box::new(f));
+    }
+
+    /// Share the daemon's target health map. Without it, availability falls
+    /// back to reading `operstate`/`enabled` on every decision.
+    ///
+    /// The map is behind a shared [`SharedTargetHealth`] that the service can
+    /// lock through its own `&mut self` and that the listener thread locks
+    /// directly; this keeps the lock order single (service first, health
+    /// second) and avoids a deadlock when the listener bumps the revision.
+    pub fn set_target_health(&mut self, health: Arc<SharedTargetHealth>) {
+        self.target_health = Some(health);
+    }
+
+    /// State of one target for an egress row. With a health map this is the
+    /// listener's view; without one it falls back to the live check.
+    fn target_state(&self, target: &RouteTarget) -> TargetState {
+        let proxy_enabled = match target {
+            RouteTarget::Proxy(id) => self.repo.get_proxy(id).map(|p| p.enabled).unwrap_or(false),
+            _ => false,
+        };
+        if let Some(health) = &self.target_health {
+            return health.read(|h| h.state_of(target, proxy_enabled));
+        }
+        match target {
+            RouteTarget::Tun(_) | RouteTarget::Device(_) => match target.interface_operstate() {
+                Some(state) if RouteTarget::interface_is_up(&state) => TargetState::Up,
+                Some(_) => TargetState::Down,
+                None => TargetState::Absent,
+            },
+            RouteTarget::Proxy(_) => {
+                if proxy_enabled {
+                    TargetState::Up
+                } else {
+                    TargetState::Disabled
+                }
+            }
+        }
+    }
+
+    /// Per-target states for an egress, parallel to `egress.targets`.
+    fn target_states(&self, egress: &Egress) -> Vec<TargetState> {
+        egress
+            .targets
+            .iter()
+            .map(|t| self.target_state(t))
+            .collect()
+    }
+
+    /// Forget a proxy's last test result after its config changes or it is
+    /// deleted, so a corrected proxy is usable again.
+    fn clear_proxy_test(&self, proxy_id: &str) {
+        if let Some(health) = &self.target_health {
+            health.write(|h| h.clear_proxy_test(proxy_id));
+        }
+    }
+
+    /// Update the shared health map after a manual proxy test and bump the
+    /// routing revision so the next decision uses the new state. A passing
+    /// test marks the proxy `Up`; a failing one marks it `Unreachable`, which
+    /// `first_available_target` then skips. Unknown proxy ids are ignored and
+    /// return `false`.
+    pub fn record_proxy_test(&mut self, proxy_id: &str, passed: bool) -> bool {
+        if self.repo.get_proxy(proxy_id).is_none() {
+            return false;
+        }
+        if let Some(health) = &self.target_health {
+            health.write(|h| h.record_proxy_test(proxy_id, passed));
+        }
+        self.routing_revision = self.routing_revision.wrapping_add(1);
+        true
+    }
+
+    /// Bump the routing revision so NFQUEUE re-resolves a cached verdict on
+    /// the next SYN. Called by the daemon's listener when a target's state
+    /// changes.
+    pub fn bump_routing_revision(&mut self) {
+        self.routing_revision = self.routing_revision.wrapping_add(1);
     }
 
     pub fn with_notification_tx(
@@ -213,6 +321,7 @@ impl<R: Repository> ControlService<R> {
             nfqueue_enabled: AtomicBool::new(false),
             nfqueue_num: None,
             route_mark_fn: None,
+            target_health: None,
             routing_revision: 0,
             policy_log_dedup: HashMap::new(),
             egress_alerts: Vec::new(),
@@ -271,10 +380,59 @@ impl<R: Repository> ControlService<R> {
     /// Resolve the first available `RouteTarget` for a Route action.
     /// Checks interface operstate for Device/Tun targets; Proxy targets are
     /// considered available unless the ProxyRepository marks them disabled.
-    fn resolve_route_target(&self, egress_id: &Option<String>) -> Option<RouteTarget> {
+    fn resolve_route_target(&mut self, egress_id: &Option<String>) -> Option<RouteTarget> {
         let id = egress_id.as_deref()?;
         let egress = self.repo.get_egress(id)?;
-        first_available_target(&egress, &self.repo)
+        let chosen = self.first_available_target(&egress);
+        if chosen.is_none() && !egress.targets.is_empty() {
+            // The rule wants a route, the egress has targets, and none of them
+            // is usable. The packet path drops these flows (`no_target`); say
+            // why so the tray and the activity log can show it.
+            let states: Vec<String> = egress
+                .targets
+                .iter()
+                .map(|t| format!("{t:?}={}", self.target_state(t).label()))
+                .collect();
+            let detail = format!(
+                "egress '{}' has no available target: {}",
+                egress.name,
+                states.join(", ")
+            );
+            // This runs for every flow decision on the packet path. Once a
+            // failure is recorded, repeat occurrences inside the publish
+            // interval only update the count and timestamps, so a busy app
+            // hitting a dead egress does not grow `recent` or scan it on each
+            // packet.
+            if let Some(entry) = self.egress_alerts.iter_mut().find(|e| {
+                e.record.kind == EgressAlertKind::NoAvailableTarget
+                    && e.record.target_id.as_deref() == Some(id)
+            }) {
+                if self.now_secs.saturating_sub(entry.last_emit_secs) < ALERT_EMIT_INTERVAL_SECS {
+                    entry.record.count = entry.record.count.saturating_add(1);
+                    entry.record.last_at_secs = self.now_secs;
+                    return chosen;
+                }
+            }
+            let alert = EgressAlert {
+                kind: EgressAlertKind::NoAvailableTarget,
+                target_id: Some(id.to_string()),
+                detail,
+            };
+            self.record_egress_alert(alert, self.now_secs);
+        }
+        chosen
+    }
+
+    /// Walk an egress's targets in order and return the first available one.
+    /// Uses the shared health map when present; otherwise falls back to the
+    /// live `operstate`/`enabled` check so tests without a listener keep their
+    /// old behaviour.
+    fn first_available_target(&self, egress: &Egress) -> Option<RouteTarget> {
+        egress
+            .targets
+            .iter()
+            .find(|t| self.target_state(t).is_available())
+            .cloned()
     }
 
     /// Display name for an egress id, when the egress still exists. Log
@@ -415,6 +573,7 @@ impl<R: Repository> ControlService<R> {
             ControlRequest::ListProxies => "list_proxies",
             ControlRequest::TestProxyHttp { .. } => "test_proxy_http",
             ControlRequest::TestProxyDns { .. } => "test_proxy_dns",
+            ControlRequest::TestRouteTarget { .. } => "test_route_target",
         };
         counter!("netkeep.control.requests", "type" => request_type).increment(1);
         let handle_start = Instant::now();
@@ -652,6 +811,18 @@ impl<R: Repository> ControlService<R> {
             ControlRequest::ListEgresses => {
                 let mut egresses = self.repo.list_egresses();
                 egresses.sort_by(|a, b| a.id.cmp(&b.id));
+                for egress in &mut egresses {
+                    let states = self.target_states(egress);
+                    // `is_available` is the historical "any target usable"
+                    // flag; keep it in step with the per-target view so older
+                    // clients do not disagree with the daemon's decision.
+                    // An egress with no targets (the system default, or one
+                    // that means "system routing") stays available.
+                    if !egress.targets.is_empty() {
+                        egress.is_available = states.iter().any(|s| s.is_available());
+                    }
+                    egress.target_states = states;
+                }
                 ControlResponse::EgressList(egresses)
             }
             ControlRequest::UpsertEgress(mut egress) => {
@@ -784,11 +955,15 @@ impl<R: Repository> ControlService<R> {
                     return response;
                 }
                 self.repo.upsert_proxy(&proxy);
+                // A changed proxy must be tested again: its old failure must
+                // not keep the egress skipping it after the user fixes it.
+                self.clear_proxy_test(&proxy.id);
                 self.routing_revision = self.routing_revision.wrapping_add(1);
                 ControlResponse::Ok
             }
             ControlRequest::DeleteProxy { id } => {
                 if self.repo.delete_proxy(&id) {
+                    self.clear_proxy_test(&id);
                     self.routing_revision = self.routing_revision.wrapping_add(1);
                     ControlResponse::Ok
                 } else {
@@ -849,6 +1024,15 @@ impl<R: Repository> ControlService<R> {
                     }
                     None => ControlResponse::Error(format!("proxy '{proxy_id}' not found")),
                 }
+            }
+            ControlRequest::TestRouteTarget { .. } => {
+                // Runs outside the service lock: the daemon's connection handler
+                // performs the blocking network test and then calls
+                // `record_proxy_test`. Reaching the service directly means the
+                // caller did not go through the daemon.
+                ControlResponse::Error(
+                    "target tests run in the daemon connection handler".to_string(),
+                )
             }
         };
         histogram!("netkeep.control.request.duration", "type" => request_type)
@@ -1168,28 +1352,6 @@ fn kernel_policy_line(flow: &FlowContext) -> String {
     )
 }
 
-/// Walk an egress's target list and return the first one that is currently
-/// available. For Device/Tun targets availability is checked via
-/// `/sys/class/net/<name>/operstate`; Proxy targets are available when the
-/// `ProxyRepository` says `enabled == true`.
-fn first_available_target<R: state_store::ProxyRepository>(
-    egress: &Egress,
-    repo: &R,
-) -> Option<RouteTarget> {
-    for target in &egress.targets {
-        let available = match target {
-            RouteTarget::Tun(_) | RouteTarget::Device(_) => target
-                .interface_operstate()
-                .is_some_and(|state| RouteTarget::interface_is_up(&state)),
-            RouteTarget::Proxy(id) => repo.get_proxy(id).map(|p| p.enabled).unwrap_or(false),
-        };
-        if available {
-            return Some(target.clone());
-        }
-    }
-    None
-}
-
 /// Newtype wrapper that lets a shared `ControlService` be used as a `FlowRegistrar`
 /// across threads (e.g., handed to the nfqueue processor thread).
 pub struct SharedService<R: Repository>(pub std::sync::Arc<std::sync::Mutex<ControlService<R>>>);
@@ -1314,14 +1476,16 @@ impl<R: Repository> FlowRegistrar for ControlService<R> {
 mod tests {
     use control_api::{ControlRequest, ControlResponse};
     use core_types::{
-        DestinationMatcher, DomainSource, Egress, FlowContext, FlowDirection, FlowState,
-        ProcessPriority, RouteTarget, Rule, RuleAction, RuleDuration, TransportProtocol,
+        DestinationMatcher, DomainSource, Egress, EgressAlertKind, FlowContext, FlowDirection,
+        FlowState, ProcessPriority, RouteTarget, Rule, RuleAction, RuleDuration, TargetState,
+        TransportProtocol,
     };
     use state_store::{InMemoryRuleRepository, ProxyRepository};
+    use std::sync::Arc;
 
     use super::{
-        kernel_policy_line, ControlService, HealthConfig, ALERT_RECENT_WINDOW_SECS,
-        POLICY_LOG_DEDUP_SECS,
+        kernel_policy_line, ControlService, HealthConfig, SharedTargetHealth,
+        ALERT_RECENT_WINDOW_SECS, POLICY_LOG_DEDUP_SECS,
     };
     use decision_engine::{DecisionEngine, OverflowPolicy};
     use enforcer::{FlowDecision, FlowRegistrar as _};
@@ -2362,6 +2526,7 @@ mod tests {
             dns_servers: vec!["9.9.9.9".into()],
             is_system_default: false,
             is_available: true,
+            target_states: Vec::new(),
         }));
 
         let egresses = match service.handle(ControlRequest::ListEgresses) {
@@ -2389,6 +2554,7 @@ mod tests {
             dns_servers: Vec::new(),
             is_system_default: false,
             is_available: true,
+            target_states: Vec::new(),
         }
     }
 
@@ -2769,5 +2935,286 @@ mod tests {
             target: RouteTarget::Tun("wg0".into()),
         });
         assert!(matches!(bad_egress, ControlResponse::Error(_)));
+    }
+
+    // -------------------------------------------------------------------
+    // Target health: availability comes from the shared map, and the packet
+    // path falls through to the next target on the next SYN.
+    // -------------------------------------------------------------------
+
+    fn health_with(apply: impl FnOnce(&mut core_types::TargetHealth)) -> Arc<SharedTargetHealth> {
+        let mut map = core_types::TargetHealth::new();
+        apply(&mut map);
+        Arc::new(SharedTargetHealth::new(map))
+    }
+
+    #[test]
+    fn register_falls_through_to_next_target_when_health_says_first_is_down() {
+        let mut repo = InMemoryRuleRepository::default();
+        repo.upsert_proxy(&enabled_proxy("px-a"));
+        repo.upsert_proxy(&enabled_proxy("px-b"));
+        let mut service = ControlService::new(repo);
+        service.set_target_health(health_with(|h| {
+            h.apply_link("wg0", 4, TargetState::Down);
+        }));
+        service.handle(ControlRequest::UpsertEgress(mk_egress(
+            "eg-vpn",
+            vec![
+                RouteTarget::Tun("wg0".into()),
+                RouteTarget::Proxy("px-b".into()),
+            ],
+        )));
+        service.handle(ControlRequest::AddRule(route_rule_for(
+            "eg-vpn",
+            "eg-vpn.example.com",
+        )));
+        let decision = service.register(route_flow_to("eg-vpn"), 10);
+        assert_eq!(
+            decision,
+            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-b".into()))),
+            "the first target is down in the health map, so the next one must be used"
+        );
+    }
+
+    #[test]
+    fn register_repairs_to_front_target_when_health_reports_it_up_again() {
+        let mut repo = InMemoryRuleRepository::default();
+        repo.upsert_proxy(&enabled_proxy("px-a"));
+        let mut service = ControlService::new(repo);
+        let health = health_with(|h| {
+            h.apply_link("wg0", 4, TargetState::Absent);
+        });
+        service.set_target_health(Arc::clone(&health));
+        service.handle(ControlRequest::UpsertEgress(mk_egress(
+            "eg-vpn",
+            vec![
+                RouteTarget::Tun("wg0".into()),
+                RouteTarget::Proxy("px-a".into()),
+            ],
+        )));
+        service.handle(ControlRequest::AddRule(route_rule_for(
+            "eg-vpn",
+            "eg-vpn.example.com",
+        )));
+        let before = service.register(route_flow_to("eg-vpn"), 10);
+        assert_eq!(
+            before,
+            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-a".into())))
+        );
+        health.write(|h| h.apply_link("wg0", 4, TargetState::Up));
+        let after = service.register(route_flow_to("eg-vpn"), 11);
+        assert_eq!(
+            after,
+            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Tun("wg0".into())))
+        );
+    }
+
+    #[test]
+    fn egress_with_no_available_target_records_an_alert() {
+        let mut service = ControlService::new(InMemoryRuleRepository::default());
+        service.set_target_health(health_with(|h| {
+            h.apply_link("wg0", 4, TargetState::Down);
+        }));
+        service.handle(ControlRequest::UpsertEgress(mk_egress(
+            "eg-vpn",
+            vec![RouteTarget::Tun("wg0".into())],
+        )));
+        service.handle(ControlRequest::AddRule(route_rule_for(
+            "eg-vpn",
+            "eg-vpn.example.com",
+        )));
+        let decision = service.register(route_flow_to("eg-vpn"), 10);
+        assert_eq!(decision, FlowDecision::Immediate(RuleAction::Route, None));
+        let alert = service
+            .egress_alert_records()
+            .into_iter()
+            .find(|r| r.kind == EgressAlertKind::NoAvailableTarget)
+            .expect("no-available-target alert must be recorded");
+        assert_eq!(alert.target_id.as_deref(), Some("eg-vpn"));
+        assert!(
+            alert.detail.contains("wg0"),
+            "detail names the target: {}",
+            alert.detail
+        );
+    }
+
+    #[test]
+    fn no_available_target_alert_is_rate_limited_on_the_packet_path() {
+        let mut service = ControlService::new(InMemoryRuleRepository::default());
+        service.set_target_health(health_with(|h| {
+            h.apply_link("wg0", 4, TargetState::Down);
+        }));
+        service.handle(ControlRequest::UpsertEgress(mk_egress(
+            "eg-vpn",
+            vec![RouteTarget::Tun("wg0".into())],
+        )));
+        service.handle(ControlRequest::AddRule(route_rule_for(
+            "eg-vpn",
+            "eg-vpn.example.com",
+        )));
+        // 500 decisions inside one publish interval: the alert is recorded,
+        // counted and the detail is built on the first one; the rest only bump
+        // the count.
+        for i in 0..500u64 {
+            let _ = service.register(route_flow_to("eg-vpn"), 100 + i);
+        }
+        let alert = service
+            .egress_alert_records()
+            .into_iter()
+            .find(|r| r.kind == EgressAlertKind::NoAvailableTarget)
+            .expect("alert recorded");
+        assert_eq!(alert.count, 500);
+        assert_eq!(
+            alert.recent_count, 1,
+            "failures inside the publish interval must not be appended to recent"
+        );
+    }
+
+    #[test]
+    fn list_egresses_reports_per_target_states_from_health() {
+        let mut repo = InMemoryRuleRepository::default();
+        repo.upsert_proxy(&enabled_proxy("px-on"));
+        let mut off = enabled_proxy("px-off");
+        off.enabled = false;
+        repo.upsert_proxy(&off);
+        let mut service = ControlService::new(repo);
+        service.set_target_health(health_with(|h| {
+            h.apply_link("wg0", 4, TargetState::Up);
+            h.apply_link("eth0", 2, TargetState::Down);
+        }));
+        service.handle(ControlRequest::UpsertEgress(mk_egress(
+            "eg-multi",
+            vec![
+                RouteTarget::Tun("wg0".into()),
+                RouteTarget::Device("eth0".into()),
+                RouteTarget::Device("missing0".into()),
+                RouteTarget::Proxy("px-on".into()),
+                RouteTarget::Proxy("px-off".into()),
+            ],
+        )));
+        let egresses = match service.handle(ControlRequest::ListEgresses) {
+            ControlResponse::EgressList(rows) => rows,
+            _ => panic!("expected egress list"),
+        };
+        assert_eq!(
+            egresses[0].target_states,
+            vec![
+                TargetState::Up,
+                TargetState::Down,
+                TargetState::Absent,
+                TargetState::Up,
+                TargetState::Disabled,
+            ]
+        );
+        assert!(egresses[0].is_available, "at least one target is usable");
+    }
+
+    #[test]
+    fn failed_proxy_test_makes_the_egress_skip_that_proxy() {
+        let repo = InMemoryRuleRepository::default();
+        let mut service = ControlService::new(repo);
+        let health = health_with(|_| {});
+        service.set_target_health(Arc::clone(&health));
+        service.handle(ControlRequest::UpsertProxy(enabled_proxy("px-a")));
+        service.handle(ControlRequest::UpsertProxy(enabled_proxy("px-b")));
+        service.handle(ControlRequest::UpsertEgress(mk_egress(
+            "eg-vpn",
+            vec![
+                RouteTarget::Proxy("px-a".into()),
+                RouteTarget::Proxy("px-b".into()),
+            ],
+        )));
+        service.handle(ControlRequest::AddRule(route_rule_for(
+            "eg-vpn",
+            "eg-vpn.example.com",
+        )));
+        // No tests have run: both proxies are usable.
+        let before = service.register(route_flow_to("eg-vpn"), 10);
+        assert_eq!(
+            before,
+            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-a".into())))
+        );
+        // Record a failed test for px-a, as the daemon's TestRouteTarget
+        // handler does after the probe fails.
+        let revision_before = service.routing_revision;
+        assert!(service.record_proxy_test("px-a", false));
+        assert_ne!(
+            service.routing_revision, revision_before,
+            "a proxy test result must invalidate cached verdicts"
+        );
+        let after = service.register(route_flow_to("eg-vpn"), 11);
+        assert_eq!(
+            after,
+            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-b".into()))),
+            "a proxy whose last test failed is skipped on the next decision"
+        );
+    }
+
+    #[test]
+    fn editing_or_deleting_a_proxy_clears_its_failed_test() {
+        let repo = InMemoryRuleRepository::default();
+        let mut service = ControlService::new(repo);
+        let health = health_with(|_| {});
+        service.set_target_health(Arc::clone(&health));
+        let mut px = enabled_proxy("px-a");
+        service.handle(ControlRequest::UpsertProxy(px.clone()));
+        service.handle(ControlRequest::UpsertEgress(mk_egress(
+            "eg-vpn",
+            vec![
+                RouteTarget::Proxy("px-a".into()),
+                RouteTarget::Proxy("px-b".into()),
+            ],
+        )));
+        service.handle(ControlRequest::UpsertProxy(enabled_proxy("px-b")));
+        service.handle(ControlRequest::AddRule(route_rule_for(
+            "eg-vpn",
+            "eg-vpn.example.com",
+        )));
+        service.record_proxy_test("px-a", false);
+        assert_eq!(
+            service.register(route_flow_to("eg-vpn"), 10),
+            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-b".into())))
+        );
+        // The user fixes the proxy address: the old failure must not stick.
+        px.host = "10.0.0.9".into();
+        service.handle(ControlRequest::UpsertProxy(px));
+        assert_eq!(
+            service.register(route_flow_to("eg-vpn"), 11),
+            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-a".into()))),
+            "editing a proxy clears its previous test result"
+        );
+        service.record_proxy_test("px-a", false);
+        service.handle(ControlRequest::DeleteProxy { id: "px-a".into() });
+        // Re-creating with the same id starts untested too.
+        service.handle(ControlRequest::UpsertProxy(enabled_proxy("px-a")));
+        assert_eq!(
+            service.register(route_flow_to("eg-vpn"), 12),
+            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-a".into()))),
+            "a deleted and re-created proxy starts without a stale failure"
+        );
+    }
+
+    #[test]
+    fn record_proxy_test_ignores_unknown_proxy_ids() {
+        let mut service = ControlService::new(InMemoryRuleRepository::default());
+        let health = health_with(|_| {});
+        service.set_target_health(Arc::clone(&health));
+        let revision_before = service.routing_revision;
+        assert!(!service.record_proxy_test("no-such-proxy", false));
+        assert_eq!(service.routing_revision, revision_before);
+    }
+
+    #[test]
+    fn test_route_target_is_rejected_inside_the_service() {
+        // The blocking test runs in the daemon connection handler outside the
+        // service lock. Reaching the service handler means the lock was held
+        // for network I/O, which is exactly what must not happen.
+        let mut service = ControlService::new(InMemoryRuleRepository::default());
+        let response = service.handle(ControlRequest::TestRouteTarget {
+            target: RouteTarget::Device("eth0".into()),
+            host: "1.1.1.1".into(),
+            port: 443,
+        });
+        assert!(matches!(response, ControlResponse::Error(_)));
     }
 }

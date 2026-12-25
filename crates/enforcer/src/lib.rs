@@ -725,11 +725,14 @@ impl RouteManager for SystemRouteManager {
             "1000",
         ])?;
 
-        // Install the lookup rule. Clear any stale duplicate first.
-        run_ip(&["rule", "del", "fwmark", &fwmark_s, "lookup", &table_s]).ok();
-        if let Err(e) = run_ip(&["rule", "add", "fwmark", &fwmark_s, "lookup", &table_s]) {
-            run_ip(&["route", "flush", "table", &table_s]).ok();
-            return Err(format!("install lookup rule failed: {e}"));
+        // Install the lookup rule only when it is missing. Deleting and
+        // re-adding it leaves a window where marked packets match no rule and
+        // fall through to table `main` — a fail-open leak during a repair.
+        if !lookup_rule_present(fwmark, table_id) {
+            if let Err(e) = run_ip(&["rule", "add", "fwmark", &fwmark_s, "lookup", &table_s]) {
+                run_ip(&["route", "flush", "table", &table_s]).ok();
+                return Err(format!("install lookup rule failed: {e}"));
+            }
         }
 
         // Install primary route. If this fails the in-table unreachable
@@ -814,6 +817,48 @@ impl RouteManager for SystemRouteManager {
         }
         Ok(())
     }
+}
+
+/// Whether `ip rule show` already contains `fwmark N lookup <table_id>`.
+fn lookup_rule_present(fwmark: u32, table_id: u32) -> bool {
+    let Ok(output) = std::process::Command::new("ip")
+        .args(["rule", "show"])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| rule_line_has_fwmark_lookup(line, fwmark, table_id))
+}
+
+/// Parse one `ip rule show` line: `213: from all fwmark 0x4e20 lookup 30000`.
+fn rule_line_has_fwmark_lookup(line: &str, fwmark: u32, table_id: u32) -> bool {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let mut fwmark_matches = false;
+    for pair in tokens.windows(2) {
+        match pair[0] {
+            "fwmark" => {
+                let plain = pair[1].split('/').next().unwrap_or(pair[1]);
+                let parsed = match plain
+                    .strip_prefix("0x")
+                    .or_else(|| plain.strip_prefix("0X"))
+                {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                    None => plain.parse::<u32>().ok(),
+                };
+                fwmark_matches = parsed == Some(fwmark);
+            }
+            "lookup" if fwmark_matches && pair[1].parse::<u32>().ok() == Some(table_id) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn run_ip(args: &[&str]) -> Result<(), String> {
@@ -999,6 +1044,25 @@ mod tests {
             RecordingSink::default(),
             FakeFlowRegistrar::new(decisions),
         )
+    }
+
+    #[test]
+    fn lookup_rule_line_parser_matches_the_installed_rule() {
+        let line = "213:\tfrom all fwmark 0x4e20 lookup 30000";
+        assert!(rule_line_has_fwmark_lookup(line, 0x4e20, 30000));
+        assert!(!rule_line_has_fwmark_lookup(line, 0x4e21, 30001));
+        assert!(!rule_line_has_fwmark_lookup(line, 0x4e20, 30001));
+        // Masked fwmarks and rule lines without fwmark must not match.
+        assert!(rule_line_has_fwmark_lookup(
+            "100:\tfrom all fwmark 0x4e20/0xff0000 lookup 30000",
+            0x4e20,
+            30000
+        ));
+        assert!(!rule_line_has_fwmark_lookup(
+            "0:\tfrom all lookup local",
+            0x4e20,
+            30000
+        ));
     }
 
     #[test]

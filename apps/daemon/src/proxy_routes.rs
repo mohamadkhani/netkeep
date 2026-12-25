@@ -194,6 +194,7 @@ mod tests {
                     dns_servers: vec![],
                     is_system_default: false,
                     is_available: true,
+                    target_states: Vec::new(),
                 })),
                 ControlResponse::Ok
             );

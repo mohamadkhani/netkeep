@@ -117,6 +117,17 @@ pub enum ControlRequest {
         proxy_id: String,
         domain: String,
     },
+    /// Test a single egress target (Device, Tun or Proxy) end to end.
+    ///
+    /// For a Proxy target this runs the same HTTP connectivity test as
+    /// `TestProxyHttp` and records the result in the target health map. For a
+    /// Device/Tun target the daemon opens a TCP connection to `host:port`
+    /// bound to that interface or marked with the target's policy-route mark.
+    TestRouteTarget {
+        target: RouteTarget,
+        host: String,
+        port: u16,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -374,6 +385,10 @@ pub fn validate_request(req: &ControlRequest) -> Result<(), String> {
         ControlRequest::TestProxyDns { domain, .. } if domain.trim().is_empty() => {
             Err("domain cannot be empty".to_string())
         }
+        ControlRequest::TestRouteTarget { host, .. } if host.trim().is_empty() => {
+            Err("host cannot be empty".to_string())
+        }
+        ControlRequest::TestRouteTarget { port: 0, .. } => Err("port cannot be 0".to_string()),
         _ => Ok(()),
     }
 }
@@ -645,6 +660,30 @@ mod tests {
             domain: "google.com".to_string(),
         };
         assert_eq!(validate_request(&req), Ok(()));
+    }
+
+    #[test]
+    fn test_route_target_requires_host_and_nonzero_port() {
+        assert_eq!(
+            validate_request(&ControlRequest::TestRouteTarget {
+                target: core_types::RouteTarget::Device("eth0".into()),
+                host: "1.1.1.1".into(),
+                port: 443,
+            }),
+            Ok(())
+        );
+        assert!(validate_request(&ControlRequest::TestRouteTarget {
+            target: core_types::RouteTarget::Tun("wg0".into()),
+            host: "  ".into(),
+            port: 443,
+        })
+        .is_err());
+        assert!(validate_request(&ControlRequest::TestRouteTarget {
+            target: core_types::RouteTarget::Proxy("px-1".into()),
+            host: "1.1.1.1".into(),
+            port: 0,
+        })
+        .is_err());
     }
 
     #[test]

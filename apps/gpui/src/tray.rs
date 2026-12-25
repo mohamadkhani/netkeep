@@ -366,7 +366,16 @@ impl LogiTray {
         let available: Vec<bool> = egress
             .targets
             .iter()
-            .map(|t| self.target_is_available(t))
+            .enumerate()
+            .map(|(i, t)| {
+                // Prefer the daemon's per-target state: it is what
+                // `first_available_target()` used for the decision, including
+                // proxy test results the local operstate scan does not see.
+                match egress.target_states.get(i) {
+                    Some(state) => state.is_available(),
+                    None => self.target_is_available(t),
+                }
+            })
             .collect();
         let active = Self::active_target_index(&available);
         let can_remove = egress.targets.len() > 1;
@@ -504,6 +513,9 @@ impl LogiTray {
         })]
     }
 
+    /// Fallback used only when the egress row carries no per-target states
+    /// (an older daemon or a hand-built test row). The daemon's
+    /// `target_states` takes precedence when present.
     fn target_is_available(&self, target: &RouteTarget) -> bool {
         match target {
             RouteTarget::Tun(_) | RouteTarget::Device(_) => target
@@ -869,6 +881,7 @@ mod tests {
             dns_servers: Vec::new(),
             is_system_default: false,
             is_available: true,
+            target_states: Vec::new(),
         }
     }
 

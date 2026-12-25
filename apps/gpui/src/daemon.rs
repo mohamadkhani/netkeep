@@ -155,6 +155,7 @@ pub fn detect_egresses() -> Vec<core_types::Egress> {
         dns_servers: vec![],
         is_system_default: true,
         is_available: true,
+        target_states: Vec::new(),
     }];
 
     // Read /sys/class/net/ to list interfaces
@@ -193,6 +194,7 @@ pub fn detect_egresses() -> Vec<core_types::Egress> {
                     dns_servers: vec![],
                     is_system_default: false,
                     is_available: is_up,
+                    target_states: Vec::new(),
                 });
             }
             // type 1 = Ethernet (physical NICs and bridges)
@@ -216,6 +218,7 @@ pub fn detect_egresses() -> Vec<core_types::Egress> {
                     dns_servers: vec![],
                     is_system_default: false,
                     is_available: is_up,
+                    target_states: Vec::new(),
                 });
             }
         }
@@ -332,7 +335,13 @@ pub fn move_egress_target_to_front(
     }
 }
 
-/// Refresh `is_available` from a local interface scan; keeps daemon-persisted names, targets, and DNS.
+/// Merge availability for egress rows.
+///
+/// The daemon now fills `target_states` (and `is_available`) from its netlink
+/// listener, so that is authoritative and the local interface scan is only a
+/// fallback for rows that carry no per-target state. The preferred order for
+/// a row: `target_states` (any target up) when present, otherwise the local
+/// scan, otherwise the stored flag.
 pub fn merge_egress_availability(mut stored: Vec<Egress>) -> Vec<Egress> {
     let detected = detect_egresses();
     let by_id: HashMap<String, bool> = detected
@@ -340,7 +349,13 @@ pub fn merge_egress_availability(mut stored: Vec<Egress>) -> Vec<Egress> {
         .map(|e| (e.id.clone(), e.is_available))
         .collect();
     for e in &mut stored {
-        if let Some(av) = by_id.get(&e.id) {
+        if e.is_system_default {
+            e.is_available = true;
+            continue;
+        }
+        if !e.target_states.is_empty() {
+            e.is_available = e.target_states.iter().any(|s| s.is_available());
+        } else if let Some(av) = by_id.get(&e.id) {
             e.is_available = *av;
         }
     }

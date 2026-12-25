@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod metrics;
 mod proxy_routes;
+mod target_health;
 
 use dns_tracker::forwarder::{
     DefaultDns, DnsForwarder, DnsForwarderConfig, EgressResolver, FwmarkResolver, SystemDns,
@@ -48,6 +49,77 @@ struct RoutePolicyState {
     next_mark: u32,
     marks_by_target: HashMap<RouteTarget, u32>,
     manager: SystemRouteManager,
+}
+
+/// Policy-routing tables are installed once per target and the kernel keeps
+/// the `unreachable default` fail-closed entry (and the lookup rule) when the
+/// underlying netdev is deleted, so a cached mark alone no longer means the
+/// table has a usable route. These helpers reinstall the table with the same
+/// mark after the health listener sees a link/route change.
+///
+/// The repair uses the target's own mark and runs without the route policy
+/// lock: `SystemRouteManager` takes no lock of its own around `ip`, and the
+/// shared `marks_by_target` map is only read under a short lock to copy out
+/// the marks. Holding the lock across `ip` subprocesses would stall
+/// `ensure_route_mark` on the packet path for the duration of the repair.
+fn reinstall_route_for_target(manager: &impl RouteManager, target: &RouteTarget, mark: u32) {
+    match manager.add_route(target, mark) {
+        Ok(()) => eprintln!("routed policy reinstalled: target={target:?} fwmark={mark}"),
+        Err(e) => eprintln!("routed policy reinstall failed: target={target:?} fwmark={mark}: {e}"),
+    }
+}
+
+/// Which installed targets a health event requires repairing. Pure so the
+/// event → repair decision is testable without netlink or root.
+fn targets_to_repair(
+    event: &target_health::HealthEvent,
+    marks_by_target: &HashMap<RouteTarget, u32>,
+    health: &control_service::SharedTargetHealth,
+) -> Vec<(RouteTarget, u32)> {
+    let mut targets: Vec<(&RouteTarget, u32)> = marks_by_target
+        .iter()
+        .map(|(target, mark)| (target, *mark))
+        .collect();
+    targets.sort_by_key(|(t, _)| format!("{t:?}"));
+    let mut out = Vec::new();
+    match event {
+        target_health::HealthEvent::Link { name, state, .. } => {
+            if !state.is_available() {
+                return out;
+            }
+            for (target, mark) in targets {
+                match target {
+                    RouteTarget::Device(dev) | RouteTarget::Tun(dev) if dev == name => {
+                        out.push((target.clone(), mark));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        target_health::HealthEvent::DefaultRoute { .. } => {
+            for (target, mark) in targets {
+                if let RouteTarget::Device(dev) = target {
+                    if health.read(|h| h.link_state(dev).is_available()) {
+                        out.push((target.clone(), mark));
+                    }
+                }
+            }
+        }
+        target_health::HealthEvent::Resync => {
+            for (target, mark) in targets {
+                let up = health.read(|h| match target {
+                    RouteTarget::Device(dev) | RouteTarget::Tun(dev) => {
+                        h.link_state(dev).is_available()
+                    }
+                    RouteTarget::Proxy(_) => false,
+                });
+                if up {
+                    out.push((target.clone(), mark));
+                }
+            }
+        }
+    }
+    out
 }
 
 impl RoutePolicyState {
@@ -101,6 +173,115 @@ fn ensure_route_mark(target: &RouteTarget) -> Result<u32, String> {
     state.marks_by_target.insert(target.clone(), mark);
     eprintln!("routed policy installed: target={target:?} fwmark={mark}");
     Ok(mark)
+}
+
+/// Live connectivity test for a single Device/Tun target (used by the
+/// Settings "Targets" tab through `TestRouteTarget`). Opens a TCP connection
+/// to `host:port` forced out of the target's interface — `SO_BINDTODEVICE`
+/// for a Device, the target's policy-route fwmark for both Device and Tun —
+/// and returns the round-trip time in milliseconds or the error text.
+///
+/// The caller has already validated `host` and `port`. Blocking up to the
+/// routed-connect timeout (8s) plus DNS resolution; the connection handler
+/// calls this outside the service lock so packet decisions are not stalled.
+fn test_route_target(
+    target: &RouteTarget,
+    host: &str,
+    port: u16,
+    db_path: &str,
+) -> Result<u64, String> {
+    let mark = match target {
+        RouteTarget::Device(iface) => ensure_route_mark(&RouteTarget::Device(iface.clone()))?,
+        RouteTarget::Tun(iface) => ensure_route_mark(&RouteTarget::Tun(iface.clone()))?,
+        RouteTarget::Proxy(_) => {
+            return Err("proxy targets are tested through TestProxyHttp".into())
+        }
+    };
+    let addrs = resolve_target_test_addrs(host, port, target, db_path)?;
+    if addrs.is_empty() {
+        return Err(format!("{host} resolved to no address"));
+    }
+    let started = std::time::Instant::now();
+    let mut last_err: Option<String> = None;
+    for addr in &addrs {
+        let socket = socket2::Socket::new(
+            socket2::Domain::for_address(*addr),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .map_err(|e| format!("socket create failed: {e}"))?;
+        if let RouteTarget::Device(iface) = target {
+            linux_socket_bind_to_device(socket.as_raw_fd(), iface)
+                .map_err(|e| format!("SO_BINDTODEVICE({iface}) failed: {e}"))?;
+        }
+        unsafe {
+            let ret = libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                &mark as *const u32 as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+            if ret < 0 {
+                return Err(format!(
+                    "SO_MARK failed for {target:?} mark={mark}: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        match socket.connect_timeout(
+            &socket2::SockAddr::from(*addr),
+            Duration::from_secs(ROUTED_CONNECT_TIMEOUT_SECS),
+        ) {
+            Ok(()) => return Ok(started.elapsed().as_millis() as u64),
+            Err(e) => last_err = Some(format!("connect via {target:?} to {addr} failed: {e}")),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| format!("connect via {target:?} failed")))
+}
+
+/// How long a manual target test waits for DNS resolution.
+const TARGET_TEST_DNS_TIMEOUT_SECS: u64 = 5;
+
+/// Resolve `host` for a manual target test. The resolution runs on its own
+/// thread with a bounded wait: with the daemon's DNS forwarder enabled, a
+/// hostname query is answered by the daemon itself, and the connection
+/// handler must not block on it indefinitely. With no egress DNS servers the
+/// system resolver is used.
+fn resolve_target_test_addrs(
+    host: &str,
+    port: u16,
+    target: &RouteTarget,
+    db_path: &str,
+) -> Result<Vec<SocketAddr>, String> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let host_owned = host.to_string();
+    let target_owned = target.clone();
+    let db_owned = db_path.to_string();
+    std::thread::spawn(move || {
+        let servers = load_dns_servers_for_target(&db_owned, &target_owned).unwrap_or_default();
+        let result: Result<Vec<SocketAddr>, String> = if servers.is_empty() {
+            std::net::ToSocketAddrs::to_socket_addrs(&(host_owned.as_str(), port))
+                .map(|it| it.collect())
+                .map_err(|e| format!("resolve {host_owned}: {e}"))
+        } else {
+            resolve_with_dns_servers(&host_owned, &servers).map(|ips| {
+                ips.into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect()
+            })
+        };
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(Duration::from_secs(TARGET_TEST_DNS_TIMEOUT_SECS)) {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "resolve {host}: timed out after {TARGET_TEST_DNS_TIMEOUT_SECS}s"
+        )),
+    }
 }
 
 fn parse_env_u64(name: &str, default: u64) -> u64 {
@@ -228,8 +409,12 @@ fn resolve_with_dns_servers(host: &str, dns_servers: &[String]) -> Result<Vec<Ip
             bind_addr: None,
         });
     }
-    let resolver = Resolver::new(cfg, ResolverOpts::default())
-        .map_err(|e| format!("create resolver failed: {e}"))?;
+    let mut opts = ResolverOpts::default();
+    // Routed connects and target tests use this; an unbounded DNS wait would
+    // stall the caller when the configured servers are unreachable.
+    opts.timeout = Duration::from_secs(TARGET_TEST_DNS_TIMEOUT_SECS);
+    opts.attempts = 1;
+    let resolver = Resolver::new(cfg, opts).map_err(|e| format!("create resolver failed: {e}"))?;
     let lookup = resolver
         .lookup_ip(host)
         .map_err(|e| format!("dns lookup for {host} failed: {e}"))?;
@@ -587,6 +772,7 @@ fn seed_initial_egresses(repo: &mut SqliteRuleRepository) {
                 dns_servers: vec![],
                 is_system_default: false,
                 is_available: true,
+                target_states: Vec::new(),
             });
         }
     } else {
@@ -606,6 +792,7 @@ fn seed_initial_egresses(repo: &mut SqliteRuleRepository) {
                 dns_servers: vec![],
                 is_system_default: false,
                 is_available: true,
+                target_states: Vec::new(),
             });
         }
     }
@@ -770,6 +957,67 @@ fn plan_nfqueue_toggle(
     }
 }
 
+/// Run a manual connectivity test for a settings "Targets" tab request.
+/// Called on the daemon connection thread *without* the service lock: the
+/// HTTP probe or TCP connect (and any DNS it needs) can take seconds, and the
+/// packet path needs the service lock for every new flow decision. The lock
+/// is taken only to read the proxy record and to record the result.
+fn run_target_test(
+    target: &RouteTarget,
+    host: &str,
+    port: u16,
+    service: &Arc<Mutex<ControlService<SqliteRuleRepository>>>,
+    db_path: &str,
+) -> ControlResponse {
+    let (success, latency_ms, error) = match target {
+        RouteTarget::Proxy(proxy_id) => match load_proxy_config(db_path, proxy_id) {
+            Ok(proxy) => {
+                let url = format!("http://{host}:{port}/");
+                let timeout = std::time::Duration::from_secs(10);
+                match proxy_client::test_http_connectivity(
+                    &proxy,
+                    &url,
+                    timeout,
+                    enforcer::DAEMON_BYPASS_MARK,
+                ) {
+                    Ok(ms) => (true, ms, None),
+                    Err(e) => (false, 0, Some(e.to_string())),
+                }
+            }
+            Err(_) => {
+                return ControlResponse::ProxyTestResult {
+                    success: false,
+                    latency_ms: 0,
+                    error: Some(format!("proxy '{proxy_id}' not found")),
+                }
+            }
+        },
+        RouteTarget::Device(_) | RouteTarget::Tun(_) => {
+            match test_route_target(target, host, port, db_path) {
+                Ok(ms) => (true, ms, None),
+                Err(e) => (false, 0, Some(e)),
+            }
+        }
+    };
+    if let RouteTarget::Proxy(proxy_id) = target {
+        // The proxy test updates its health state: a pass makes the proxy
+        // usable again, a failure makes the egress skip it on the next
+        // decision. Device/Tun state is owned by the kernel listener; a
+        // manual test there only reports the result.
+        match service.lock() {
+            Ok(mut svc) => {
+                svc.record_proxy_test(proxy_id, success);
+            }
+            Err(_) => eprintln!("target test: service lock poisoned, proxy state not recorded"),
+        }
+    }
+    ControlResponse::ProxyTestResult {
+        success,
+        latency_ms,
+        error,
+    }
+}
+
 fn handle_client(
     stream: UnixStream,
     service: &Arc<Mutex<ControlService<SqliteRuleRepository>>>,
@@ -851,6 +1099,8 @@ fn handle_client(
             Ok(listen_addr) => ControlResponse::RoutedTcpReady { listen_addr },
             Err(e) => ControlResponse::Error(e),
         }
+    } else if let ControlRequest::TestRouteTarget { target, host, port } = request {
+        run_target_test(&target, &host, port, service, db_path)
     } else {
         let mut svc = service
             .lock()
@@ -982,6 +1232,7 @@ fn main() {
             dns_servers: vec![],
             is_system_default: true,
             is_available: true,
+            target_states: Vec::new(),
         });
     }
 
@@ -1040,9 +1291,57 @@ fn main() {
         notification_tx.clone(), // Pass sender to service
     )));
 
+    // Target health: the listener fills the map from netlink link/route
+    // events. On every change it repairs the affected policy-route tables and
+    // bumps the routing revision so NFQUEUE re-resolves cached verdicts on
+    // the next SYN. Started before the socket serves requests so the first
+    // decision already sees the snapshot.
+    let listener_health = target_health::new_health_map();
+    let service_for_events = Arc::clone(&service);
+    let health_for_events = Arc::clone(&listener_health);
+    // Repairs spawn `ip` subprocesses; they run on a dedicated worker so the
+    // netlink reader keeps draining events and the socket buffer does not
+    // overflow while a table is being reinstalled.
+    let (repair_tx, repair_rx) = std::sync::mpsc::channel::<target_health::HealthEvent>();
+    std::thread::spawn(move || {
+        let manager = SystemRouteManager::new();
+        for event in repair_rx {
+            eprintln!("target-health event: {event:?}");
+            let targets = match route_policy_state().lock() {
+                Ok(state) => targets_to_repair(&event, &state.marks_by_target, &health_for_events),
+                Err(_) => Vec::new(),
+            };
+            for (target, mark) in targets {
+                reinstall_route_for_target(&manager, &target, mark);
+            }
+            // A state change in an egress target must invalidate verdicts
+            // cached for the old target. The bump is cheap; the worker takes
+            // the service lock briefly.
+            if let Ok(mut svc) = service_for_events.lock() {
+                svc.bump_routing_revision();
+            }
+        }
+    });
+    let repair_tx_for_listener = repair_tx.clone();
+    let listener_ok = target_health::spawn_listener(
+        Arc::clone(&listener_health),
+        Arc::new(move |event| {
+            let _ = repair_tx_for_listener.send(event);
+        }),
+    );
+    if let Err(e) = &listener_ok {
+        // Without the listener the map would be a startup snapshot that never
+        // updates: worse than the pre-listener live check. Leave the service
+        // on the fallback (operstate read per decision) instead.
+        eprintln!("target-health listener unavailable (falling back to live checks): {e}");
+    }
+
     {
         let mut svc = service.lock().expect("service lock");
         svc.restore_pending(live_pending);
+        if listener_ok.is_ok() {
+            svc.set_target_health(Arc::clone(&listener_health));
+        }
         // route_mark_fn is set after proxy_marks is built below.
     }
 
@@ -1505,6 +1804,140 @@ mod tests {
             plan_nfqueue_toggle(true, Some(0), false),
             NfqueueToggleAction::Apply { queue: None }
         );
+    }
+
+    fn health_snapshot(
+        links: &[(&str, u32, core_types::TargetState)],
+    ) -> control_service::SharedTargetHealth {
+        let mut map = core_types::TargetHealth::new();
+        for (name, ifindex, state) in links {
+            map.apply_link(name, *ifindex, *state);
+        }
+        control_service::SharedTargetHealth::new(map)
+    }
+
+    #[test]
+    fn repair_targets_follow_the_event_kind_and_link_state() {
+        use core_types::{RouteTarget, TargetState};
+        use target_health::HealthEvent;
+        let marks = HashMap::from([
+            (RouteTarget::Device("wlan0".into()), 20000u32),
+            (RouteTarget::Device("eth0".into()), 20001),
+            (RouteTarget::Tun("wg0".into()), 20002),
+            (RouteTarget::Proxy("px".into()), 20003),
+        ]);
+        let health = health_snapshot(&[
+            ("wlan0", 55, TargetState::Up),
+            ("eth0", 2, TargetState::Down),
+            ("wg0", 7, TargetState::Up),
+        ]);
+        // Link Up: only targets on that interface.
+        let repaired = targets_to_repair(
+            &HealthEvent::Link {
+                name: "wlan0".into(),
+                ifindex: Some(55),
+                state: TargetState::Up,
+            },
+            &marks,
+            &health,
+        );
+        assert_eq!(repaired, vec![(RouteTarget::Device("wlan0".into()), 20000)]);
+        // Link Down / Absent: nothing to reinstall.
+        assert!(targets_to_repair(
+            &HealthEvent::Link {
+                name: "wlan0".into(),
+                ifindex: None,
+                state: TargetState::Absent,
+            },
+            &marks,
+            &health,
+        )
+        .is_empty());
+        // DefaultRoute: every installed Device whose link is Up; not Tun, not
+        // Proxy, not a device that is Down.
+        let repaired = targets_to_repair(
+            &HealthEvent::DefaultRoute {
+                device: Some("wlan0".into()),
+                gateway: None,
+            },
+            &marks,
+            &health,
+        );
+        assert_eq!(repaired, vec![(RouteTarget::Device("wlan0".into()), 20000)]);
+        // Resync: every available Device/Tun, never a Proxy.
+        let repaired = targets_to_repair(&HealthEvent::Resync, &marks, &health);
+        assert_eq!(
+            repaired,
+            vec![
+                (RouteTarget::Device("wlan0".into()), 20000),
+                (RouteTarget::Tun("wg0".into()), 20002),
+            ],
+            "Resync reinstalls Device/Tun that are up and skips proxies"
+        );
+    }
+
+    struct CountingManager(std::sync::atomic::AtomicUsize);
+    impl RouteManager for CountingManager {
+        fn add_route(&self, _target: &RouteTarget, _fwmark: u32) -> Result<(), String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn remove_route(&self, _target: &RouteTarget, _fwmark: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn remove_all(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn repair_reinstalls_with_the_same_mark() {
+        let manager = CountingManager(std::sync::atomic::AtomicUsize::new(0));
+        let target = RouteTarget::Device("wlan0".into());
+        reinstall_route_for_target(&manager, &target, 20000);
+        reinstall_route_for_target(&manager, &target, 20000);
+        assert_eq!(
+            manager.0.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "each repair reinstalls the table, it is not skipped by a cache"
+        );
+    }
+
+    #[test]
+    fn target_test_for_missing_proxy_reports_not_found() {
+        // The handler resolves the proxy from the database itself, outside the
+        // service lock. An unknown id must produce an error result, not a pass.
+        let db_path =
+            std::env::temp_dir().join(format!("netkeep-target-test-{}.db", std::process::id()));
+        let db_path = db_path.to_string_lossy().to_string();
+        let repo = SqliteRuleRepository::open(&db_path).expect("open temp db");
+        let service = Arc::new(Mutex::new(ControlService::new(repo)));
+        let response = run_target_test(
+            &RouteTarget::Proxy("missing-proxy".into()),
+            "example.com",
+            80,
+            &service,
+            &db_path,
+        );
+        match response {
+            ControlResponse::ProxyTestResult { success, error, .. } => {
+                assert!(!success);
+                assert!(error.unwrap_or_default().contains("not found"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn target_test_resolves_ip_literals_and_ipv6_without_dns() {
+        // An IPv6 literal must not be formatted as "host:port" without
+        // brackets; parsing it directly sidesteps that.
+        let target = RouteTarget::Tun("wg0".into());
+        let v4 = resolve_target_test_addrs("1.1.1.1", 443, &target, "/nonexistent").unwrap();
+        assert_eq!(v4, vec!["1.1.1.1:443".parse::<SocketAddr>().unwrap()]);
+        let v6 = resolve_target_test_addrs("::1", 443, &target, "/nonexistent").unwrap();
+        assert_eq!(v6, vec!["[::1]:443".parse::<SocketAddr>().unwrap()]);
     }
 
     #[test]

@@ -143,6 +143,7 @@ fn main() {
             dns_servers: vec![],
             is_system_default: true,
             is_available: true,
+            target_states: Vec::new(),
         },
         Egress {
             id: "eg-test-tun".to_string(),
@@ -152,6 +153,7 @@ fn main() {
             dns_servers: vec!["1.1.1.1".to_string()],
             is_system_default: false,
             is_available: true,
+            target_states: Vec::new(),
         },
         Egress {
             id: "eg-test-wifi".to_string(),
@@ -161,6 +163,7 @@ fn main() {
             dns_servers: vec![],
             is_system_default: false,
             is_available: true,
+            target_states: Vec::new(),
         },
         Egress {
             id: "eg-test-dead".to_string(),
@@ -170,6 +173,7 @@ fn main() {
             dns_servers: vec![],
             is_system_default: false,
             is_available: false,
+            target_states: Vec::new(),
         },
     ];
 

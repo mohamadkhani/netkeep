@@ -49,6 +49,7 @@ pub fn action_footer(props: ActionFooterProps) -> gpui::AnyElement {
             dns_servers: vec![],
             is_system_default: true,
             is_available: true,
+            target_states: Vec::new(),
         });
 
     // Compute rule validity: all processes + any destination is too broad

@@ -83,6 +83,31 @@ impl EgressDelegate {
     }
 }
 
+/// Status badge for an egress row. System default is always active (system
+/// routing). Otherwise the daemon's per-target states decide: the first
+/// available target is the one traffic uses, and if none is available the
+/// badge says so instead of a plain gap.
+fn egress_status(egress: &Egress) -> (&'static str, gpui::Hsla) {
+    if egress.is_system_default {
+        return ("ACTIVE", colors::green());
+    }
+    if egress.targets.is_empty() {
+        return ("UNROUTED", colors::muted());
+    }
+    if !egress.target_states.is_empty() {
+        return if egress.target_states.iter().any(|s| s.is_available()) {
+            ("ACTIVE", colors::green())
+        } else {
+            ("NO TARGET", colors::error())
+        };
+    }
+    if egress.is_available {
+        ("ACTIVE", colors::green())
+    } else {
+        ("INACTIVE", colors::muted())
+    }
+}
+
 impl TableDelegate for EgressDelegate {
     fn columns_count(&self, _cx: &App) -> usize {
         self.columns.len()
@@ -142,7 +167,14 @@ impl TableDelegate for EgressDelegate {
                     let targets: Vec<String> = egress
                         .targets
                         .iter()
-                        .map(|t| route_summary_with_proxy_lookup(t, &self.proxies))
+                        .enumerate()
+                        .map(|(i, t)| {
+                            let name = route_summary_with_proxy_lookup(t, &self.proxies);
+                            match egress.target_states.get(i) {
+                                Some(state) => format!("{name} ({})", state.label()),
+                                None => name,
+                            }
+                        })
                         .collect();
                     div()
                         .text_color(colors::text())
@@ -164,13 +196,10 @@ impl TableDelegate for EgressDelegate {
                         .into_any_element()
                 }
             }
-            // Status badge
+            // Status badge: name the active target when the daemon reports
+            // per-target states, or say that none is usable (fail-close).
             5 => {
-                let (label, color) = if egress.is_available || egress.is_system_default {
-                    ("ACTIVE", colors::green())
-                } else {
-                    ("INACTIVE", colors::muted())
-                };
+                let (label, color) = egress_status(egress);
                 table_badge(label, color)
             }
             // Controls (test + edit + delete for non-system; the default

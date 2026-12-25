@@ -42,10 +42,11 @@ netkeep-gpui (single process)
 Root
 └── SettingsApp (Render)
     ├── TitleBar (drag, close, settings icon)
-    ├── TabBar (Rules / Egress / Proxies / General)
+    ├── TabBar (Rules / Egress / Targets / Proxies / General)
     └── Table content area
         ├── Table<RulesDelegate>     (when Rules tab active)
         ├── Table<EgressDelegate>    (when Egress tab active)
+        ├── Table<TargetsDelegate>   (when Targets tab active)
         └── Table<ProxiesDelegate>   (when Proxies tab active)
 ```
 
@@ -63,6 +64,7 @@ Daemon (Unix socket)
                  │
                  ├── rules_table.update() → RulesDelegate.rules = ...
                  ├── egress_table.update() → EgressDelegate.egresses = ..., EgressDelegate.proxies = ...
+                 ├── targets_table.update() → TargetsDelegate.egresses = ..., TargetsDelegate.proxies = ...
                  └── proxy_table.update() → ProxiesDelegate.proxies = ...
 ```
 
@@ -73,6 +75,7 @@ apps/gpui/src/settings/
 ├── mod.rs           # SettingsApp, SettingsState, tab switching, dialog handlers, Render
 ├── rules_tab.rs     # RulesDelegate (TableDelegate for firewall rules)
 ├── egress_tab.rs    # EgressDelegate (TableDelegate for egress routes)
+├── targets_tab.rs   # TargetsDelegate (one row per target: state + Test)
 ├── proxies_tab.rs   # ProxiesDelegate (TableDelegate for proxy configs)
 └── helpers.rs       # fetch_and_apply(), parse_dns_csv(), parse_targets_csv(), route_summary(), route_summary_with_proxy_lookup()
 
@@ -157,12 +160,25 @@ Rows are shown in daemon-returned order (priority-descending); do not re-sort cl
 **Cell rendering:**
 - Col 0: Egress name (bold) + ID in parentheses (muted, 10px)
 - Col 1: `table_badge` — SYSTEM/PROXY/VPN/DIRECT
-- Col 2: Comma-separated target list (via `route_summary_with_proxy_lookup` — displays proxy names, not IDs)
+- Col 2: Comma-separated target list (via `route_summary_with_proxy_lookup` — displays proxy names, not IDs), each followed by its daemon-reported state in parentheses (`(up)`, `(down)`, `(disabled)`, …) from `Egress.target_states`
 - Col 3: DNS servers (or `—`)
-- Col 4: `table_badge` — ACTIVE/INACTIVE
+- Col 4: `table_badge` — ACTIVE when the daemon reports an available target, `NO TARGET` (red) when the egress has targets but none is usable, `UNROUTED` when it has none; `egress_status()` in `egress_tab.rs`
 - Col 5: Edit button + Delete button (`action_btn`). The system-default egress shows Edit only, because its DNS list is the machine-wide default resolver and it has no output to delete.
 
 **Proxy name resolution:** `EgressDelegate` holds a `proxies: Vec<ProxyConfig>` field (synced alongside egresses in `sync_tables`) so the Targets column can resolve proxy IDs to human-readable names.
+
+### TargetsDelegate
+
+**Columns:** Target (200px) | Kind (70px) | State (100px) | Egresses (180px) | Controls (90px, not resizable)
+
+One row per unique `RouteTarget` across all egresses (`build_target_rows`); the same interface listed by several egresses appears once and the Egresses column names them all.
+
+**Cell rendering:**
+- Col 0: target name via `route_summary_with_proxy_lookup`
+- Col 1: `table_badge` — TUN=green, DEV=primary, PROXY=teal
+- Col 2: `table_badge` from `TargetState` — UP=green, DOWN=orange, ABSENT/UNREACHABLE=error, DISABLED=muted. State comes from the daemon's `Egress.target_states`; without it the row falls back to a local proxy-enabled/sysfs check.
+- Col 3: Egress names that list the target
+- Col 4: **Test** button → `SettingsState.target_test_request` → `open_target_test_dialog` → `ControlRequest::TestRouteTarget`. For a Proxy the result also updates the daemon's target health (a failed test makes the egress skip the proxy on the next decision); for Device/Tun the result is shown only, because the kernel listener owns that state.
 
 ### ProxiesDelegate
 

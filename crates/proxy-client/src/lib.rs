@@ -532,11 +532,16 @@ pub fn test_http_connectivity(
     let start = std::time::Instant::now();
 
     // Parse URL to extract host, port, and scheme
-    let (host, _port, is_https) = parse_test_url(url)?;
+    let (host, parsed_port, _is_https) = parse_test_url(url)?;
 
-    // Always use port 80 — we send plain HTTP (no TLS), so connecting to
-    // port 443 would cause the server to reject us immediately.
-    let port = 80;
+    // We send plain HTTP (no TLS), so a scheme-only URL (`https://example.com`)
+    // is tested on port 80. An explicit port in the URL (`http://host:8443/`)
+    // is what the caller asked for and is used as-is.
+    let port = if url_has_explicit_port(url) {
+        parsed_port
+    } else {
+        80
+    };
 
     // Connect through the proxy
     let mut stream = connect_via_proxy(proxy, &host, port, timeout, mark)?;
@@ -592,8 +597,22 @@ pub fn test_http_connectivity(
         )));
     }
 
-    let _ = is_https; // already handled: we always use port 80
     Ok(latency_ms)
+}
+
+/// Whether the URL's authority carries an explicit `:port` (outside brackets).
+fn url_has_explicit_port(url: &str) -> bool {
+    let rest = url.trim();
+    let rest = rest
+        .strip_prefix("https://")
+        .or_else(|| rest.strip_prefix("http://"))
+        .unwrap_or(rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    match authority.rsplit_once(']') {
+        // [IPv6] or [IPv6]:port
+        Some((_, after)) => after.starts_with(':'),
+        None => authority.contains(':'),
+    }
 }
 
 /// Test DNS resolution through a proxy.
@@ -827,6 +846,16 @@ mod connectivity_tests {
         let (host, port, _) = parse_test_url("http://example.com:8080/path?q=1#frag").unwrap();
         assert_eq!(host, "example.com");
         assert_eq!(port, 8080);
+    }
+
+    #[test]
+    fn explicit_port_detection() {
+        assert!(url_has_explicit_port("http://example.com:8443/"));
+        assert!(url_has_explicit_port("https://example.com:443"));
+        assert!(url_has_explicit_port("http://[::1]:8080/path"));
+        assert!(!url_has_explicit_port("http://example.com/"));
+        assert!(!url_has_explicit_port("https://example.com"));
+        assert!(!url_has_explicit_port("http://[::1]/path"));
     }
 
     #[test]
