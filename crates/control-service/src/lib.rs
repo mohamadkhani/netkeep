@@ -62,10 +62,6 @@ impl SharedTargetHealth {
     }
 }
 
-/// Callback that runs a live connectivity test for a Device/Tun target.
-/// Returns `(success, latency_ms, error)`.
-type TargetTestFn = Box<dyn Fn(&RouteTarget, &str) -> Result<u64, String> + Send + Sync>;
-
 pub struct ControlService<R: Repository> {
     repo: R,
     decision_engine: DecisionEngine,
@@ -85,10 +81,6 @@ pub struct ControlService<R: Repository> {
     /// When `None` (tests without a listener), availability falls back to the
     /// live `operstate`/`enabled` check so existing tests keep working.
     target_health: Option<Arc<SharedTargetHealth>>,
-    /// Callback used to run a connectivity test for a Device/Tun target.
-    /// Installed by the daemon because it needs the route marks and sockets
-    /// that live in `main.rs`; `None` in tests.
-    target_test_fn: Option<TargetTestFn>,
     /// Version of egress/proxy configuration used by NFQUEUE's verdict cache.
     routing_revision: u64,
     /// Suppress repeated `policy:` stderr lines for the same flow identity.
@@ -179,7 +171,6 @@ impl<R: Repository> ControlService<R> {
             nfqueue_num,
             route_mark_fn: None,
             target_health: None,
-            target_test_fn: None,
             routing_revision: 0,
             policy_log_dedup: HashMap::new(),
             egress_alerts: Vec::new(),
@@ -210,14 +201,6 @@ impl<R: Repository> ControlService<R> {
     /// second) and avoids a deadlock when the listener bumps the revision.
     pub fn set_target_health(&mut self, health: Arc<SharedTargetHealth>) {
         self.target_health = Some(health);
-    }
-
-    /// Install the callback for `TestRouteTarget` on Device/Tun targets.
-    pub fn set_target_test_fn(
-        &mut self,
-        f: impl Fn(&RouteTarget, &str) -> Result<u64, String> + Send + Sync + 'static,
-    ) {
-        self.target_test_fn = Some(Box::new(f));
     }
 
     /// State of one target for an egress row. With a health map this is the
@@ -255,13 +238,20 @@ impl<R: Repository> ControlService<R> {
             .collect()
     }
 
-    /// Update the shared health map after a proxy test. A passing test marks
-    /// the proxy `Up`; a failing one marks it `Unreachable`, which
-    /// `first_available_target` then skips.
-    fn record_proxy_test_result(&self, proxy_id: &str, passed: bool) {
+    /// Update the shared health map after a manual proxy test and bump the
+    /// routing revision so the next decision uses the new state. A passing
+    /// test marks the proxy `Up`; a failing one marks it `Unreachable`, which
+    /// `first_available_target` then skips. Unknown proxy ids are ignored and
+    /// return `false`.
+    pub fn record_proxy_test(&mut self, proxy_id: &str, passed: bool) -> bool {
+        if self.repo.get_proxy(proxy_id).is_none() {
+            return false;
+        }
         if let Some(health) = &self.target_health {
             health.write(|h| h.record_proxy_test(proxy_id, passed));
         }
+        self.routing_revision = self.routing_revision.wrapping_add(1);
+        true
     }
 
     /// Bump the routing revision so NFQUEUE re-resolves a cached verdict on
@@ -324,7 +314,6 @@ impl<R: Repository> ControlService<R> {
             nfqueue_num: None,
             route_mark_fn: None,
             target_health: None,
-            target_test_fn: None,
             routing_revision: 0,
             policy_log_dedup: HashMap::new(),
             egress_alerts: Vec::new(),
@@ -1009,53 +998,14 @@ impl<R: Repository> ControlService<R> {
                     None => ControlResponse::Error(format!("proxy '{proxy_id}' not found")),
                 }
             }
-            ControlRequest::TestRouteTarget { target, host, port } => {
-                // Note: `self.target_test_fn` borrows `self` for the whole
-                // match arm; read the proxy from `repo` in the same `match`
-                // before touching the service state below.
-                let (success, latency_ms, error) = match &target {
-                    RouteTarget::Proxy(proxy_id) => match self.repo.get_proxy(proxy_id) {
-                        Some(proxy) => {
-                            let url = format!("http://{host}:{port}/");
-                            let timeout = std::time::Duration::from_secs(10);
-                            match proxy_client::test_http_connectivity(
-                                &proxy,
-                                &url,
-                                timeout,
-                                enforcer::DAEMON_BYPASS_MARK,
-                            ) {
-                                Ok(ms) => (true, ms, None),
-                                Err(e) => (false, 0, Some(e.to_string())),
-                            }
-                        }
-                        None => (false, 0, Some(format!("proxy '{proxy_id}' not found"))),
-                    },
-                    RouteTarget::Device(_) | RouteTarget::Tun(_) => match &self.target_test_fn {
-                        Some(test) => match test(&target, &format!("{host}:{port}")) {
-                            Ok(ms) => (true, ms, None),
-                            Err(e) => (false, 0, Some(e)),
-                        },
-                        None => (
-                            false,
-                            0,
-                            Some("target test is not available in this process".to_string()),
-                        ),
-                    },
-                };
-                // A proxy test updates its health state: a pass makes the
-                // proxy usable again, a failure makes the egress skip it on
-                // the next decision (no restart needed). Device/Tun state is
-                // owned by the kernel listener; a manual test there only
-                // reports the result.
-                if let RouteTarget::Proxy(proxy_id) = &target {
-                    self.record_proxy_test_result(proxy_id, success);
-                    self.routing_revision = self.routing_revision.wrapping_add(1);
-                }
-                ControlResponse::ProxyTestResult {
-                    success,
-                    latency_ms,
-                    error,
-                }
+            ControlRequest::TestRouteTarget { .. } => {
+                // Runs outside the service lock: the daemon's connection handler
+                // performs the blocking network test and then calls
+                // `record_proxy_test`. Reaching the service directly means the
+                // caller did not go through the daemon.
+                ControlResponse::Error(
+                    "target tests run in the daemon connection handler".to_string(),
+                )
             }
         };
         histogram!("netkeep.control.request.duration", "type" => request_type)
@@ -3125,8 +3075,14 @@ mod tests {
             before,
             FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-a".into())))
         );
-        // Record a failed test for px-a, as TestRouteTarget does.
-        health.write(|h| h.record_proxy_test("px-a", false));
+        // Record a failed test for px-a, as the daemon's TestRouteTarget
+        // handler does after the probe fails.
+        let revision_before = service.routing_revision;
+        assert!(service.record_proxy_test("px-a", false));
+        assert_ne!(
+            service.routing_revision, revision_before,
+            "a proxy test result must invalidate cached verdicts"
+        );
         let after = service.register(route_flow_to("eg-vpn"), 11);
         assert_eq!(
             after,
@@ -3136,61 +3092,26 @@ mod tests {
     }
 
     #[test]
-    fn test_route_target_reports_the_callback_result_and_keeps_device_state() {
+    fn record_proxy_test_ignores_unknown_proxy_ids() {
         let mut service = ControlService::new(InMemoryRuleRepository::default());
-        let health = health_with(|h| {
-            h.apply_link("wg0", 4, TargetState::Up);
-        });
+        let health = health_with(|_| {});
         service.set_target_health(Arc::clone(&health));
-        service.set_target_test_fn(|target, host_port| match (target, host_port) {
-            (RouteTarget::Tun(name), "1.1.1.1:443") if name == "wg0" => Ok(12),
-            _ => Err("unreachable".into()),
-        });
-
-        let ok = service.handle(ControlRequest::TestRouteTarget {
-            target: RouteTarget::Tun("wg0".into()),
-            host: "1.1.1.1".into(),
-            port: 443,
-        });
-        assert_eq!(
-            ok,
-            ControlResponse::ProxyTestResult {
-                success: true,
-                latency_ms: 12,
-                error: None,
-            }
-        );
-
-        let bad = service.handle(ControlRequest::TestRouteTarget {
-            target: RouteTarget::Tun("wg0".into()),
-            host: "1.1.1.1".into(),
-            port: 443,
-        });
-        assert!(matches!(bad, ControlResponse::ProxyTestResult { .. }));
-
-        // A failed manual test on a Device/Tun target does not override the
-        // kernel-derived state: the interface is still up in the health map.
-        assert_eq!(
-            health.read(|h| h.link_state("wg0")),
-            TargetState::Up,
-            "a manual test reports a result; it does not flip kernel state"
-        );
+        let revision_before = service.routing_revision;
+        assert!(!service.record_proxy_test("no-such-proxy", false));
+        assert_eq!(service.routing_revision, revision_before);
     }
 
     #[test]
-    fn test_route_target_without_callback_reports_the_reason() {
+    fn test_route_target_is_rejected_inside_the_service() {
+        // The blocking test runs in the daemon connection handler outside the
+        // service lock. Reaching the service handler means the lock was held
+        // for network I/O, which is exactly what must not happen.
         let mut service = ControlService::new(InMemoryRuleRepository::default());
         let response = service.handle(ControlRequest::TestRouteTarget {
             target: RouteTarget::Device("eth0".into()),
             host: "1.1.1.1".into(),
             port: 443,
         });
-        match response {
-            ControlResponse::ProxyTestResult { success, error, .. } => {
-                assert!(!success);
-                assert!(error.unwrap_or_default().contains("not available"));
-            }
-            other => panic!("unexpected response: {other:?}"),
-        }
+        assert!(matches!(response, ControlResponse::Error(_)));
     }
 }

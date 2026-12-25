@@ -189,8 +189,8 @@ fn ensure_route_mark(target: &RouteTarget) -> Result<u32, String> {
 /// and returns the round-trip time in milliseconds or the error text.
 ///
 /// The caller has already validated `host` and `port`. Blocking up to the
-/// routed-connect timeout (8s); the control request runs on its own handler
-/// thread like every other control request.
+/// routed-connect timeout (8s) plus DNS resolution; the connection handler
+/// calls this outside the service lock so packet decisions are not stalled.
 fn test_route_target(target: &RouteTarget, host_port: &str) -> Result<u64, String> {
     let mark = match target {
         RouteTarget::Device(iface) => ensure_route_mark(&RouteTarget::Device(iface.clone()))?,
@@ -909,6 +909,67 @@ fn plan_nfqueue_toggle(
     }
 }
 
+/// Run a manual connectivity test for a settings "Targets" tab request.
+/// Called on the daemon connection thread *without* the service lock: the
+/// HTTP probe or TCP connect (and any DNS it needs) can take seconds, and the
+/// packet path needs the service lock for every new flow decision. The lock
+/// is taken only to read the proxy record and to record the result.
+fn run_target_test(
+    target: &RouteTarget,
+    host: &str,
+    port: u16,
+    service: &Arc<Mutex<ControlService<SqliteRuleRepository>>>,
+    db_path: &str,
+) -> ControlResponse {
+    let (success, latency_ms, error) = match target {
+        RouteTarget::Proxy(proxy_id) => match load_proxy_config(db_path, proxy_id) {
+            Ok(proxy) => {
+                let url = format!("http://{host}:{port}/");
+                let timeout = std::time::Duration::from_secs(10);
+                match proxy_client::test_http_connectivity(
+                    &proxy,
+                    &url,
+                    timeout,
+                    enforcer::DAEMON_BYPASS_MARK,
+                ) {
+                    Ok(ms) => (true, ms, None),
+                    Err(e) => (false, 0, Some(e.to_string())),
+                }
+            }
+            Err(_) => {
+                return ControlResponse::ProxyTestResult {
+                    success: false,
+                    latency_ms: 0,
+                    error: Some(format!("proxy '{proxy_id}' not found")),
+                }
+            }
+        },
+        RouteTarget::Device(_) | RouteTarget::Tun(_) => {
+            match test_route_target(target, &format!("{host}:{port}")) {
+                Ok(ms) => (true, ms, None),
+                Err(e) => (false, 0, Some(e)),
+            }
+        }
+    };
+    if let RouteTarget::Proxy(proxy_id) = target {
+        // The proxy test updates its health state: a pass makes the proxy
+        // usable again, a failure makes the egress skip it on the next
+        // decision. Device/Tun state is owned by the kernel listener; a
+        // manual test there only reports the result.
+        match service.lock() {
+            Ok(mut svc) => {
+                svc.record_proxy_test(proxy_id, success);
+            }
+            Err(_) => eprintln!("target test: service lock poisoned, proxy state not recorded"),
+        }
+    }
+    ControlResponse::ProxyTestResult {
+        success,
+        latency_ms,
+        error,
+    }
+}
+
 fn handle_client(
     stream: UnixStream,
     service: &Arc<Mutex<ControlService<SqliteRuleRepository>>>,
@@ -990,6 +1051,8 @@ fn handle_client(
             Ok(listen_addr) => ControlResponse::RoutedTcpReady { listen_addr },
             Err(e) => ControlResponse::Error(e),
         }
+    } else if let ControlRequest::TestRouteTarget { target, host, port } = request {
+        run_target_test(&target, &host, port, service, db_path)
     } else {
         let mut svc = service
             .lock()
@@ -1214,7 +1277,6 @@ fn main() {
         if listener_ok.is_ok() {
             svc.set_target_health(Arc::clone(&listener_health));
         }
-        svc.set_target_test_fn(test_route_target);
         // route_mark_fn is set after proxy_marks is built below.
     }
 
@@ -1677,6 +1739,32 @@ mod tests {
             plan_nfqueue_toggle(true, Some(0), false),
             NfqueueToggleAction::Apply { queue: None }
         );
+    }
+
+    #[test]
+    fn target_test_for_missing_proxy_reports_not_found() {
+        // The handler resolves the proxy from the database itself, outside the
+        // service lock. An unknown id must produce an error result, not a pass.
+        let db_path =
+            std::env::temp_dir().join(format!("netkeep-target-test-{}.db", std::process::id()));
+        let db_path = db_path.to_string_lossy().to_string();
+        let repo = SqliteRuleRepository::open(&db_path).expect("open temp db");
+        let service = Arc::new(Mutex::new(ControlService::new(repo)));
+        let response = run_target_test(
+            &RouteTarget::Proxy("missing-proxy".into()),
+            "example.com",
+            80,
+            &service,
+            &db_path,
+        );
+        match response {
+            ControlResponse::ProxyTestResult { success, error, .. } => {
+                assert!(!success);
+                assert!(error.unwrap_or_default().contains("not found"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        let _ = std::fs::remove_file(&db_path);
     }
 
     #[test]
