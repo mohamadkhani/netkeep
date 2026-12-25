@@ -10,6 +10,7 @@ mod proxies_tab;
 mod rules_filter;
 mod rules_tab;
 mod rules_toolbar;
+mod targets_tab;
 
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -40,6 +41,7 @@ use crate::preferences::Preferences;
 use egress_tab::EgressDelegate;
 use proxies_tab::ProxiesDelegate;
 use rules_tab::RulesDelegate;
+use targets_tab::TargetsDelegate;
 
 // Re-export helpers needed by main.rs (refresh action).
 pub use helpers::fetch_and_apply;
@@ -80,6 +82,7 @@ fn apply_status(label: &str, f: &mut rules_filter::RulesFilter) {
 pub enum SettingsTab {
     Rules,
     Egress,
+    Targets,
     Proxies,
     General,
 }
@@ -108,6 +111,8 @@ pub struct SettingsState {
     pub proxy_test_request: Option<ProxyConfig>,
     /// Set by Test button in egress table rows; drained by SettingsApp observer.
     pub egress_test_request: Option<Egress>,
+    /// Set by Test button in the Targets tab; drained by SettingsApp observer.
+    pub target_test_request: Option<core_types::RouteTarget>,
     /// GUI-only preferences (not daemon policy), loaded once at window open.
     pub preferences: Preferences,
 }
@@ -128,8 +133,18 @@ impl SettingsState {
             rule_edit_request: None,
             proxy_test_request: None,
             egress_test_request: None,
+            target_test_request: None,
             preferences: Preferences::load(),
         }
+    }
+}
+
+/// Human label for a target in the test dialog header.
+fn targets_tab_label(target: &core_types::RouteTarget) -> String {
+    match target {
+        core_types::RouteTarget::Tun(name) => format!("TUN: {name}"),
+        core_types::RouteTarget::Device(name) => format!("DEV: {name}"),
+        core_types::RouteTarget::Proxy(id) => format!("PROXY: {id}"),
     }
 }
 
@@ -144,6 +159,7 @@ pub struct SettingsApp {
     route_items_key: Vec<(String, String)>,
     rules_table: Entity<TableState<RulesDelegate>>,
     egress_table: Entity<TableState<EgressDelegate>>,
+    targets_table: Entity<TableState<TargetsDelegate>>,
     proxy_table: Entity<TableState<ProxiesDelegate>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -268,6 +284,14 @@ impl SettingsApp {
             )
         });
 
+        let targets_table = cx.new(|cx| {
+            TableState::new(
+                TargetsDelegate::new(vec![], vec![], weak.clone(), socket_path.clone()),
+                window,
+                cx,
+            )
+        });
+
         let proxy_table = cx.new(|cx| {
             TableState::new(
                 ProxiesDelegate::new(vec![], weak.clone(), socket_path.clone()),
@@ -352,6 +376,16 @@ impl SettingsApp {
                 }
             }
 
+            // Drain target test request from the Targets tab.
+            let target_test = this.state.read(cx).target_test_request.clone();
+            if let Some(target) = target_test {
+                cx.update_entity(&this.state, |s, _cx| {
+                    s.target_test_request = None;
+                });
+                this.open_target_test_dialog(target, window, cx);
+                return;
+            }
+
             cx.notify();
         })
         .detach();
@@ -371,6 +405,7 @@ impl SettingsApp {
             route_items_key: Vec::new(),
             rules_table,
             egress_table,
+            targets_table,
             proxy_table,
             _subscriptions: subscriptions,
         }
@@ -392,6 +427,12 @@ impl SettingsApp {
             table.delegate_mut().socket_path = socket.clone();
         });
         self.egress_table.update(cx, |table, _| {
+            table.delegate_mut().egresses = egresses.clone();
+            table.delegate_mut().proxies = proxies.clone();
+            table.delegate_mut().state_weak = weak.clone();
+            table.delegate_mut().socket_path = socket.clone();
+        });
+        self.targets_table.update(cx, |table, _| {
             table.delegate_mut().egresses = egresses;
             table.delegate_mut().proxies = proxies.clone();
             table.delegate_mut().state_weak = weak.clone();
@@ -1335,6 +1376,7 @@ impl SettingsApp {
                         dns_servers: dns,
                         is_system_default: is_default,
                         is_available: is_default,
+                        target_states: Vec::new(),
                     };
                     let to_send = egress.clone();
                     let sock_c = sock.clone();
@@ -1943,6 +1985,261 @@ impl SettingsApp {
         });
     }
     /// Open the proxy connectivity test dialog.
+    /// Connectivity test dialog for a single Device/Tun/Proxy target. Sends
+    /// `TestRouteTarget` and renders success (latency) or the error text.
+    /// A Proxy failure also updates the daemon's target health, so the
+    /// egress skips it on the next decision without a restart.
+    fn open_target_test_dialog(
+        &mut self,
+        target: core_types::RouteTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let socket_path = self.state.read(cx).socket_path.clone();
+        let state_weak = self.state.downgrade();
+
+        let host_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx);
+            s.set_value("1.1.1.1".to_string(), window, cx);
+            s
+        });
+        let port_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx);
+            s.set_value("443".to_string(), window, cx);
+            s
+        });
+
+        let result: Arc<Mutex<Option<(bool, u64, String)>>> = Arc::new(Mutex::new(None));
+        let loading: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+
+        let target_label = targets_tab_label(&target);
+        let target_c = target.clone();
+        let host_c = host_input.clone();
+        let port_c = port_input.clone();
+        let result_c = result.clone();
+        let loading_c = loading.clone();
+
+        window.open_dialog(cx, move |dialog, _, _cx| {
+            let cur = result_c.lock().unwrap().clone();
+            let is_loading = *loading_c.lock().unwrap();
+
+            let display = if is_loading {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(colors::primary())
+                            .child("\u{23f3}"),
+                    )
+                    .child(
+                        div()
+                            .text_color(colors::primary())
+                            .text_size(px(11.))
+                            .child("Testing..."),
+                    )
+                    .into_any_element()
+            } else {
+                match &cur {
+                    None => div()
+                        .text_color(colors::muted())
+                        .text_size(px(11.))
+                        .child("Not tested yet")
+                        .into_any_element(),
+                    Some((true, ms, _)) => div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(colors::green())
+                                .child("✓"),
+                        )
+                        .child(
+                            div()
+                                .text_color(colors::green())
+                                .text_size(px(12.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(format!("{ms} ms")),
+                        )
+                        .child(
+                            div()
+                                .text_color(colors::muted())
+                                .text_size(px(11.))
+                                .child("TCP connection OK"),
+                        )
+                        .into_any_element(),
+                    Some((false, _, err)) => div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(colors::error())
+                                .child("✗"),
+                        )
+                        .child(
+                            div()
+                                .text_color(colors::error())
+                                .text_size(px(11.))
+                                .child(err.clone()),
+                        )
+                        .into_any_element(),
+                }
+            };
+
+            let target_btn = target_c.clone();
+            let host_btn = host_c.clone();
+            let port_btn = port_c.clone();
+            let result_btn = result_c.clone();
+            let loading_btn = loading_c.clone();
+            let sock_btn = socket_path.clone();
+            let state_btn = state_weak.clone();
+
+            dialog
+                .p(px(0.))
+                .title(modal_header("🔍", "TARGET CONNECTIVITY TEST"))
+                .w(px(480.))
+                .button_props(
+                    gpui_component::dialog::DialogButtonProps::default()
+                        .ok_text("Close")
+                        .cancel_text(""),
+                )
+                .footer(
+                    h_flex()
+                        .px(px(16.))
+                        .py(px(8.))
+                        .gap(px(8.))
+                        .justify_end()
+                        .child(
+                            action_btn("target-test-close", "Close", crate::colors::muted())
+                                .on_click(|_, win, cx| {
+                                    win.close_dialog(cx);
+                                }),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .px(px(16.))
+                        .py(px(16.))
+                        .gap(px(16.))
+                        .child(
+                            v_flex()
+                                .gap(px(4.))
+                                .pb(px(12.))
+                                .border_b_1()
+                                .border_color(colors::border())
+                                .child(
+                                    h_flex().items_center().gap(px(8.)).child(
+                                        div()
+                                            .text_color(colors::text())
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_size(px(13.))
+                                            .child(target_label.clone()),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .gap(px(8.))
+                                .child(field_label("DESTINATION HOST AND PORT"))
+                                .child(
+                                    h_flex()
+                                        .gap(px(8.))
+                                        .items_center()
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .gap(px(4.))
+                                                .child(Input::new(&host_c)),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .w(px(80.))
+                                                .gap(px(4.))
+                                                .child(Input::new(&port_c)),
+                                        )
+                                        .child(
+                                            action_btn(
+                                                "target-test-btn",
+                                                "Test",
+                                                colors::primary(),
+                                            )
+                                            .on_click(
+                                                move |_, _, cx| {
+                                                    let host =
+                                                        host_btn.read(cx).value().to_string();
+                                                    let port = port_btn
+                                                        .read(cx)
+                                                        .value()
+                                                        .trim()
+                                                        .parse::<u16>()
+                                                        .unwrap_or(0);
+                                                    if port == 0 {
+                                                        *result_btn.lock().unwrap() = Some((
+                                                            false,
+                                                            0,
+                                                            "port must be 1-65535".into(),
+                                                        ));
+                                                        if let Some(st) = state_btn.upgrade() {
+                                                            cx.update_entity(&st, |_, cx| {
+                                                                cx.notify();
+                                                            });
+                                                        }
+                                                        return;
+                                                    }
+                                                    let target = target_btn.clone();
+                                                    let r = result_btn.clone();
+                                                    let l = loading_btn.clone();
+                                                    let sock = sock_btn.clone();
+                                                    let sw = state_btn.clone();
+                                                    *l.lock().unwrap() = true;
+                                                    if let Some(st) = sw.upgrade() {
+                                                        cx.update_entity(&st, |_, cx| {
+                                                            cx.notify();
+                                                        });
+                                                    }
+                                                    cx.spawn(async move |cx| {
+                                                        let sock_for_fetch = sock.clone();
+                                                        let res = cx
+                                                            .background_executor()
+                                                            .spawn(async move {
+                                                                targets_tab::send_target_test(
+                                                                    &sock, &target, &host, port,
+                                                                )
+                                                            })
+                                                            .await;
+                                                        *r.lock().unwrap() = Some(res);
+                                                        *l.lock().unwrap() = false;
+                                                        if let Some(st) = sw.upgrade() {
+                                                            cx.update_entity(&st, |_, cx| {
+                                                                cx.notify();
+                                                            });
+                                                        }
+                                                        // Re-fetch egress rows so a proxy
+                                                        // test result is visible at once.
+                                                        fetch_and_apply(sw, &sock_for_fetch, cx)
+                                                            .await;
+                                                    })
+                                                    .detach();
+                                                },
+                                            ),
+                                        ),
+                                )
+                                .child(display),
+                        ),
+                )
+                .on_ok(|_, win, cx| {
+                    win.close_dialog(cx);
+                    false
+                })
+        });
+    }
+
     fn open_proxy_test_dialog(
         &mut self,
         proxy: ProxyConfig,
@@ -2400,8 +2697,9 @@ impl Render for SettingsApp {
         let selected_index = match active_tab {
             SettingsTab::Rules => 0,
             SettingsTab::Egress => 1,
-            SettingsTab::Proxies => 2,
-            SettingsTab::General => 3,
+            SettingsTab::Targets => 2,
+            SettingsTab::Proxies => 3,
+            SettingsTab::General => 4,
         };
 
         let tab_bar = TabBar::new("settings-tabs")
@@ -2410,7 +2708,8 @@ impl Render for SettingsApp {
                 let tab = match index {
                     0 => SettingsTab::Rules,
                     1 => SettingsTab::Egress,
-                    2 => SettingsTab::Proxies,
+                    2 => SettingsTab::Targets,
+                    3 => SettingsTab::Proxies,
                     _ => SettingsTab::General,
                 };
                 cx.update_entity(&this.state, |s, cx| {
@@ -2420,6 +2719,7 @@ impl Render for SettingsApp {
             }))
             .child(Tab::new().label("Rules"))
             .child(Tab::new().label("Egress"))
+            .child(Tab::new().label("Targets"))
             .child(Tab::new().label("Proxies"))
             .child(Tab::new().label("General"));
 
@@ -2553,6 +2853,10 @@ impl Render for SettingsApp {
                 .stripe(true)
                 .bordered(true)
                 .into_any_element(),
+            SettingsTab::Targets => gpui_component::table::DataTable::new(&self.targets_table)
+                .stripe(true)
+                .bordered(true)
+                .into_any_element(),
             SettingsTab::Proxies => gpui_component::table::DataTable::new(&self.proxy_table)
                 .stripe(true)
                 .bordered(true)
@@ -2670,7 +2974,7 @@ impl Render for SettingsApp {
                     .child("+ ADD PROXY")
                     .into_any_element(),
             ),
-            SettingsTab::General => None,
+            SettingsTab::Targets | SettingsTab::General => None,
         };
 
         let status_el: Option<gpui::AnyElement> = status.map(|msg| {

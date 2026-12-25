@@ -137,6 +137,7 @@ fn build_request(cmd: args::Command) -> Result<ControlRequest, CliError> {
                     color: "blue".to_string(),
                     is_system_default: default,
                     is_available: true,
+                    target_states: Vec::new(),
                     targets,
                     dns_servers,
                 };
