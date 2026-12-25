@@ -7,6 +7,8 @@ mod first_run;
 mod fonts;
 mod log_viewer;
 mod monitor;
+mod preferences;
+mod rdap;
 mod settings;
 mod state;
 #[cfg(target_os = "linux")]
