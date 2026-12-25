@@ -176,7 +176,11 @@ pub fn spawn_listener(
     std::thread::spawn(move || {
         let mut buf = vec![0u8; 32 * 1024];
         loop {
-            let n = match socket.recv(&mut buf, 0) {
+            // `recv` writes at the slice's start; passing `&mut Vec<u8>` would
+            // append after its `len` (32 KiB of zeros) and the message would
+            // never be at `buf[..n]`.
+            let mut slice: &mut [u8] = &mut buf[..];
+            let n = match socket.recv(&mut slice, 0) {
                 Ok(n) => n,
                 Err(e) => {
                     if e.kind() == std::io::ErrorKind::Interrupted {
@@ -188,28 +192,31 @@ pub fn spawn_listener(
                 }
             };
             for chunk in split_netlink_messages(&buf[..n]) {
-                let Ok(parsed) = NetlinkMessage::<RouteNetlinkMessage>::deserialize(chunk) else {
-                    continue;
-                };
-                match parsed.payload {
-                    NetlinkPayload::Overrun(_) => {
-                        // Events were lost. Rebuild the snapshot and ask the
-                        // daemon to reinstall every table that looks up.
-                        shared.write(|h| h.snapshot_links());
-                        on_event(HealthEvent::Resync);
-                    }
-                    NetlinkPayload::InnerMessage(inner) => {
-                        let event = shared.write(|h| handle_netlink_message(h, inner));
-                        if let Some(event) = event {
-                            on_event(event);
-                        }
-                    }
-                    _ => {}
+                if let Some(event) = apply_datagram_chunk(&shared, chunk) {
+                    on_event(event);
                 }
             }
         }
     });
     Ok(())
+}
+
+/// Decode one netlink message from a received datagram and apply it. Split
+/// out of the socket loop so tests can feed serialized messages.
+fn apply_datagram_chunk(shared: &SharedTargetHealth, chunk: &[u8]) -> Option<HealthEvent> {
+    let Ok(parsed) = NetlinkMessage::<RouteNetlinkMessage>::deserialize(chunk) else {
+        return None;
+    };
+    match parsed.payload {
+        NetlinkPayload::Overrun(_) => {
+            // Events were lost. Rebuild the snapshot and ask the daemon to
+            // reinstall every table that looks up.
+            shared.write(|h| h.snapshot_links());
+            Some(HealthEvent::Resync)
+        }
+        NetlinkPayload::InnerMessage(inner) => shared.write(|h| handle_netlink_message(h, inner)),
+        _ => None,
+    }
 }
 
 /// Netlink datagrams may carry several messages back to back. Each message
@@ -365,6 +372,46 @@ mod tests {
             handle_netlink_message(&mut health, RouteNetlinkMessage::NewRoute(other_table))
                 .is_none()
         );
+    }
+
+    fn serialize(msg: RouteNetlinkMessage) -> Vec<u8> {
+        let mut packet = NetlinkMessage::from(msg);
+        packet.finalize();
+        let mut buf = vec![0u8; packet.buffer_len()];
+        packet.serialize(&mut buf);
+        buf
+    }
+
+    #[test]
+    fn received_datagram_is_decoded_from_the_start_of_the_buffer() {
+        // The listener passes a fixed buffer to `recv`. Passing a `Vec` would
+        // append after its `len` and leave the message unreadable; this test
+        // sends a serialized NewLink over a real netlink socket and decodes
+        // exactly what `recv` wrote.
+        let mut tx = netlink_sys::Socket::new(netlink_sys::protocols::NETLINK_USERSOCK).unwrap();
+        tx.bind_auto().unwrap();
+        let mut rx = netlink_sys::Socket::new(netlink_sys::protocols::NETLINK_USERSOCK).unwrap();
+        let rx_addr = rx.bind_auto().unwrap();
+        let bytes = serialize(new_link("wlan0", 55, LinkState::Up));
+        tx.send_to(&bytes, &rx_addr, 0).unwrap();
+
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut slice: &mut [u8] = &mut buf[..];
+        let n = rx.recv(&mut slice, 0).unwrap();
+        assert_eq!(n, bytes.len());
+        let shared = SharedTargetHealth::new(TargetHealth::new());
+        let chunks: Vec<_> = split_netlink_messages(&buf[..n]).collect();
+        assert_eq!(chunks.len(), 1, "the datagram must parse from offset 0");
+        let event = apply_datagram_chunk(&shared, chunks[0]).unwrap();
+        assert_eq!(
+            event,
+            HealthEvent::Link {
+                name: "wlan0".into(),
+                ifindex: Some(55),
+                state: TargetState::Up,
+            }
+        );
+        assert_eq!(shared.read(|h| h.link_state("wlan0")), TargetState::Up);
     }
 
     #[test]
