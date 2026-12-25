@@ -319,6 +319,23 @@ impl TargetHealth {
         if name == "lo" {
             return false;
         }
+        // A rename keeps the ifindex. Drop the old name so it does not stay
+        // `Up` forever and keep being chosen as an available target.
+        let renamed: Vec<String> = self
+            .links
+            .iter()
+            .filter(|(n, info)| info.ifindex == ifindex && n.as_str() != name)
+            .map(|(n, _)| n.clone())
+            .collect();
+        let mut renamed_default = false;
+        for old in renamed {
+            self.links.remove(&old);
+            if self.default_route_device.as_deref() == Some(old.as_str()) {
+                self.default_route_device = None;
+                self.default_route_gateway = None;
+                renamed_default = true;
+            }
+        }
         // Recreating an interface (same name, new ifindex) drops its routes in
         // the kernel; forget the old default route so the DHCP route arriving
         // afterwards, even with the same gateway, is reported as a change.
@@ -331,10 +348,11 @@ impl TargetHealth {
         let old = self
             .links
             .insert(name.to_string(), LinkInfo { ifindex, state });
-        match old {
-            Some(o) => !(o.ifindex == ifindex && o.state == state),
-            None => true,
-        }
+        renamed_default
+            || match old {
+                Some(o) => !(o.ifindex == ifindex && o.state == state),
+                None => true,
+            }
     }
 
     /// Apply a link-deletion event. Returns true when the interface was known.
@@ -637,5 +655,20 @@ mod tests {
             health.apply_default_route(Some("wlan0".into()), Some("192.168.7.1".into())),
             "the recreated interface's DHCP default route must be reported"
         );
+    }
+
+    #[test]
+    fn renaming_a_link_drops_the_old_name() {
+        use crate::TargetHealth;
+        let mut health = TargetHealth::new();
+        health.apply_link("eth0", 2, TargetState::Up);
+        health.apply_link("enp3s0", 2, TargetState::Up);
+        assert_eq!(
+            health.link_state("eth0"),
+            TargetState::Absent,
+            "the old name must not stay Up forever after a rename"
+        );
+        assert_eq!(health.link_state("enp3s0"), TargetState::Up);
+        assert_eq!(health.device_for_ifindex(2).as_deref(), Some("enp3s0"));
     }
 }
