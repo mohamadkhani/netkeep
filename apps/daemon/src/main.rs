@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod metrics;
 mod proxy_routes;
+mod target_health;
 
 use dns_tracker::forwarder::{
     DefaultDns, DnsForwarder, DnsForwarderConfig, EgressResolver, FwmarkResolver, SystemDns,
@@ -48,6 +49,84 @@ struct RoutePolicyState {
     next_mark: u32,
     marks_by_target: HashMap<RouteTarget, u32>,
     manager: SystemRouteManager,
+}
+
+/// Policy-routing tables are installed once per target and the kernel keeps
+/// the `unreachable default` fail-closed entry (and the lookup rule) when the
+/// underlying netdev is deleted, so a cached mark alone no longer means the
+/// table has a usable route. These helpers reinstall the table with the same
+/// mark after the health listener sees a link/route change.
+fn reinstall_route_for_target(target: &RouteTarget) {
+    let state = match route_policy_state().lock() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let Some(mark) = state.marks_by_target.get(target).copied() else {
+        // No mark was ever assigned to this target: nothing to repair.
+        return;
+    };
+    match state.manager.add_route(target, mark) {
+        Ok(()) => eprintln!("routed policy reinstalled: target={target:?} fwmark={mark}"),
+        Err(e) => eprintln!("routed policy reinstall failed: target={target:?} fwmark={mark}: {e}"),
+    }
+}
+
+/// Reinstall policy tables when the kernel reports a change that may have
+/// dropped or invalidated their routes.
+///
+/// - A link event with state `Up`: reinstall every installed Device/Tun
+///   target on that interface. This covers an interface recreated after a USB
+///   reset or tunnel restart: the name and state look the same as before,
+///   but the kernel dropped the routes when the old interface was deleted.
+/// - A default-route change in table `main`: reinstall every installed Device
+///   target that is currently up, because the gateway copied into its table
+///   may have changed (DHCP renewal, interface switch).
+fn repair_routes_on_event(
+    event: &target_health::HealthEvent,
+    health: &control_service::SharedTargetHealth,
+) {
+    let targets: Vec<RouteTarget> = match route_policy_state().lock() {
+        Ok(s) => s.marks_by_target.keys().cloned().collect(),
+        Err(_) => return,
+    };
+    match event {
+        target_health::HealthEvent::Link { name, state, .. } => {
+            if !state.is_available() {
+                return;
+            }
+            for target in targets {
+                match &target {
+                    RouteTarget::Device(dev) | RouteTarget::Tun(dev) if dev == name => {
+                        reinstall_route_for_target(&target);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        target_health::HealthEvent::DefaultRoute { .. } => {
+            for target in targets {
+                if let RouteTarget::Device(dev) = &target {
+                    let up = health.read(|h| h.link_state(dev).is_available());
+                    if up {
+                        reinstall_route_for_target(&target);
+                    }
+                }
+            }
+        }
+        target_health::HealthEvent::Resync => {
+            for target in targets {
+                let up = health.read(|h| match &target {
+                    RouteTarget::Device(dev) | RouteTarget::Tun(dev) => {
+                        h.link_state(dev).is_available()
+                    }
+                    RouteTarget::Proxy(_) => false,
+                });
+                if up {
+                    reinstall_route_for_target(&target);
+                }
+            }
+        }
+    }
 }
 
 impl RoutePolicyState {
@@ -101,6 +180,64 @@ fn ensure_route_mark(target: &RouteTarget) -> Result<u32, String> {
     state.marks_by_target.insert(target.clone(), mark);
     eprintln!("routed policy installed: target={target:?} fwmark={mark}");
     Ok(mark)
+}
+
+/// Live connectivity test for a single Device/Tun target (used by the
+/// Settings "Targets" tab through `TestRouteTarget`). Opens a TCP connection
+/// to `host:port` forced out of the target's interface — `SO_BINDTODEVICE`
+/// for a Device, the target's policy-route fwmark for both Device and Tun —
+/// and returns the round-trip time in milliseconds or the error text.
+///
+/// The caller has already validated `host` and `port`. Blocking up to the
+/// routed-connect timeout (8s); the control request runs on its own handler
+/// thread like every other control request.
+fn test_route_target(target: &RouteTarget, host_port: &str) -> Result<u64, String> {
+    let mark = match target {
+        RouteTarget::Device(iface) => ensure_route_mark(&RouteTarget::Device(iface.clone()))?,
+        RouteTarget::Tun(iface) => ensure_route_mark(&RouteTarget::Tun(iface.clone()))?,
+        RouteTarget::Proxy(_) => {
+            return Err("proxy targets are tested through TestProxyHttp".into())
+        }
+    };
+    let addrs: Vec<SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(host_port)
+        .map_err(|e| format!("resolve {host_port}: {e}"))?
+        .collect();
+    let first = addrs
+        .first()
+        .ok_or_else(|| format!("{host_port} resolved to no address"))?;
+    let started = std::time::Instant::now();
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(*first),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .map_err(|e| format!("socket create failed: {e}"))?;
+    if let RouteTarget::Device(iface) = target {
+        linux_socket_bind_to_device(socket.as_raw_fd(), iface)
+            .map_err(|e| format!("SO_BINDTODEVICE({iface}) failed: {e}"))?;
+    }
+    unsafe {
+        let ret = libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            &mark as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if ret < 0 {
+            return Err(format!(
+                "SO_MARK failed for {target:?} mark={mark}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    socket
+        .connect_timeout(
+            &socket2::SockAddr::from(*first),
+            Duration::from_secs(ROUTED_CONNECT_TIMEOUT_SECS),
+        )
+        .map_err(|e| format!("connect via {target:?} to {first} failed: {e}"))?;
+    Ok(started.elapsed().as_millis() as u64)
 }
 
 fn parse_env_u64(name: &str, default: u64) -> u64 {
@@ -587,6 +724,7 @@ fn seed_initial_egresses(repo: &mut SqliteRuleRepository) {
                 dns_servers: vec![],
                 is_system_default: false,
                 is_available: true,
+                target_states: Vec::new(),
             });
         }
     } else {
@@ -606,6 +744,7 @@ fn seed_initial_egresses(repo: &mut SqliteRuleRepository) {
                 dns_servers: vec![],
                 is_system_default: false,
                 is_available: true,
+                target_states: Vec::new(),
             });
         }
     }
@@ -982,6 +1121,7 @@ fn main() {
             dns_servers: vec![],
             is_system_default: true,
             is_available: true,
+            target_states: Vec::new(),
         });
     }
 
@@ -1040,9 +1180,41 @@ fn main() {
         notification_tx.clone(), // Pass sender to service
     )));
 
+    // Target health: the listener fills the map from netlink link/route
+    // events. On every change it repairs the affected policy-route tables and
+    // bumps the routing revision so NFQUEUE re-resolves cached verdicts on
+    // the next SYN. Started before the socket serves requests so the first
+    // decision already sees the snapshot.
+    let listener_health = target_health::new_health_map();
+    let service_for_events = Arc::clone(&service);
+    let health_for_events = Arc::clone(&listener_health);
+    let listener_ok = target_health::spawn_listener(
+        Arc::clone(&listener_health),
+        Arc::new(move |event| {
+            eprintln!("target-health event: {event:?}");
+            repair_routes_on_event(&event, &health_for_events);
+            // A state change in an egress target must invalidate verdicts
+            // cached for the old target. The bump is cheap; the listener
+            // thread takes the service lock briefly.
+            if let Ok(mut svc) = service_for_events.lock() {
+                svc.bump_routing_revision();
+            }
+        }),
+    );
+    if let Err(e) = &listener_ok {
+        // Without the listener the map would be a startup snapshot that never
+        // updates: worse than the pre-listener live check. Leave the service
+        // on the fallback (operstate read per decision) instead.
+        eprintln!("target-health listener unavailable (falling back to live checks): {e}");
+    }
+
     {
         let mut svc = service.lock().expect("service lock");
         svc.restore_pending(live_pending);
+        if listener_ok.is_ok() {
+            svc.set_target_health(Arc::clone(&listener_health));
+        }
+        svc.set_target_test_fn(test_route_target);
         // route_mark_fn is set after proxy_marks is built below.
     }
 

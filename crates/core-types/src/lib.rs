@@ -152,6 +152,217 @@ pub enum ProcessOrigin {
     Kernel,
 }
 
+/// Health of a single egress target as the daemon currently sees it.
+///
+/// Device/Tun states come from netlink link events (with `/sys/class/net`
+/// as the initial snapshot); Proxy states come from `ProxyConfig.enabled`
+/// and the last connectivity test. A target that is not `Up` is skipped by
+/// `first_available_target()`, so the egress falls through to its next target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TargetState {
+    /// Device/Tun interface is up, or Proxy is enabled and its last test passed.
+    Up,
+    /// Device/Tun interface exists but is not up.
+    Down,
+    /// Device/Tun interface does not exist (never created, or removed).
+    Absent,
+    /// Proxy is disabled in configuration.
+    Disabled,
+    /// Proxy's last manual test failed.
+    Unreachable,
+}
+
+impl TargetState {
+    /// Short label for the UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            TargetState::Up => "up",
+            TargetState::Down => "down",
+            TargetState::Absent => "absent",
+            TargetState::Disabled => "disabled",
+            TargetState::Unreachable => "unreachable",
+        }
+    }
+
+    /// Whether traffic may be routed through a target in this state.
+    pub fn is_available(self) -> bool {
+        matches!(self, TargetState::Up)
+    }
+}
+
+/// Shared target health map, written by the daemon's netlink listener and read
+/// by route resolution and the UI.
+///
+/// The daemon used to read `/sys/class/net/<name>/operstate` at decision time.
+/// That says "up" again as soon as the recreated interface is named `wlan0`,
+/// even though the kernel dropped the routes in our policy table when the old
+/// interface was deleted. Tracking the state from events keeps enough history
+/// to know that the table needs repairing.
+#[derive(Debug, Default)]
+pub struct TargetHealth {
+    links: std::collections::HashMap<String, LinkInfo>,
+    /// Proxy id → last manual test result (`Up` after a pass, `Unreachable`
+    /// after a failure). `None` means no test has run yet.
+    proxy_tests: std::collections::HashMap<String, TargetState>,
+    /// Device currently holding the IPv4/IPv6 default route in table `main`.
+    default_route_device: Option<String>,
+    /// Gateway address of that default route, when it has one.
+    default_route_gateway: Option<String>,
+}
+
+/// Interface name → (ifindex, operstate) as last reported by the kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkInfo {
+    pub ifindex: u32,
+    pub state: TargetState,
+}
+
+impl TargetHealth {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Initial snapshot from `/sys/class/net`: every TUN and physical NIC,
+    /// so the first decision does not read the filesystem.
+    pub fn snapshot_links(&mut self) {
+        self.links.clear();
+        let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == "lo" {
+                continue;
+            }
+            let ifindex = std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            let operstate = std::fs::read_to_string(format!("/sys/class/net/{name}/operstate"))
+                .unwrap_or_default();
+            self.links.insert(
+                name,
+                LinkInfo {
+                    ifindex,
+                    state: if RouteTarget::interface_is_up(&operstate) {
+                        TargetState::Up
+                    } else {
+                        TargetState::Down
+                    },
+                },
+            );
+        }
+        let (device, gateway) = read_default_route();
+        self.default_route_device = device;
+        self.default_route_gateway = gateway;
+    }
+
+    /// State of a Device or Tun target. `Tun` and `Device` share the same
+    /// interface name space, so both look up the same entry. A name never
+    /// seen is `Absent`.
+    pub fn link_state(&self, name: &str) -> TargetState {
+        self.links
+            .get(name)
+            .map(|info| info.state)
+            .unwrap_or(TargetState::Absent)
+    }
+
+    /// Interface name for a kernel ifindex, if the map has seen it.
+    pub fn device_for_ifindex(&self, ifindex: u32) -> Option<String> {
+        self.links
+            .iter()
+            .find(|(_, info)| info.ifindex == ifindex)
+            .map(|(name, _)| name.clone())
+    }
+
+    /// Record the result of a manual proxy test. A pass makes the proxy `Up`;
+    /// a failure makes it `Unreachable`, which `first_available_target` skips.
+    pub fn record_proxy_test(&mut self, id: &str, passed: bool) {
+        self.proxy_tests.insert(
+            id.to_string(),
+            if passed {
+                TargetState::Up
+            } else {
+                TargetState::Unreachable
+            },
+        );
+    }
+
+    /// State of a target given its proxy record. Device/Tun come from the link
+    /// map; Proxy is `Disabled` when `proxy_enabled` is false, otherwise the
+    /// last test result. A proxy that is enabled and has never been tested is
+    /// `Up` — matching the historical rule that `enabled` alone makes it
+    /// available for routing.
+    pub fn state_of(&self, target: &RouteTarget, proxy_enabled: bool) -> TargetState {
+        match target {
+            RouteTarget::Tun(name) | RouteTarget::Device(name) => self.link_state(name),
+            RouteTarget::Proxy(id) => {
+                if !proxy_enabled {
+                    return TargetState::Disabled;
+                }
+                self.proxy_tests.get(id).copied().unwrap_or(TargetState::Up)
+            }
+        }
+    }
+
+    /// Apply a link event from the kernel. Returns true when the map changed
+    /// (including an ifindex change: the recreated interface has the same
+    /// name and state, but its routes were flushed).
+    pub fn apply_link(&mut self, name: &str, ifindex: u32, state: TargetState) -> bool {
+        if name == "lo" {
+            return false;
+        }
+        let old = self
+            .links
+            .insert(name.to_string(), LinkInfo { ifindex, state });
+        match old {
+            Some(o) => !(o.ifindex == ifindex && o.state == state),
+            None => true,
+        }
+    }
+
+    /// Apply a link-deletion event. Returns true when the interface was known.
+    pub fn apply_link_deleted(&mut self, name: &str) -> bool {
+        if name == "lo" {
+            return false;
+        }
+        self.links.remove(name).is_some()
+    }
+
+    /// Record a default-route change (device and/or gateway). Returns true
+    /// when either changed.
+    pub fn apply_default_route(&mut self, device: Option<String>, gateway: Option<String>) -> bool {
+        if self.default_route_device == device && self.default_route_gateway == gateway {
+            return false;
+        }
+        self.default_route_device = device;
+        self.default_route_gateway = gateway;
+        true
+    }
+}
+
+/// Read the current IPv4 default route's device and gateway from the kernel.
+fn read_default_route() -> (Option<String>, Option<String>) {
+    let Ok(out) = std::process::Command::new("ip")
+        .args(["route", "get", "8.8.8.8"])
+        .output()
+    else {
+        return (None, None);
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut device = None;
+    let mut gateway = None;
+    let mut iter = text.split_whitespace();
+    while let Some(tok) = iter.next() {
+        if tok == "dev" {
+            device = iter.next().map(str::to_string);
+        } else if tok == "via" {
+            gateway = iter.next().map(str::to_string);
+        }
+    }
+    (device, gateway)
+}
+
 /// A failure in the data path that the user has to see.
 ///
 /// These used to exist only as `eprintln!` lines in the journal: a proxy that
@@ -175,6 +386,9 @@ pub enum EgressAlertKind {
     DnsFailed,
     /// A rule sent this lookup to an egress with no DNS servers configured.
     NoResolver,
+    /// A rule routed traffic to an egress whose targets exist but none of
+    /// them is currently available (no interface up, no proxy enabled).
+    NoAvailableTarget,
 }
 
 impl EgressAlertKind {
@@ -184,6 +398,7 @@ impl EgressAlertKind {
             EgressAlertKind::Unreachable => "proxy unreachable",
             EgressAlertKind::DnsFailed => "egress DNS failed",
             EgressAlertKind::NoResolver => "egress has no resolver",
+            EgressAlertKind::NoAvailableTarget => "egress has no available target",
         }
     }
 }
@@ -309,6 +524,10 @@ pub struct Egress {
     /// Unavailable egresses should still be shown (greyed out) so the user
     /// knows they exist, but traffic must not be routed through them.
     pub is_available: bool,
+    /// Per-target health, parallel to `targets`. Empty when the daemon has no
+    /// health source (e.g. rows read straight from the database).
+    #[serde(default)]
+    pub target_states: Vec<TargetState>,
 }
 
 // ---------------------------------------------------------------------------

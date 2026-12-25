@@ -908,6 +908,7 @@ impl EgressRepository for SqliteRuleRepository {
                 targets: Vec::new(),
                 dns_servers: Vec::new(),
                 is_available: true,
+                target_states: Vec::new(),
             })
         }) {
             Ok(m) => m,
@@ -948,6 +949,7 @@ impl EgressRepository for SqliteRuleRepository {
             targets: self.load_targets(id),
             dns_servers: self.load_dns_servers(id),
             is_available: true,
+            target_states: Vec::new(),
         })
     }
 
@@ -966,6 +968,7 @@ impl EgressRepository for SqliteRuleRepository {
             targets: self.load_targets(&id),
             dns_servers: self.load_dns_servers(&id),
             is_available: true,
+            target_states: Vec::new(),
         })
     }
 
@@ -1388,6 +1391,7 @@ mod tests {
             dns_servers: vec![],
             is_system_default: is_default,
             is_available: true,
+            target_states: Vec::new(),
         }
     }
 

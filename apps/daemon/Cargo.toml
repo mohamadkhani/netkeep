@@ -23,3 +23,6 @@ libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
 hickory-resolver = "0.24"
 rusqlite = "0.32"
+netlink-packet-route = "0.24"
+netlink-sys = "0.8"
+netlink-packet-core = "0.7"
