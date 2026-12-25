@@ -288,6 +288,13 @@ impl TargetHealth {
         );
     }
 
+    /// Forget a proxy's last test result. Called when the proxy is edited or
+    /// deleted so a corrected proxy is not stuck `Unreachable` until a manual
+    /// re-test.
+    pub fn clear_proxy_test(&mut self, id: &str) {
+        self.proxy_tests.remove(id);
+    }
+
     /// State of a target given its proxy record. Device/Tun come from the link
     /// map; Proxy is `Disabled` when `proxy_enabled` is false, otherwise the
     /// last test result. A proxy that is enabled and has never been tested is
@@ -312,6 +319,15 @@ impl TargetHealth {
         if name == "lo" {
             return false;
         }
+        // Recreating an interface (same name, new ifindex) drops its routes in
+        // the kernel; forget the old default route so the DHCP route arriving
+        // afterwards, even with the same gateway, is reported as a change.
+        if self.links.get(name).is_some_and(|o| o.ifindex != ifindex)
+            && self.default_route_device.as_deref() == Some(name)
+        {
+            self.default_route_device = None;
+            self.default_route_gateway = None;
+        }
         let old = self
             .links
             .insert(name.to_string(), LinkInfo { ifindex, state });
@@ -325,6 +341,13 @@ impl TargetHealth {
     pub fn apply_link_deleted(&mut self, name: &str) -> bool {
         if name == "lo" {
             return false;
+        }
+        // The device's default route disappears with it. Clearing the record
+        // makes the new default route report a change even when DHCP hands out
+        // the same gateway as before the interface was recreated.
+        if self.default_route_device.as_deref() == Some(name) {
+            self.default_route_device = None;
+            self.default_route_gateway = None;
         }
         self.links.remove(name).is_some()
     }
@@ -564,7 +587,7 @@ pub struct ProxyConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::RouteTarget;
+    use super::{RouteTarget, TargetState};
 
     #[test]
     fn tun_unknown_operstate_counts_as_up() {
@@ -584,5 +607,35 @@ mod tests {
         assert!(RouteTarget::Device("definitely-not-an-iface".into())
             .interface_operstate()
             .is_some());
+    }
+
+    #[test]
+    fn deleting_a_link_forgets_its_default_route_so_same_gateway_is_a_change() {
+        use crate::TargetHealth;
+        let mut health = TargetHealth::new();
+        health.apply_link("wlan0", 55, TargetState::Up);
+        assert!(health.apply_default_route(Some("wlan0".into()), Some("192.168.7.1".into())));
+        // Interface deleted: the route must be forgotten. Otherwise the DHCP
+        // route after recreation with the same gateway compares equal and no
+        // DefaultRoute event is emitted (the issue #37 case).
+        health.apply_link_deleted("wlan0");
+        assert!(
+            health.apply_default_route(Some("wlan0".into()), Some("192.168.7.1".into())),
+            "same gateway after link deletion must be reported as a change"
+        );
+    }
+
+    #[test]
+    fn recreating_a_link_with_a_new_ifindex_forgets_its_default_route() {
+        use crate::TargetHealth;
+        let mut health = TargetHealth::new();
+        health.apply_link("wlan0", 55, TargetState::Up);
+        health.apply_default_route(Some("wlan0".into()), Some("192.168.7.1".into()));
+        // Same name, new ifindex: the recreated device's routes were flushed.
+        health.apply_link("wlan0", 3, TargetState::Up);
+        assert!(
+            health.apply_default_route(Some("wlan0".into()), Some("192.168.7.1".into())),
+            "the recreated interface's DHCP default route must be reported"
+        );
     }
 }
