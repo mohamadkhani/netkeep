@@ -10,6 +10,7 @@ use core_types::{TargetHealth, TargetState};
 use netlink_packet_core::{NetlinkMessage, NetlinkPayload};
 use netlink_packet_route::link::{LinkAttribute, State as LinkState};
 use netlink_packet_route::route::{RouteAddress, RouteAttribute, RouteProtocol, RouteType};
+use netlink_packet_route::AddressFamily;
 use netlink_packet_route::RouteNetlinkMessage;
 use std::sync::Arc;
 
@@ -101,6 +102,12 @@ pub fn handle_netlink_message(
             // Only a default route in table main affects the policy tables:
             // the gateway and the connected prefixes for a Device were read
             // from `main` when the table was installed.
+            // The stored default route is the IPv4 one `read_default_route`
+            // reads (`ip route get 8.8.8.8`); an IPv6 RA default has a
+            // link-local gateway and must not overwrite it.
+            if route.header.address_family != AddressFamily::Inet {
+                return None;
+            }
             let is_default = route.header.destination_prefix_length == 0;
             // RTA_TABLE carries the full 32-bit table id and wins over the
             // 8-bit header field (which 254 = main overflows is never set).
@@ -276,6 +283,7 @@ mod tests {
 
     fn default_route(ifindex: u32) -> netlink_packet_route::route::RouteMessage {
         let mut route = netlink_packet_route::route::RouteMessage::default();
+        route.header.address_family = AddressFamily::Inet;
         route.header.destination_prefix_length = 0;
         route.header.kind = RouteType::Unicast;
         route.header.protocol = RouteProtocol::Static;
@@ -368,6 +376,22 @@ mod tests {
             RouteNetlinkMessage::NewRoute(default_route(55))
         )
         .is_none());
+    }
+
+    #[test]
+    fn ipv6_default_route_does_not_overwrite_the_ipv4_one() {
+        let mut health = TargetHealth::new();
+        health.apply_link("wlan0", 55, TargetState::Up);
+        let mut v6 = default_route(55);
+        v6.header.address_family = AddressFamily::Inet6;
+        v6.attributes
+            .push(RouteAttribute::Gateway(RouteAddress::Inet6(
+                "fe80::1".parse().unwrap(),
+            )));
+        assert!(
+            handle_netlink_message(&mut health, RouteNetlinkMessage::NewRoute(v6)).is_none(),
+            "an IPv6 RA default must not fire an IPv4 DefaultRoute repair"
+        );
     }
 
     #[test]
