@@ -56,77 +56,70 @@ struct RoutePolicyState {
 /// underlying netdev is deleted, so a cached mark alone no longer means the
 /// table has a usable route. These helpers reinstall the table with the same
 /// mark after the health listener sees a link/route change.
-fn reinstall_route_for_target(target: &RouteTarget) {
-    let state = match route_policy_state().lock() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let Some(mark) = state.marks_by_target.get(target).copied() else {
-        // No mark was ever assigned to this target: nothing to repair.
-        return;
-    };
-    match state.manager.add_route(target, mark) {
+///
+/// The repair uses the target's own mark and runs without the route policy
+/// lock: `SystemRouteManager` takes no lock of its own around `ip`, and the
+/// shared `marks_by_target` map is only read under a short lock to copy out
+/// the marks. Holding the lock across `ip` subprocesses would stall
+/// `ensure_route_mark` on the packet path for the duration of the repair.
+fn reinstall_route_for_target(manager: &impl RouteManager, target: &RouteTarget, mark: u32) {
+    match manager.add_route(target, mark) {
         Ok(()) => eprintln!("routed policy reinstalled: target={target:?} fwmark={mark}"),
         Err(e) => eprintln!("routed policy reinstall failed: target={target:?} fwmark={mark}: {e}"),
     }
 }
 
-/// Reinstall policy tables when the kernel reports a change that may have
-/// dropped or invalidated their routes.
-///
-/// - A link event with state `Up`: reinstall every installed Device/Tun
-///   target on that interface. This covers an interface recreated after a USB
-///   reset or tunnel restart: the name and state look the same as before,
-///   but the kernel dropped the routes when the old interface was deleted.
-/// - A default-route change in table `main`: reinstall every installed Device
-///   target that is currently up, because the gateway copied into its table
-///   may have changed (DHCP renewal, interface switch).
-fn repair_routes_on_event(
+/// Which installed targets a health event requires repairing. Pure so the
+/// event → repair decision is testable without netlink or root.
+fn targets_to_repair(
     event: &target_health::HealthEvent,
+    marks_by_target: &HashMap<RouteTarget, u32>,
     health: &control_service::SharedTargetHealth,
-) {
-    let targets: Vec<RouteTarget> = match route_policy_state().lock() {
-        Ok(s) => s.marks_by_target.keys().cloned().collect(),
-        Err(_) => return,
-    };
+) -> Vec<(RouteTarget, u32)> {
+    let mut targets: Vec<(&RouteTarget, u32)> = marks_by_target
+        .iter()
+        .map(|(target, mark)| (target, *mark))
+        .collect();
+    targets.sort_by_key(|(t, _)| format!("{t:?}"));
+    let mut out = Vec::new();
     match event {
         target_health::HealthEvent::Link { name, state, .. } => {
             if !state.is_available() {
-                return;
+                return out;
             }
-            for target in targets {
-                match &target {
+            for (target, mark) in targets {
+                match target {
                     RouteTarget::Device(dev) | RouteTarget::Tun(dev) if dev == name => {
-                        reinstall_route_for_target(&target);
+                        out.push((target.clone(), mark));
                     }
                     _ => {}
                 }
             }
         }
         target_health::HealthEvent::DefaultRoute { .. } => {
-            for target in targets {
-                if let RouteTarget::Device(dev) = &target {
-                    let up = health.read(|h| h.link_state(dev).is_available());
-                    if up {
-                        reinstall_route_for_target(&target);
+            for (target, mark) in targets {
+                if let RouteTarget::Device(dev) = target {
+                    if health.read(|h| h.link_state(dev).is_available()) {
+                        out.push((target.clone(), mark));
                     }
                 }
             }
         }
         target_health::HealthEvent::Resync => {
-            for target in targets {
-                let up = health.read(|h| match &target {
+            for (target, mark) in targets {
+                let up = health.read(|h| match target {
                     RouteTarget::Device(dev) | RouteTarget::Tun(dev) => {
                         h.link_state(dev).is_available()
                     }
                     RouteTarget::Proxy(_) => false,
                 });
                 if up {
-                    reinstall_route_for_target(&target);
+                    out.push((target.clone(), mark));
                 }
             }
         }
     }
+    out
 }
 
 impl RoutePolicyState {
@@ -1306,17 +1299,34 @@ fn main() {
     let listener_health = target_health::new_health_map();
     let service_for_events = Arc::clone(&service);
     let health_for_events = Arc::clone(&listener_health);
-    let listener_ok = target_health::spawn_listener(
-        Arc::clone(&listener_health),
-        Arc::new(move |event| {
+    // Repairs spawn `ip` subprocesses; they run on a dedicated worker so the
+    // netlink reader keeps draining events and the socket buffer does not
+    // overflow while a table is being reinstalled.
+    let (repair_tx, repair_rx) = std::sync::mpsc::channel::<target_health::HealthEvent>();
+    std::thread::spawn(move || {
+        let manager = SystemRouteManager::new();
+        for event in repair_rx {
             eprintln!("target-health event: {event:?}");
-            repair_routes_on_event(&event, &health_for_events);
+            let targets = match route_policy_state().lock() {
+                Ok(state) => targets_to_repair(&event, &state.marks_by_target, &health_for_events),
+                Err(_) => Vec::new(),
+            };
+            for (target, mark) in targets {
+                reinstall_route_for_target(&manager, &target, mark);
+            }
             // A state change in an egress target must invalidate verdicts
-            // cached for the old target. The bump is cheap; the listener
-            // thread takes the service lock briefly.
+            // cached for the old target. The bump is cheap; the worker takes
+            // the service lock briefly.
             if let Ok(mut svc) = service_for_events.lock() {
                 svc.bump_routing_revision();
             }
+        }
+    });
+    let repair_tx_for_listener = repair_tx.clone();
+    let listener_ok = target_health::spawn_listener(
+        Arc::clone(&listener_health),
+        Arc::new(move |event| {
+            let _ = repair_tx_for_listener.send(event);
         }),
     );
     if let Err(e) = &listener_ok {
@@ -1793,6 +1803,103 @@ mod tests {
         assert_eq!(
             plan_nfqueue_toggle(true, Some(0), false),
             NfqueueToggleAction::Apply { queue: None }
+        );
+    }
+
+    fn health_snapshot(
+        links: &[(&str, u32, core_types::TargetState)],
+    ) -> control_service::SharedTargetHealth {
+        let mut map = core_types::TargetHealth::new();
+        for (name, ifindex, state) in links {
+            map.apply_link(name, *ifindex, *state);
+        }
+        control_service::SharedTargetHealth::new(map)
+    }
+
+    #[test]
+    fn repair_targets_follow_the_event_kind_and_link_state() {
+        use core_types::{RouteTarget, TargetState};
+        use target_health::HealthEvent;
+        let marks = HashMap::from([
+            (RouteTarget::Device("wlan0".into()), 20000u32),
+            (RouteTarget::Device("eth0".into()), 20001),
+            (RouteTarget::Tun("wg0".into()), 20002),
+            (RouteTarget::Proxy("px".into()), 20003),
+        ]);
+        let health = health_snapshot(&[
+            ("wlan0", 55, TargetState::Up),
+            ("eth0", 2, TargetState::Down),
+            ("wg0", 7, TargetState::Up),
+        ]);
+        // Link Up: only targets on that interface.
+        let repaired = targets_to_repair(
+            &HealthEvent::Link {
+                name: "wlan0".into(),
+                ifindex: Some(55),
+                state: TargetState::Up,
+            },
+            &marks,
+            &health,
+        );
+        assert_eq!(repaired, vec![(RouteTarget::Device("wlan0".into()), 20000)]);
+        // Link Down / Absent: nothing to reinstall.
+        assert!(targets_to_repair(
+            &HealthEvent::Link {
+                name: "wlan0".into(),
+                ifindex: None,
+                state: TargetState::Absent,
+            },
+            &marks,
+            &health,
+        )
+        .is_empty());
+        // DefaultRoute: every installed Device whose link is Up; not Tun, not
+        // Proxy, not a device that is Down.
+        let repaired = targets_to_repair(
+            &HealthEvent::DefaultRoute {
+                device: Some("wlan0".into()),
+                gateway: None,
+            },
+            &marks,
+            &health,
+        );
+        assert_eq!(repaired, vec![(RouteTarget::Device("wlan0".into()), 20000)]);
+        // Resync: every available Device/Tun, never a Proxy.
+        let repaired = targets_to_repair(&HealthEvent::Resync, &marks, &health);
+        assert_eq!(
+            repaired,
+            vec![
+                (RouteTarget::Device("wlan0".into()), 20000),
+                (RouteTarget::Tun("wg0".into()), 20002),
+            ],
+            "Resync reinstalls Device/Tun that are up and skips proxies"
+        );
+    }
+
+    struct CountingManager(std::sync::atomic::AtomicUsize);
+    impl RouteManager for CountingManager {
+        fn add_route(&self, _target: &RouteTarget, _fwmark: u32) -> Result<(), String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn remove_route(&self, _target: &RouteTarget, _fwmark: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn remove_all(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn repair_reinstalls_with_the_same_mark() {
+        let manager = CountingManager(std::sync::atomic::AtomicUsize::new(0));
+        let target = RouteTarget::Device("wlan0".into());
+        reinstall_route_for_target(&manager, &target, 20000);
+        reinstall_route_for_target(&manager, &target, 20000);
+        assert_eq!(
+            manager.0.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "each repair reinstalls the table, it is not skipped by a cache"
         );
     }
 
