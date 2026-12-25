@@ -398,6 +398,21 @@ impl<R: Repository> ControlService<R> {
                 egress.name,
                 states.join(", ")
             );
+            // This runs for every flow decision on the packet path. Once a
+            // failure is recorded, repeat occurrences inside the publish
+            // interval only update the count and timestamps, so a busy app
+            // hitting a dead egress does not grow `recent` or scan it on each
+            // packet.
+            if let Some(entry) = self.egress_alerts.iter_mut().find(|e| {
+                e.record.kind == EgressAlertKind::NoAvailableTarget
+                    && e.record.target_id.as_deref() == Some(id)
+            }) {
+                if self.now_secs.saturating_sub(entry.last_emit_secs) < ALERT_EMIT_INTERVAL_SECS {
+                    entry.record.count = entry.record.count.saturating_add(1);
+                    entry.record.last_at_secs = self.now_secs;
+                    return chosen;
+                }
+            }
             let alert = EgressAlert {
                 kind: EgressAlertKind::NoAvailableTarget,
                 target_id: Some(id.to_string()),
@@ -3020,6 +3035,38 @@ mod tests {
             alert.detail.contains("wg0"),
             "detail names the target: {}",
             alert.detail
+        );
+    }
+
+    #[test]
+    fn no_available_target_alert_is_rate_limited_on_the_packet_path() {
+        let mut service = ControlService::new(InMemoryRuleRepository::default());
+        service.set_target_health(health_with(|h| {
+            h.apply_link("wg0", 4, TargetState::Down);
+        }));
+        service.handle(ControlRequest::UpsertEgress(mk_egress(
+            "eg-vpn",
+            vec![RouteTarget::Tun("wg0".into())],
+        )));
+        service.handle(ControlRequest::AddRule(route_rule_for(
+            "eg-vpn",
+            "eg-vpn.example.com",
+        )));
+        // 500 decisions inside one publish interval: the alert is recorded,
+        // counted and the detail is built on the first one; the rest only bump
+        // the count.
+        for i in 0..500u64 {
+            let _ = service.register(route_flow_to("eg-vpn"), 100 + i);
+        }
+        let alert = service
+            .egress_alert_records()
+            .into_iter()
+            .find(|r| r.kind == EgressAlertKind::NoAvailableTarget)
+            .expect("alert recorded");
+        assert_eq!(alert.count, 500);
+        assert_eq!(
+            alert.recent_count, 1,
+            "failures inside the publish interval must not be appended to recent"
         );
     }
 
