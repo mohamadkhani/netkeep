@@ -65,16 +65,14 @@ pub fn handle_netlink_message(
                 LinkAttribute::IfName(n) => Some(n.clone()),
                 _ => None,
             })?;
-            // Missing operstate is not proof the interface is usable: fail
-            // closed and report `Down` until the kernel says otherwise.
-            let state = link
-                .attributes
-                .iter()
-                .find_map(|a| match a {
-                    LinkAttribute::OperState(s) => Some(state_from_link_state(*s)),
-                    _ => None,
-                })
-                .unwrap_or(TargetState::Down);
+            // The kernel's wext path (wireless_send_event ->
+            // rtnetlink_ifinfo_prep) sends RTM_NEWLINK with only IFLA_IFNAME
+            // and IFLA_WIRELESS. Those carry no state information; do not
+            // read them as Down.
+            let state = link.attributes.iter().find_map(|a| match a {
+                LinkAttribute::OperState(s) => Some(state_from_link_state(*s)),
+                _ => None,
+            })?;
             let changed = health.apply_link(&name, link.header.index, state);
             if name == "lo" || !changed {
                 return None;
@@ -344,19 +342,28 @@ mod tests {
     }
 
     #[test]
-    fn missing_operstate_is_down() {
+    fn new_link_without_operstate_is_not_a_state_change() {
+        // The kernel's wext path (wireless_send_event ->
+        // rtnetlink_ifinfo_prep) sends RTM_NEWLINK with only IFLA_IFNAME and
+        // IFLA_WIRELESS. It must neither mark a connected interface Down nor
+        // make an unknown one Up.
         let mut health = TargetHealth::new();
+        health.apply_link("wlp0s20f3", 3, TargetState::Up);
         let mut link = netlink_packet_route::link::LinkMessage::default();
-        link.header.index = 9;
-        link.attributes.push(LinkAttribute::IfName("wg1".into()));
-        let ev = handle_netlink_message(&mut health, RouteNetlinkMessage::NewLink(link)).unwrap();
-        assert!(matches!(
-            ev,
-            HealthEvent::Link {
-                state: TargetState::Down,
-                ..
-            }
-        ));
+        link.header.index = 3;
+        link.attributes
+            .push(LinkAttribute::IfName("wlp0s20f3".into()));
+        link.attributes
+            .push(LinkAttribute::Wireless(Default::default()));
+        assert!(handle_netlink_message(&mut health, RouteNetlinkMessage::NewLink(link)).is_none());
+        assert_eq!(health.link_state("wlp0s20f3"), TargetState::Up);
+        let mut unknown = netlink_packet_route::link::LinkMessage::default();
+        unknown.header.index = 9;
+        unknown.attributes.push(LinkAttribute::IfName("wg1".into()));
+        assert!(
+            handle_netlink_message(&mut health, RouteNetlinkMessage::NewLink(unknown)).is_none()
+        );
+        assert_eq!(health.link_state("wg1"), TargetState::Absent);
     }
 
     #[test]
