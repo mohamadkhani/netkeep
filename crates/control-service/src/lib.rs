@@ -74,6 +74,9 @@ pub struct ControlService<R: Repository> {
     /// NFQUEUE state (enabled + queue number if active)
     nfqueue_enabled: AtomicBool,
     nfqueue_num: Option<u16>,
+    /// Mirror of `nfqueue_enabled` shared with the DNS forwarder, which polls
+    /// it per query without taking the service lock.
+    interception: Arc<AtomicBool>,
     /// Lazily install and return the fwmark for a RouteTarget.
     /// Set by the daemon to call `ensure_route_mark`; None in tests.
     route_mark_fn: Option<RouteMarkFn>,
@@ -169,6 +172,7 @@ impl<R: Repository> ControlService<R> {
             notification_tx,
             nfqueue_enabled: AtomicBool::new(nfqueue_enabled),
             nfqueue_num,
+            interception: Arc::new(AtomicBool::new(nfqueue_enabled)),
             route_mark_fn: None,
             target_health: None,
             routing_revision: 0,
@@ -183,7 +187,15 @@ impl<R: Repository> ControlService<R> {
     /// reality for clients like the tray, instead of the default `false`.
     pub fn set_nfqueue_state(&mut self, enabled: bool, nfqueue_num: Option<u16>) {
         self.nfqueue_enabled.store(enabled, Ordering::Relaxed);
+        self.interception.store(enabled, Ordering::Relaxed);
         self.nfqueue_num = nfqueue_num;
+    }
+
+    /// Shared handle the DNS forwarder reads: true while interception is
+    /// live. Stored separately from `nfqueue_enabled` so the forwarder can
+    /// hold it without locking the service on every DNS query.
+    pub fn interception_state(&self) -> std::sync::Arc<AtomicBool> {
+        Arc::clone(&self.interception)
     }
 
     /// Set the function used to install/retrieve fwmarks for route targets.
@@ -320,6 +332,7 @@ impl<R: Repository> ControlService<R> {
             notification_tx,
             nfqueue_enabled: AtomicBool::new(false),
             nfqueue_num: None,
+            interception: Arc::new(AtomicBool::new(false)),
             route_mark_fn: None,
             target_health: None,
             routing_revision: 0,
@@ -787,6 +800,7 @@ impl<R: Repository> ControlService<R> {
             }
             ControlRequest::SetNfqueueEnabled { enabled } => {
                 self.nfqueue_enabled.store(enabled, Ordering::Relaxed);
+                self.interception.store(enabled, Ordering::Relaxed);
                 ControlResponse::Ok
             }
             ControlRequest::Health => ControlResponse::Health {

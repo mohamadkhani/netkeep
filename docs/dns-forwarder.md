@@ -69,6 +69,20 @@ fn lookup(&self, src_ip: Ipv4Addr, src_port: u16) -> Option<DnsQueryInfo>
 7. Populate SniDnsCache: ip → domain (helps transparent proxy use hostnames for SOCKS CONNECT)
 ```
 
+### Interception off: answer only
+
+The forwarder owns `127.0.0.1:53` whether or not interception is live, so with
+interception off it is still on every app's DNS path. In that state the daemon
+makes no policy decisions, so the forwarder skips the whole per-query flow
+above — no process attribution, no rule match, no `SniDnsCache` write — and
+answers through the configured default DNS, else system DNS. It reads the same
+`Arc<AtomicBool>` the tray toggle flips, so turning interception on takes
+effect on the next query without a restart.
+
+Skipping attribution matters for more than speed: a misattributed answer kept
+in `SniDnsCache` would outlive the toggle and could hand one app's rule to
+another. Answering without recording removes that window entirely.
+
 ### Fail-closed behavior (no silent leak through a broken egress)
 
 If an egress-matched query cannot be resolved **through its egress** — proxy

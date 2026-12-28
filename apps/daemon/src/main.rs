@@ -13,7 +13,8 @@ mod proxy_routes;
 mod target_health;
 
 use dns_tracker::forwarder::{
-    DefaultDns, DnsForwarder, DnsForwarderConfig, EgressResolver, FwmarkResolver, SystemDns,
+    DefaultDns, DnsForwarder, DnsForwarderConfig, EgressResolver, FwmarkResolver,
+    InterceptionState, SystemDns,
 };
 use dns_tracker::{DnsTracker, DnsTrackerSlot, SockTracker};
 
@@ -1386,6 +1387,18 @@ fn main() {
     // Created unconditionally so all subsystems share the same IP→domain mappings.
     let dns_cache = SniDnsCache::new();
 
+    // The forwarder is on the DNS path whether or not interception is live:
+    // it always owns 127.0.0.1:53, so with interception off it must keep
+    // answering without attributing or applying rules. Hand it the same
+    // flag the tray toggle flips.
+    let interception: InterceptionState = match service.lock() {
+        Ok(svc) => svc.interception_state(),
+        Err(_) => {
+            eprintln!("service lock poisoned; DNS forwarder will treat interception as off");
+            Arc::new(std::sync::atomic::AtomicBool::new(false))
+        }
+    };
+
     // Start eBPF DNS tracker + DNS forwarder if enabled.
     // Set NETKEEP_DNS_FORWARDER=1 to enable (requires root + CAP_BPF).
     if std::env::var("NETKEEP_DNS_FORWARDER")
@@ -1481,6 +1494,7 @@ fn main() {
             dns_cache: dns_cache.clone(),
             daemon_mark: enforcer::DAEMON_BYPASS_MARK,
             alerts: Some(Arc::clone(&alert_sink)),
+            interception,
         }) {
             Ok(forwarder) => {
                 std::thread::spawn(move || forwarder.run());
