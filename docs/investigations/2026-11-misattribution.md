@@ -567,6 +567,15 @@ There is no startup spike in attribution, and no flow ever gains a name on a lat
 
 **Still open.** The DNS eBPF program fails to load on every start, so DNS-based attribution permanently runs on the SOCK_DIAG fallback. The errno and verifier output are only visible on the next start of the installed build; the cause is not yet identified.
 
+**2026-12-29 — two defects in the program itself, independent of the `EINVAL`.** Reading the object and the source against kernel BTF found problems that would have kept the map empty even after a successful load:
+
+1. The `sock_common` field offsets were `0/2/4/20`. Kernel BTF on this machine (`pahole -C sock_common /sys/kernel/btf/vmlinux`, 6.18) gives `skc_family=16`, `skc_dport=12`, `skc_num=14`, `skc_rcv_saddr=4` — the values `sock-tracker-ebpf` already uses. With `SKC_FAMILY_OFF=0` the family read came from the wrong bytes, so the `family != AF_INET` guard returned on every query and `DNS_EVENTS` was never written.
+2. `bpf_get_current_comm()` was called but its result discarded, so `event.comm` would have stayed zeroed. `DnsEvent.comm` exists precisely so a name survives the exit race; empty, the behind-resolver fallback had nothing to fall back to.
+
+Both are fixed in `crates/dns-tracker-ebpf/src/main.rs`, and the per-CPU scratch slot now uses `bpf_get_smp_processor_id()` instead of the hard-coded index 0, which made every CPU share one slot.
+
+What this does **not** establish: the program still has not been loaded. `unprivileged_bpf_disabled=2` and no `CAP_BPF` in the development environment, so the `EINVAL` cause and the fix's effect on the verifier are unverified. The object is structurally the same shape as the accepted `sock-tracker-ebpf` (same sections, map definitions, relocation kinds), which narrows the remaining difference to instruction-level verification.
+
 ### 9.7 Unknown-process report after the fixes
 
 Report: after the reply-direction fix, many flows still showed no process. Measured on the build from 22:15, over the newest 500 flow events (22:10–22:19): 56 rows unnamed, but only **13 distinct connections**. The rows were retransmissions: `2049 → 192.168.7.18:788` alone produced 10 rows, `2049 → 192.168.7.17:885` nine.
