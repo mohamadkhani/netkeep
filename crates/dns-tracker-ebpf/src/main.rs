@@ -168,47 +168,70 @@ unsafe fn parse_qname_from_msg(msg_ptr: *const u8, out: &mut [u8; 256]) -> Resul
 }
 
 /// Decode a DNS wire-format QNAME into dot-separated ASCII (null-terminated).
-/// BPF verifier requires bounded loops; we limit iterations to satisfy it.
+///
+/// The previous shape was a nested loop (16 labels × 64 label bytes) whose
+/// bounds depended on `label_len`, a scalar read from packet data. Feeding
+/// `ptr.add(src + i)` to `bpf_probe_read_kernel` under that scalar made every
+/// outer/inner combination a distinct verifier state, and exploration stopped
+/// at the instruction limit:
+///
+/// ```text
+/// BPF program is too large. Processed 1000001 insn
+/// processed 1000001 insns (limit 1000000) ... total_states 19707
+/// ```
+///
+/// That is what the daemon reported as `EINVAL`. Full log in
+/// docs/investigations/2026-11-misattribution.md §9.6.
+///
+/// This version keeps **one** running pointer (`ptr`, advanced by a bounded
+/// amount each step) and **no** data-dependent pointer arithmetic, so the
+/// verifier sees a single bounded loop with a constant trip count.
 #[inline(always)]
 unsafe fn parse_qname(ptr: *const u8, out: &mut [u8; 256]) -> Result<(), ()> {
-    let mut src = 0usize;
     let mut dst = 0usize;
-    let mut first = true;
+    let mut cur = ptr;
 
-    // Outer loop: at most 16 labels (sufficient for any real domain name).
-    for _ in 0..16usize {
-        if dst >= 253 {
-            break;
-        }
-        let len: u8 = bpf_probe_read_kernel(ptr.add(src)).map_err(|_| ())?;
+    // 254 wire bytes is the maximum QNAME length the format allows; the
+    // bound is a literal so the verifier unrolls a fixed number of states.
+    for _ in 0..254usize {
+        let len: u8 = bpf_probe_read_kernel(cur).map_err(|_| ())?;
         if len == 0 {
-            break;
+            break; // root label: end of QNAME
         }
+        // Top two bits set means a compression pointer (or reserved bits);
+        // neither belongs in a query's QNAME, so stop.
         if len & 0xC0 != 0 {
-            break; // compression pointer or illegal — stop
+            break;
         }
         let label_len = len as usize;
-        if label_len > 63 || src + 1 + label_len > 253 {
+        if label_len > 63 {
             break;
         }
-        src += 1;
 
-        if !first && dst < 254 {
+        // Advance past the length byte; `cur` is now the label start.
+        cur = cur.add(1);
+
+        if dst > 0 && dst < 254 {
             out[dst] = b'.';
             dst += 1;
         }
-        first = false;
 
-        // Inner loop: copy label bytes. Bounded at 64 to satisfy verifier.
-        for i in 0..64usize {
-            if i >= label_len || dst >= 254 {
+        // Copy up to 64 label bytes, again one step at a time on a running
+        // pointer. `dst >= 254` leaves room for the terminator.
+        for _ in 0..64usize {
+            if dst >= 254 {
                 break;
             }
-            let ch: u8 = bpf_probe_read_kernel(ptr.add(src + i)).map_err(|_| ())?;
+            let ch: u8 = bpf_probe_read_kernel(cur).map_err(|_| ())?;
             out[dst] = if ch.is_ascii_uppercase() { ch + 32 } else { ch };
             dst += 1;
+            cur = cur.add(1);
         }
-        src += label_len;
+
+        // Skip any label bytes that did not fit in `out`.
+        if label_len > 64 {
+            break;
+        }
     }
 
     if dst < 256 {
