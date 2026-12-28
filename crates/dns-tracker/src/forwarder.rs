@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -135,6 +136,11 @@ pub type FwmarkResolver = Arc<dyn Fn(&RouteTarget) -> Option<u32> + Send + Sync>
 /// can update it without restarting the forwarder.
 pub type DefaultDns = Arc<Mutex<Vec<String>>>;
 
+/// Whether the daemon is currently intercepting packets (NFQUEUE live).
+/// Shared with the control service so a tray toggle is seen by the forwarder
+/// immediately, without a restart.
+pub type InterceptionState = Arc<AtomicBool>;
+
 /// Dependencies the forwarder needs at startup. Grouped so the constructor
 /// does not grow a positional argument list as more data-path sinks land.
 pub struct DnsForwarderConfig {
@@ -146,6 +152,10 @@ pub struct DnsForwarderConfig {
     pub dns_cache: SniDnsCache,
     pub daemon_mark: u32,
     pub alerts: Option<EgressAlertSink>,
+    /// Interception on/off. With interception off the daemon makes no policy
+    /// decisions, so the forwarder must not attribute, decide or cache — it
+    /// only answers so DNS keeps working.
+    pub interception: InterceptionState,
 }
 
 /// Which resolvers a query should use, in precedence order.
@@ -259,6 +269,8 @@ pub struct DnsForwarder {
     /// intercepted and attributed to "netkeep-daemon" instead of the real
     /// application. Set to `ROUTE_MARK_BASE` (20000) by the daemon.
     daemon_mark: u32,
+    /// Whether interception is live (see [`InterceptionState`]).
+    interception: InterceptionState,
 }
 
 impl DnsForwarder {
@@ -287,6 +299,7 @@ impl DnsForwarder {
             dns_cache,
             daemon_mark,
             alerts,
+            interception,
         } = config;
         let socket = UdpSocket::bind("127.0.0.1:53")?;
         socket.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -306,6 +319,7 @@ impl DnsForwarder {
             proxy_cache: Arc::new(Mutex::new(HashMap::new())),
             daemon_mark,
             alerts,
+            interception,
         })
     }
 
@@ -360,6 +374,29 @@ impl DnsForwarder {
     fn handle_query(&self, query: Vec<u8>, peer: SocketAddr) -> Result<(), String> {
         // Parse domain from query.
         let domain = parse_qname_from_query(&query).unwrap_or_default();
+
+        // With interception off the daemon makes no policy decisions: there
+        // is no rule to honour for this query, so attributing the process,
+        // choosing a plan and populating the IP→domain cache are all wasted
+        // work — and a misattributed answer cached under an app's name would
+        // outlive the toggle. Answer through the same upstream the off state
+        // would pick anyway: configured default DNS, then system DNS.
+        if !self.interception.load(Ordering::Relaxed) {
+            let default_dns = self
+                .default_dns
+                .lock()
+                .map(|servers| servers.clone())
+                .unwrap_or_default();
+            let response = match select_dns_plan(None, &default_dns) {
+                DnsPlan::Default => self.resolve_via_default(&query, &default_dns)?,
+                _ => self.forward_system(&query)?,
+            };
+            return self
+                .socket
+                .send_to(&response, peer)
+                .map(|_| ())
+                .map_err(|e| format!("send_to {peer}: {e}"));
+        }
 
         // Identify source process.
         let app = self.resolve_process(peer, &domain);
@@ -1261,6 +1298,59 @@ mod tests {
         q.extend_from_slice(&[0, 1]); // QTYPE = A
         q.extend_from_slice(&[0, 1]); // QCLASS = IN
         q
+    }
+
+    #[test]
+    fn interception_off_forwards_dns_without_process_or_policy_lookup() {
+        use std::net::UdpSocket;
+        use std::sync::atomic::AtomicBool;
+
+        let upstream = UdpSocket::bind("127.0.0.1:0").expect("bind mock upstream");
+        upstream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("set upstream timeout");
+        let upstream_addr = upstream.local_addr().expect("upstream address");
+        let upstream_thread = std::thread::spawn(move || {
+            let mut query = [0u8; DNS_BUF];
+            let (len, peer) = upstream.recv_from(&mut query).expect("receive query");
+            upstream
+                .send_to(&query[..len], peer)
+                .expect("echo DNS query");
+        });
+
+        let client = UdpSocket::bind("127.0.0.1:0").expect("bind test client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("set client timeout");
+        let server = UdpSocket::bind("127.0.0.1:0").expect("bind test forwarder socket");
+        let forwarder = DnsForwarder {
+            socket: server,
+            tracker: DnsTrackerSlot::new(),
+            proc_resolver: ProcProcessResolver::new(),
+            egress_resolver: Arc::new(|_, _, _| {
+                panic!("policy lookup must not run while interception is off")
+            }),
+            fwmark_resolver: Arc::new(|_| None),
+            system_dns: Some(SystemDns {
+                addr: upstream_addr,
+            }),
+            default_dns: Arc::new(Mutex::new(Vec::new())),
+            dns_cache: SniDnsCache::new(),
+            proxy_cache: Arc::new(Mutex::new(HashMap::new())),
+            alerts: None,
+            daemon_mark: 0,
+            interception: Arc::new(AtomicBool::new(false)),
+        };
+
+        let query = sample_query();
+        let peer = client.local_addr().expect("client address");
+        forwarder
+            .handle_query(query.clone(), peer)
+            .expect("forwarder answers query");
+        let mut response = [0u8; DNS_BUF];
+        let len = client.recv(&mut response).expect("receive answer");
+        assert_eq!(&response[..len], query);
+        upstream_thread.join().expect("mock upstream exits");
     }
 
     #[test]
