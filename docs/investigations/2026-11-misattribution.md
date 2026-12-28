@@ -565,7 +565,39 @@ There is no startup spike in attribution, and no flow ever gains a name on a lat
 
 **Fix.** The tracker now loads on a worker thread. The forwarder holds a `DnsTrackerSlot` (`crates/dns-tracker/src/forwarder.rs`) that starts empty and is filled when the program is accepted; queries in the meantime use the SOCK_DIAG and `/proc` paths, which is what the forwarder already did when the program could not be loaded at all. The failure message now prints the whole context chain (`{e:#}`) instead of the outer "failed to load kprobe into kernel", which discarded the kernel's reason.
 
-**Still open.** The DNS eBPF program fails to load on every start, so DNS-based attribution permanently runs on the SOCK_DIAG fallback. The errno and verifier output are only visible on the next start of the installed build; the cause is not yet identified.
+**Resolved 2026-12-29.** The program now loads; see the two entries below for the cause and the three defects found on the way. The `Still open` status this paragraph used to carry no longer applies.
+
+**2026-12-29 — three defects in the program itself, plus the real `EINVAL`.** Reading the object and the source against kernel BTF found problems that would have kept the map empty even after a successful load:
+
+1. The `sock_common` field offsets were `0/2/4/20`. Kernel BTF on this machine (`pahole -C sock_common /sys/kernel/btf/vmlinux`, 6.18) gives `skc_family=16`, `skc_dport=12`, `skc_num=14`, `skc_rcv_saddr=4` — the values `sock-tracker-ebpf` already uses. With `SKC_FAMILY_OFF=0` the family read came from the wrong bytes, so the `family != AF_INET` guard returned on every query and `DNS_EVENTS` was never written.
+2. `bpf_get_current_comm()` was called but its result discarded, so `event.comm` would have stayed zeroed. `DnsEvent.comm` exists precisely so a name survives the exit race; empty, the behind-resolver fallback had nothing to fall back to.
+3. The per-CPU scratch slot used a hard-coded index 0, so every CPU shared one slot; it now uses `bpf_get_smp_processor_id()`.
+
+**2026-12-29 — the cause, captured on the installed build.** With root available, a standalone loader (`aya 0.14`, `VerifierLogLevel::VERBOSE`, same crate version the daemon links) was pointed at the built object. The kernel's reason is not EINVAL at all:
+
+```
+BPF program is too large. Processed 1000001 insn
+processed 1000001 insns (limit 1000000) max_states_per_insn 32
+total_states 19707 peak_states 284 mark_read 0
+```
+
+`EINVAL` was an artefact of `DnsTracker::load`'s own logging: the verbose retry fills a ~100 KB log buffer, `BPF_LOG_FIXED` makes the kernel return ENOSPC when the buffer fills, and the truncated tail "the BPF_PROG_LOAD syscall returned Invalid argument" is what surfaced. The verifier was rejecting the program for state explosion, not for a malformed object.
+
+**Where the states came from.** `parse_qname` was a nested loop — 16 labels × 64 label bytes — whose inner trip and pointer arithmetic both depended on `label_len`, a scalar read from packet data:
+
+```rust
+let label_len = len as usize;
+...
+let ch = bpf_probe_read_kernel(ptr.add(src + i))?;   // scalar offset
+```
+
+Every outer/inner combination produced a distinct verifier state for the read at a scalar offset, so exploration blew past the 1M instruction budget. The old comments ("bounded at 64 to satisfy verifier") show the intent, but the bound on the loop counter did not bound the pointer.
+
+**Fix.** The parser now advances one running pointer (`cur = cur.add(1)`) with a constant trip count and no data-dependent pointer arithmetic, so the verifier follows a single bounded loop. The object loads: `dns_sendmsg: LOADED OK`, and the installed daemon logs `dns-tracker: eBPF kprobe attached to udp_sendmsg` with no "too large" line since.
+
+**Also fixed, and needed for the map to be useful at all:** `SKC_FAMILY_OFF` and friends were `0/2/4/20` where kernel BTF (6.18) gives `16/12/14/4` — the values `sock-tracker-ebpf` already used. With family read at offset 0 the `AF_INET` guard returned on every query, so `DNS_EVENTS` would have stayed empty even with the program accepted. `bpf_get_current_comm()` was called for its `Result` only, leaving `event.comm` zeroed.
+
+**Measured after the fix (installed build, 2026-12-29 01:37, PID restarted for this build).** Attribution for queries arriving via systemd-resolved now often resolves to the real app: over three minutes, `brave` 87, `gh` 36, `systemd-resolved` 115 (recovery failed) — before the fix the resolver's own name was the only outcome. A 20-client DNS burst (52–60 queries) cost 3.7–4.2 s of CPU and 2.0 s wall, against 3 789 ticks (37.9 s of CPU) and 8.3 s wall on the pre-change build. Per-query cost for a `systemd-resolved`-path query is still 60–130 ms; the remaining cost is the rest of the behind-resolver attribution path (unix-diag peer dump and `/proc` index), not the eBPF lookup, which was measured at 1.6 ms for an empty map. Reducing that further is a separate change.
 
 ### 9.7 Unknown-process report after the fixes
 
