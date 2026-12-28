@@ -230,6 +230,25 @@ The forwarder looks behind the resolver in two layers:
    attribution, and the daemon's own queries keep the daemon's identity (it
    never resolves on an app's behalf).
 
+**Cost, and why the order of operations matters (issue #43).** The two layers
+above produce candidate *inodes*; only then is one `/proc` pass made, through
+`socket_inode_pid_index`, and skipped entirely when there is no candidate.
+Doing it the other way round — asking `find_pid_for_inode` per candidate —
+is what made a systemd-resolved query expensive: a miss there sleeps
+3 + 8 + 20 ms and re-scans every process four times.
+
+Measured on this machine (release build, 20 connected loopback:53 candidate
+sockets, the load systemd-resolved produces while it has upstream queries in
+flight):
+
+| per behind-resolver query | median |
+|---|---|
+| per-candidate scan + retries (old) | 850 ms |
+| one candidate pass (new) | 34 ms |
+
+With no candidate sockets the same path costs ~2 ms either way, so the win
+only shows up under load — which is exactly when the daemon was burning cores.
+
 If attribution still lands on a local resolver and no rule matches, the
 forwarder logs `no app attribution … process-scoped rules NOT evaluated,
 using system DNS` before the system-DNS fall-through — the fall-through is

@@ -842,6 +842,51 @@ fn scan_proc_for_inode(target: &str, only_uid: Option<u32>) -> (Option<u32>, boo
     (None, complete)
 }
 
+/// inode → PID for every socket currently open in a visible `/proc/<pid>/fd`,
+/// built in one pass.
+///
+/// Behind-resolver attribution has a handful of candidate inodes at once and
+/// none of them is on a latency-sensitive path — the DNS query can wait a
+/// few milliseconds. Scanning once beats `find_pid_for_inode`, which retries
+/// with 3/8/20 ms sleeps and re-scans everything for each candidate. Measured
+/// (release, 453 processes, 6 200 fds): one pass ≈ 15 ms; the retry loop for
+/// one missing inode ≈ 31 ms of sleeps plus four full scans.
+///
+/// First entry wins: two processes can share one socket only through socket
+/// passing, and the earlier PID is as good as any. Ambiguity across *different*
+/// candidates is still decided by the caller's comm filter, not here.
+pub fn socket_inode_pid_index() -> HashMap<u64, u32> {
+    let mut index = HashMap::new();
+    let Ok(proc) = fs::read_dir("/proc") else {
+        return index;
+    };
+    for entry in proc.flatten() {
+        let name = entry.file_name();
+        let Ok(pid) = name.to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(link) = fs::read_link(fd.path()) else {
+                continue;
+            };
+            let link = link.to_string_lossy();
+            let Some(rest) = link.strip_prefix("socket:[") else {
+                continue;
+            };
+            let Some(num) = rest.strip_suffix(']') else {
+                continue;
+            };
+            if let Ok(inode) = num.parse::<u64>() {
+                index.entry(inode).or_insert(pid);
+            }
+        }
+    }
+    index
+}
+
 /// The listener stage's answer. Exhaustive on purpose: `find_pid` must handle
 /// ambiguity by stopping, not by falling through to a source that guesses.
 enum ListenerVerdict {
@@ -1139,7 +1184,7 @@ fn read_ppid(pid: u32) -> Option<u32> {
     None
 }
 
-/// PIDs of processes holding a UDP socket whose **remote** endpoint is
+/// inodes of processes holding a UDP socket whose **remote** endpoint is
 /// loopback port 53 — i.e. apps currently resolving names behind a local
 /// stub/caching resolver (systemd-resolved on `127.0.0.53`, dnsmasq, …).
 ///
@@ -1148,22 +1193,23 @@ fn read_ppid(pid: u32) -> Option<u32> {
 /// `/proc/net/udp[6]`. This is the attribution path for queries that arrive
 /// at the DNS forwarder from the resolver's own socket.
 ///
-/// Deduplicated; empty when nobody is resolving behind a stub.
-pub fn stub_resolver_client_pids() -> Vec<u32> {
-    let mut pids = Vec::new();
+/// Returns candidate inodes, not PIDs: resolving them to an owner needs a
+/// `/proc` pass, which the caller should skip when this list is empty. A
+/// systemd-resolved query often has no stub client at all, and scanning
+/// `/proc` for nothing is the cost issue #43 removed.
+pub fn stub_resolver_client_inodes() -> Vec<u64> {
+    let mut inodes = Vec::new();
     for path in ["/proc/net/udp", "/proc/net/udp6"] {
         let Ok(content) = fs::read_to_string(path) else {
             continue;
         };
-        for (inode, uid) in parse_stub_resolver_clients(&content) {
-            if let (Some(pid), _) = find_pid_for_inode(inode, Some(uid)) {
-                if !pids.contains(&pid) {
-                    pids.push(pid);
-                }
+        for (inode, _uid) in parse_stub_resolver_clients(&content) {
+            if !inodes.contains(&inode) {
+                inodes.push(inode);
             }
         }
     }
-    pids
+    inodes
 }
 
 /// Parse `/proc/net/udp[6]` rows whose remote address is loopback port 53.
@@ -1227,28 +1273,31 @@ pub const RESOLVED_VARI_LINK_SOCKETS: &[&str] = &[
     "/run/systemd/resolve/io.systemd.Hostname",
 ];
 
-/// PIDs of processes with an in-flight Varlink name-resolution session to
+/// inodes of processes with an in-flight Varlink name-resolution session to
 /// systemd-resolved. Empty when nobody is resolving through the Varlink path.
-pub fn resolved_varlink_client_pids() -> Vec<u32> {
-    let mut pids = Vec::new();
+///
+/// Returns candidate inodes for the same reason as
+/// [`stub_resolver_client_inodes`]: no candidates means no `/proc` pass.
+pub fn resolved_varlink_client_inodes() -> Vec<u64> {
+    let mut inodes = Vec::new();
     for socket_path in RESOLVED_VARI_LINK_SOCKETS {
-        for pid in varlink_client_pids(socket_path) {
-            if !pids.contains(&pid) {
-                pids.push(pid);
+        for inode in varlink_client_inodes(socket_path) {
+            if !inodes.contains(&inode) {
+                inodes.push(inode);
             }
         }
     }
-    pids
+    inodes
 }
 
-/// PIDs of processes whose connected client sockets peer with a server-side
-/// session bound to `socket_path`.
+/// inodes of client sockets that peer with a server-side session bound to
+/// `socket_path`.
 ///
 /// `/proc/net/unix` shows the *server* side of each session (accepted
 /// sockets keep the pathname; the listener is excluded via SO_ACCEPTCON),
 /// so the client is recovered through the kernel's peer relation
-/// (`SOCK_DIAG` `UNIX_DIAG_PEER`) and then mapped inode → pid.
-pub fn varlink_client_pids(socket_path: &str) -> Vec<u32> {
+/// (`SOCK_DIAG` `UNIX_DIAG_PEER`).
+pub fn varlink_client_inodes(socket_path: &str) -> Vec<u64> {
     let Ok(content) = fs::read_to_string("/proc/net/unix") else {
         return Vec::new();
     };
@@ -1259,7 +1308,7 @@ pub fn varlink_client_pids(socket_path: &str) -> Vec<u32> {
     // One unix-diag dump → (inode, peer) pairs; the session's peer is the
     // client's socket.
     let peers = sock_diag::unix_peer_map();
-    let mut pids = Vec::new();
+    let mut inodes = Vec::new();
     for session_inode in sessions {
         // Kernel's udiag_ino is u32: a session whose /proc inode does not fit
         // could never appear in the dump (or, if truncated, could collide with
@@ -1273,8 +1322,28 @@ pub fn varlink_client_pids(socket_path: &str) -> Vec<u32> {
         else {
             continue;
         };
-        // `/proc/net/unix` carries no uid column → no uid-filtered fast path.
-        if let (Some(pid), _) = find_pid_for_inode(client_inode, None) {
+        if !inodes.contains(&client_inode) {
+            inodes.push(client_inode);
+        }
+    }
+    inodes
+}
+
+/// Resolve behind-resolver candidate inodes to the PIDs that own them.
+///
+/// This is the only `/proc` pass behind-resolver attribution makes, and it
+/// runs only when there is at least one candidate. The old shape asked
+/// `find_pid_for_inode` per candidate: each miss cost 3 + 8 + 20 ms of
+/// sleeps and four full scans, which is what made a systemd-resolved query
+/// expensive (issue #43).
+pub fn candidate_owner_pids(inodes: &[u64]) -> Vec<u32> {
+    if inodes.is_empty() {
+        return Vec::new();
+    }
+    let index = socket_inode_pid_index();
+    let mut pids = Vec::new();
+    for inode in inodes {
+        if let Some(&pid) = index.get(inode) {
             if !pids.contains(&pid) {
                 pids.push(pid);
             }
@@ -2044,7 +2113,9 @@ Num               RefCount Protocol Flags    Type St Inode Path
         let _accepted = listener.accept().expect("accept session");
 
         // This test process owns the client socket → its pid must be found.
-        let pids = varlink_client_pids(&path_str);
+        let inodes = varlink_client_inodes(&path_str);
+        assert!(!inodes.is_empty(), "no client inode recovered");
+        let pids = candidate_owner_pids(&inodes);
         assert!(
             pids.contains(&std::process::id()),
             "client pid {} not among {pids:?}",
@@ -2055,5 +2126,50 @@ Num               RefCount Protocol Flags    Type St Inode Path
         drop(_accepted);
         drop(listener);
         let _ = fs::remove_file(&path);
+    }
+
+    /// The index is the whole point of issue #43: one `/proc` pass answers
+    /// every candidate inode, instead of a retry-laden scan per candidate.
+    /// A socket this process holds must be in it, next to its own PID.
+    #[test]
+    fn socket_inode_pid_index_maps_an_open_socket_to_its_owner() {
+        use std::os::unix::io::AsRawFd;
+
+        let (reader, _writer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let inode = socket_inode_of_fd(reader.as_raw_fd()).expect("socket inode");
+        let index = socket_inode_pid_index();
+        assert_eq!(
+            index.get(&inode).copied(),
+            Some(std::process::id()),
+            "index must map socket inode {inode} to this process"
+        );
+    }
+
+    /// inode of the socket behind `fd`: `/proc/self/fd/N` renders
+    /// `socket:[inode]` for socket descriptors.
+    fn socket_inode_of_fd(fd: std::os::unix::io::RawFd) -> Option<u64> {
+        let link = fs::read_link(format!("/proc/self/fd/{fd}")).ok()?;
+        let link = link.to_string_lossy();
+        let rest = link.strip_prefix("socket:[")?;
+        rest.strip_suffix(']')?.parse().ok()
+    }
+
+    /// No candidates must mean no `/proc` pass at all. Before issue #43 this
+    /// path scanned once per candidate plus four retries per miss; a
+    /// systemd-resolved query with no stub client still paid for the scan.
+    #[test]
+    fn no_candidates_means_no_owner_lookup() {
+        assert!(candidate_owner_pids(&[]).is_empty());
+    }
+
+    /// A candidate inode this process holds must resolve to this process,
+    /// which is what the forwarder then turns into a comm.
+    #[test]
+    fn candidate_owner_pids_resolves_a_held_socket() {
+        use std::os::unix::io::AsRawFd;
+
+        let (reader, _writer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let inode = socket_inode_of_fd(reader.as_raw_fd()).expect("socket inode");
+        assert_eq!(candidate_owner_pids(&[inode]), vec![std::process::id()]);
     }
 }

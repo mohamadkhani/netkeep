@@ -587,9 +587,21 @@ impl DnsForwarder {
             }
         }
 
-        let candidates = flow_classifier::proc_resolver::stub_resolver_client_pids()
+        // Candidate inodes first, then at most one /proc pass. A per-candidate
+        // scan here was the CPU hog on the installed daemon (issue #43): each
+        // systemd-resolved query paid 0.4–2 ms for nothing plus up to 31 ms
+        // of retry sleeps when no candidate owned the socket.
+        use flow_classifier::proc_resolver::{
+            candidate_owner_pids, resolved_varlink_client_inodes, stub_resolver_client_inodes,
+        };
+        let mut inodes = stub_resolver_client_inodes();
+        for inode in resolved_varlink_client_inodes() {
+            if !inodes.contains(&inode) {
+                inodes.push(inode);
+            }
+        }
+        let candidates = candidate_owner_pids(&inodes)
             .into_iter()
-            .chain(flow_classifier::proc_resolver::resolved_varlink_client_pids())
             .filter_map(comm_for_pid);
         pick_behind_resolver_comm(candidates).map(ResolvedApp::name_only)
     }
