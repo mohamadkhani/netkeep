@@ -343,6 +343,23 @@ impl AnswerOrigin {
 /// How many hinted domains are remembered before the set is cleared.
 const HINT_CACHE_MAX: usize = 512;
 
+/// Whether a `recv_from` error means "try again" rather than "stop serving".
+///
+/// A blocking socket returns `Interrupted` whenever a signal is delivered to
+/// the thread, and `TimedOut`/`WouldBlock` on the configured read timeout.
+/// Treating `Interrupted` as fatal killed the forwarder at 18:04:49 on
+/// 2026-12-30: the socket closed, systemd-resolved fell back to the ISP
+/// resolver, and blocked names went back to the block page. Nothing else in
+/// the daemon noticed, because the thread exited cleanly.
+fn recv_error_is_retryable(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+    )
+}
+
 /// How long a resolved default-DNS egress path is reused before the daemon is
 /// asked again.
 const EGRESS_DNS_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -533,12 +550,7 @@ impl DnsForwarder {
             let mut buf = [0u8; DNS_BUF];
             let (len, peer) = match shared.socket.recv_from(&mut buf) {
                 Ok(v) => v,
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::TimedOut
-                        || e.kind() == std::io::ErrorKind::WouldBlock =>
-                {
-                    continue;
-                }
+                Err(e) if recv_error_is_retryable(e.kind()) => continue,
                 Err(e) => {
                     eprintln!("dns-forwarder: recv_from error: {e}");
                     break;
@@ -2133,6 +2145,18 @@ mod tests {
         // Nothing configured → system resolver.
         assert_eq!(select_dns_plan(Some(&[]), &none), DnsPlan::System);
         assert_eq!(select_dns_plan(None, &none), DnsPlan::System);
+    }
+
+    /// A signal interrupts a blocking `recv_from`; that must not stop the
+    /// forwarder for the rest of the boot (it did on 2026-12-30).
+    #[test]
+    fn interrupted_recv_is_retried_not_fatal() {
+        use std::io::ErrorKind;
+        assert!(recv_error_is_retryable(ErrorKind::Interrupted));
+        assert!(recv_error_is_retryable(ErrorKind::WouldBlock));
+        assert!(recv_error_is_retryable(ErrorKind::TimedOut));
+        assert!(!recv_error_is_retryable(ErrorKind::ConnectionRefused));
+        assert!(!recv_error_is_retryable(ErrorKind::PermissionDenied));
     }
 
     #[test]
