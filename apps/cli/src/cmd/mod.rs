@@ -114,6 +114,9 @@ fn build_request(cmd: args::Command) -> Result<ControlRequest, CliError> {
                 default,
                 targets,
                 dns,
+                dns_target,
+                fake_ip_ranges,
+                dns_egress,
             } => {
                 let targets: Vec<core_types::RouteTarget> = targets
                     .split(',')
@@ -131,6 +134,22 @@ fn build_request(cmd: args::Command) -> Result<ControlRequest, CliError> {
                 } else {
                     dns.split(',').map(|s| s.trim().to_string()).collect()
                 };
+                let dns_target = if dns_target.trim().is_empty() {
+                    None
+                } else {
+                    Some(parse_route_target(dns_target.trim())?)
+                };
+                let fake_ip_ranges: Vec<String> = fake_ip_ranges
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let dns_egress_id = if dns_egress.trim().is_empty() {
+                    None
+                } else {
+                    Some(dns_egress.trim().to_string())
+                };
                 let egress = core_types::Egress {
                     id,
                     name,
@@ -140,6 +159,9 @@ fn build_request(cmd: args::Command) -> Result<ControlRequest, CliError> {
                     target_states: Vec::new(),
                     targets,
                     dns_servers,
+                    dns_target,
+                    dns_egress_id,
+                    fake_ip_ranges,
                 };
                 Ok(ControlRequest::UpsertEgress(egress))
             }

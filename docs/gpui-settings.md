@@ -355,7 +355,22 @@ fn open_proxy_form_dialog(
 
 **Pattern for egress form** (`open_egress_form_dialog`) is identical for user egresses — fields differ (Name, Color, Targets CSV, DNS CSV). The `parse_targets_csv` helper converts the targets text field into `Vec<RouteTarget>`.
 
-**Default DNS** lives on the system-default egress (`eg-default`, the "Default Route" row). Its form hides the routing-target picker and keeps only the Name/Color/DNS fields; saving preserves `is_system_default` and writes an empty target list. Those DNS servers are used for queries with no matching rule and for a matched egress that has no resolvers of its own, before the system resolver. See [`docs/dns-forwarder.md`](dns-forwarder.md#default-dns) for the precedence.
+**Default DNS** lives on the system-default egress (`eg-default`, the "Default Route" row). Its form hides the routing-target picker and keeps Name/Color/DNS, and adds two DNS-only fields:
+
+- **Resolve default DNS through** — chips for `Direct (system path)` plus every egress that has a target (the default row itself excluded). Stored as `Egress.dns_egress_id`, not as a target snapshot: the daemon resolves the egress's first available target and its own `dns_servers` at query time. A muted line under the chips shows what the choice resolves to now, e.g. `VPN → proxy: Wireproxy → 1.1.1.1`, or `VPN has no target up right now`. A raw target set from the CLI (`Egress.dns_target`) is shown as a pinned-target note and is honoured while no egress is chosen.
+- **Fake-IP ranges** — comma-separated CIDRs whose answers count as forged, with one-click research-backed presets (Iran block page, proxy fake-IP, sinkhole). Stored as `Egress.fake_ip_ranges`. The field is empty until a preset is clicked; presets are suggestions, not stored defaults.
+
+Both save in the same `UpsertEgress` request as the DNS list; choosing an egress clears a pinned `dns_target`. The daemon rejects an unparseable range with the offending text, so a typo cannot silently disable detection. An ordinary egress hides both fields and keeps whatever it had stored. Those defaults are used for queries with no matching rule and for a matched egress with no resolvers of its own, before the system resolver. See [`docs/dns-forwarder.md`](dns-forwarder.md#default-dns) for the precedence and [`#forged-answer-detection-fake-ips`](dns-forwarder.md#forged-answer-detection-fake-ips) for the retry.
+
+```mermaid
+flowchart LR
+    A["Egress form (Default Route)<br/>DNS · path · fake-IP ranges"] --> B["UpsertEgress(eg-default)"]
+    B --> C{"Every CIDR parses?"}
+    C -->|no| D["Error: fake-IP range rejected<br/>nothing written"]
+    C -->|yes| E[(egresses: dns_egress_id<br/>egress_dns_servers<br/>egress_fake_ip_ranges)]
+    E --> F["Shared DefaultDns cell<br/>(no restart)"]
+    F --> G["DNS forwarder:<br/>default plan + forged-answer guard"]
+```
 
 **Rule form** (`open_rule_form_dialog`) adds one conditional field: a **PROCESS PRIORITY** HIGH/LOW selector, shown only when destination type is `Any` (a `process + Any` rule). This is the ladder slot choice — `High` (base 7) or `Low` (base 2). The selector is hidden for every other destination, since those are ranked by destination specificity and the choice does not apply.
 
@@ -525,6 +540,31 @@ cx.spawn(async move |_this, cx| {
     // Use pid_req for request, pid_cmp for retain
 });
 ```
+
+### 7. A Tall Form Needs a Bounded Scroll Body
+
+`Dialog` clips its children to the window; it does not make them scrollable on its own (its internal scroll area has no height to work with when the content drives the dialog's height). A form that grows past the window — the egress form did once DNS path chips and fake-IP ranges were added — silently loses its last fields.
+
+Wrap the form body in a container with an explicit maximum height and a scrollbar:
+
+```rust
+use gpui_component::scroll::ScrollableElement as _;
+
+let body_max_height = (window.viewport_size().height - px(200.)).max(px(240.));
+
+dialog.child(
+    v_flex()
+        .id("egress-form-body")
+        .max_h(body_max_height)
+        .overflow_y_scrollbar()
+        .px(px(16.))
+        .py(px(16.))
+        .gap(px(16.))
+        .child(/* fields */),
+)
+```
+
+The dialog's header and footer live outside this container, so they stay visible while the middle scrolls. `overflow_y_scrollbar` (from gpui-component, not the plain gpui `overflow_y_scroll`) also renders the scrollbar; the plain method scrolls but gives the user no visible handle.
 
 ## Dependencies
 
