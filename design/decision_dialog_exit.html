@@ -1,0 +1,1060 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Netkeep - Connection Decision (Access + Exit)</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600&display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap" rel="stylesheet"/>
+<link href="access_routing.css" rel="stylesheet"/>
+<style>
+    /* ------------------------------------------------------------------
+       Dialog frame: header and footer are pinned; only .dialog-body scrolls.
+       max-height = min(86vh, 720px) keeps the countdown ring and the
+       ALLOW / DENY buttons on screen at any window height.
+       ------------------------------------------------------------------ */
+    .dialog { max-height: min(86vh, 720px); overflow: hidden; }
+    .dialog.preview-short { max-height: 560px; } /* 86vh of a ~650px-tall laptop viewport, for the "long" preview */
+    .dialog-head { padding: 10px 16px; flex-shrink: 0; }
+    .dialog-scroll { position: relative; flex: 1 1 auto; min-height: 0; display: flex; }
+    .dialog-body {
+        flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden;
+        padding: 8px 16px 8px 16px; display: flex; flex-direction: column; gap: 8px;
+        scrollbar-width: thin; scrollbar-color: var(--border) transparent;
+    }
+    .dialog-body::-webkit-scrollbar { width: 6px; }
+    .dialog-body::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+    .dialog-actions {
+        flex-shrink: 0; background: var(--surface-container-high); border-top: 1px solid var(--border);
+        padding: 8px 16px 6px 16px; display: flex; flex-direction: column; gap: 8px;
+    }
+    /* scroll edge fades (toggled by JS from the scroll position) */
+    .fade { position: absolute; left: 0; right: 0; height: 16px; pointer-events: none; opacity: 0; transition: opacity .12s; z-index: 2; }
+    .fade.top { top: 0; background: linear-gradient(to bottom, rgba(21,32,49,.96), rgba(21,32,49,0)); }
+    .fade.bottom { bottom: 0; background: linear-gradient(to top, rgba(21,32,49,.96), rgba(21,32,49,0)); }
+    .fade.show { opacity: 1; }
+
+    /* --- compact content --- */
+    .flowcard { padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+    .flowpairs { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); column-gap: 10px; align-items: center; }
+    .flowpair { display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; }
+    .flowpair > .caps { min-width: 84px; flex-shrink: 0; white-space: nowrap; }
+    .flowpair .data { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .flowmeta { display: flex; align-items: center; gap: 14px; flex-wrap: nowrap; overflow: hidden; }
+    .flowmeta > .meta { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+    .flowmeta .caps.xs { color: var(--outline); white-space: nowrap; }
+    .chipval { padding: 1px 7px; border-radius: 4px; background: var(--surface-variant); border: 1px solid var(--border); white-space: nowrap; }
+    .chipval.teal { color: var(--teal); background: rgba(20,184,166,.10); border-color: rgba(20,184,166,.30); }
+
+    .predcard { padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
+    .pred-line { font-size: 12px; line-height: 17px; }
+    .pred-line b { color: var(--text); font-weight: 700; }
+    .pred-line .id { font-family: "Space Grotesk", ui-monospace, monospace; font-size: 11px; color: var(--primary); background: rgba(173,198,255,.10); border: 1px solid rgba(173,198,255,.25); padding: 0 4px; border-radius: 3px; }
+    /* "In set" is one line; overflowing sets are cut with an ellipsis and the full list is in the tooltip */
+    .inset-line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+    .settag { display: inline-block; font-family: "Space Grotesk", ui-monospace, monospace; font-size: 8px; line-height: 11px; letter-spacing: .05em; padding: 0 3px; border-radius: 2px; color: var(--teal); border: 1px solid rgba(20,184,166,.45); background: rgba(20,184,166,.10); vertical-align: 1px; margin-right: 3px; }
+    .inset-sep { color: var(--outline); margin: 0 3px; }
+    .predcard .callout { padding: 5px 8px !important; font-size: 11px; line-height: 15px; }
+
+    .rulematch { padding: 7px 10px; display: flex; flex-direction: column; gap: 6px; }
+    .fieldrow { display: flex; align-items: flex-start; gap: 8px; }
+    .fieldrow > .fieldlabel { width: 84px; flex-shrink: 0; padding-top: 3px; font-size: 12px; color: var(--muted); display: inline-flex; align-items: center; gap: 4px; }
+    .fieldrow > .fieldlabel .msym { color: var(--outline); cursor: help; }
+    .seg.plain button { padding: 3px 8px; }
+    .seg.compact { padding: 1px; }
+    .seg.compact button { padding: 3px 9px; }
+
+    /* ------------------------------------------------------------------
+       Adaptive picker, ported from dicto OptionPicker
+       (dicto/gpui/src/components/option_picker.rs): wrapped chips when the
+       list has at most CHIPS_UP_TO (4) options; a 28px dropdown trigger that
+       opens an overlay popover (search + scrollable rows with a visible
+       scrollbar + keyboard cursor) beyond that. No horizontal scrolling.
+       ------------------------------------------------------------------ */
+    .picker-chips { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; min-width: 0; row-gap: 4px; }
+    .pchip {
+        display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px;
+        border-radius: 4px; border: 1px solid var(--border); background: var(--surface);
+        color: var(--muted); font-family: inherit; font-size: 12px; line-height: 16px; font-weight: 600;
+        cursor: pointer; white-space: nowrap;
+    }
+    .pchip:hover { color: var(--text); border-color: var(--outline); }
+    .pchip.selected { background: var(--primary); color: var(--bg); border-color: var(--primary); }
+    .pchip:disabled { opacity: .4; cursor: not-allowed; }
+    .pchip .dot, .picker-row .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+    .pchip .tag, .picker-row .tag {
+        font-family: "Space Grotesk", ui-monospace, monospace; font-size: 8px; line-height: 11px;
+        padding: 0 3px; border-radius: 2px; color: var(--teal); border: 1px solid rgba(20,184,166,.45);
+        background: rgba(20,184,166,.10); letter-spacing: .05em; font-weight: 700;
+    }
+    .pchip.selected .tag { color: var(--bg); border-color: rgba(8,20,37,.45); background: transparent; }
+    .picker-trigger {
+        display: flex; align-items: center; gap: 6px; width: 100%; height: 28px; padding: 0 8px;
+        border-radius: 4px; border: 1px solid var(--border); background: var(--surface);
+        color: var(--text); font-family: inherit; font-size: 12px; line-height: 16px; text-align: left; cursor: pointer;
+    }
+    .picker-trigger:hover, .picker-trigger.open { background: var(--surface-bright); }
+    .picker-trigger .val { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+    .picker-trigger .caret { color: var(--muted); font-size: 12px; }
+    .picker-w { position: relative; min-width: 0; flex: 1 1 auto; }
+    /* overlay popover: fixed to the window (GPUI: deferred(anchored()...)), never changes dialog height */
+    .picker-pop {
+        position: fixed; z-index: 300; width: 300px; background: var(--surface); border: 1px solid var(--border);
+        border-radius: 6px; box-shadow: 0 10px 28px rgba(0,0,0,.6), 0 2px 8px rgba(0,0,0,.45);
+        display: flex; flex-direction: column;
+    }
+    .picker-pop .search { padding: 6px 6px 4px 6px; }
+    .picker-pop .search input {
+        width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: 4px; color: var(--text);
+        font-family: inherit; font-size: 12px; line-height: 16px; padding: 3px 8px; outline: none;
+    }
+    .picker-pop .search input::placeholder { color: rgba(194,198,214,.45); }
+    .picker-pop .search input:focus { border-color: var(--primary); }
+    .picker-pop .list { max-height: 312px; overflow-y: auto; padding: 4px 0; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+    .picker-pop .list::-webkit-scrollbar { width: 6px; }
+    .picker-pop .list::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+    .picker-row { display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 8px; font-size: 12px; line-height: 16px; color: var(--text); cursor: pointer; white-space: nowrap; }
+    .picker-row .lbl { overflow: hidden; text-overflow: ellipsis; }
+    .picker-row.cursor { background: var(--surface-bright); }
+    .picker-row.selected { color: var(--primary); font-weight: 600; }
+    .picker-row.disabled { opacity: .4; cursor: not-allowed; }
+    .picker-row.disabled.cursor { background: transparent; }
+    .picker-empty { padding: 12px 0; text-align: center; font-size: 12px; color: var(--muted); }
+    .setpick { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 auto; }
+    .setpick .kicker { font-size: 9px; line-height: 12px; letter-spacing: .05em; font-weight: 700; text-transform: uppercase; color: var(--outline); }
+
+    /* pinned summary + actions */
+    .do-settings { display: flex; flex-direction: column; gap: 6px; }
+    .rulewaiting { padding: 4px 0 2px 0; }
+    .summary { padding: 6px 8px; display: flex; flex-direction: column; gap: 2px; }
+    .summary .body-sm { line-height: 16px; }
+    .allow-btn:not(:disabled), .deny-btn:not(:disabled) { cursor: pointer; }
+    .allow-btn:disabled, .deny-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+    .allow-btn { display:flex; align-items:center; justify-content:center; gap:8px; background: var(--surface-variant); border: 1px solid rgba(34,197,94,.5); color: var(--green); padding: 7px 16px; border-radius: 4px; font-family: inherit; }
+    .allow-btn:hover:not(:disabled) { background: var(--surface-bright); }
+    .deny-btn { display:flex; align-items:center; justify-content:center; gap:8px; background: var(--surface-variant); border: 1px solid rgba(255,180,171,.5); color: var(--error); padding: 7px 16px; border-radius: 4px; font-family: inherit; }
+    .deny-btn:hover:not(:disabled) { background: var(--surface-bright); }
+    .allow-btn .caps, .deny-btn .caps { font-size: 11px; }
+    .footline { text-align: center; font-family: "Space Grotesk", ui-monospace, monospace; font-size: 10px; line-height: 14px; color: var(--muted); opacity: .7; }
+
+    .octet { cursor: pointer; user-select: none; }
+    .octet:hover { background: rgba(173,198,255,.20); }
+    .octetrow { display: flex; align-items: center; gap: 2px; }
+    .destblock { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1 1 auto; }
+    .scope-hint { font-size: 11px; line-height: 15px; color: var(--outline); }
+</style>
+</head>
+<body>
+
+<!-- Scenario switcher (demo only, same pattern as design/decision_dialog_window.html) -->
+<div class="board-switch" style="position: sticky; top: 12px; z-index: 60; margin: 12px auto 0; display: flex; width: fit-content;" id="scenario-bar">
+    <button data-s="domain" class="active" onclick="setScenario('domain')">New connection</button>
+    <button data-s="set" onclick="setScenario('set')">Set match</button>
+    <button data-s="steam" onclick="setScenario('steam')">Routing rule matches</button>
+    <button data-s="missing" onclick="setScenario('missing')">Set missing</button>
+    <button data-s="ip" onclick="setScenario('ip')">IP only</button>
+    <button data-s="unknown" onclick="setScenario('unknown')">Both unknown</button>
+    <button data-s="long" onclick="setScenario('long')">Long content (scrolls)</button>
+</div>
+
+<div style="display: flex; justify-content: center; padding: 12px 16px 16px;" id="dialog-host">
+    <!-- Modal Container -->
+    <div class="dialog" id="dialog">
+
+        <!-- 1. Pinned Header Bar (countdown never scrolls away) -->
+        <div class="dialog-head">
+            <div class="row gap-6 primary">
+                <span class="msym sm fill">security</span>
+                <h1 class="caps">CONNECTION INTERCEPTED</h1>
+            </div>
+            <div class="col center gap-2" style="align-items:center;">
+                <div style="position:relative; width:30px; height:30px; display:flex; align-items:center; justify-content:center;">
+                    <svg style="position:absolute; inset:0; width:100%; height:100%; transform:rotate(-90deg);" viewBox="0 0 36 36">
+                        <circle cx="18" cy="18" r="15.9155" fill="none" stroke="#2a3548" stroke-width="3"></circle>
+                        <circle cx="18" cy="18" r="15.9155" fill="none" stroke="#22c55e" stroke-width="3" stroke-dasharray="100 100" stroke-dashoffset="13"></circle>
+                    </svg>
+                    <span class="mono bold" style="font-size:11px;">87s</span>
+                </div>
+                <span class="caps xs error">AUTO-DENY</span>
+            </div>
+        </div>
+
+        <!-- 2. Scrollable middle -->
+        <div class="dialog-scroll">
+            <div class="dialog-body" id="dialog-body">
+
+                <!-- Flow Details (read-only, what was intercepted) -->
+                <div class="bg-surface card flowcard">
+                    <div class="flowpairs">
+                        <div class="flowpair">
+                            <span class="caps sm muted">PROCESS</span>
+                            <div class="row gap-6" id="flow-process" style="min-width:0; overflow:hidden;">
+                                <span class="msym sm orange fill" id="process-icon">local_fire_department</span>
+                                <span class="data truncate" id="process-name-display">firefox</span>
+                            </div>
+                        </div>
+                        <div class="flowpair">
+                            <span class="caps sm muted">DESTINATION</span>
+                            <div class="row" id="flow-destination" style="min-width:0;">
+                                <a class="data primary truncate" style="text-decoration:none; cursor:pointer;" id="dest-display">accounts.google.com</a>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="flowmeta">
+                        <span class="meta"><span class="caps xs">IP</span><span class="data sm chipval" id="ip-display">142.250.80.100</span></span>
+                        <span class="meta"><span class="caps xs">PROTO</span><span class="data sm chipval teal" id="proto-display">TCP : 443</span></span>
+                        <span class="meta"><span class="caps xs">DIRECTION</span><span class="caps sm chipval" style="color:var(--muted);">OUTBOUND</span></span>
+                    </div>
+                </div>
+
+                <!-- What happens if you allow -->
+                <div class="card predcard">
+                    <div class="row between">
+                        <span class="caps sm muted">IF YOU ALLOW</span>
+                        <span class="caps xs dim">PREDICTED</span>
+                    </div>
+                    <div class="row top gap-6">
+                        <span class="msym sm primary">shield</span>
+                        <div class="grow pred-line" id="pred-access">Access: no rule → <b>Ask</b> (default)</div>
+                    </div>
+                    <div class="row top gap-6">
+                        <span class="msym sm primary">alt_route</span>
+                        <div class="grow pred-line" id="pred-exit">If allowed: exit via <b>VPN</b> (default exit)</div>
+                    </div>
+                    <div class="row top gap-6" id="pred-sets-row" style="min-width:0;">
+                        <span class="msym sm teal">layers</span>
+                        <div class="grow pred-line inset-line" id="pred-sets"></div>
+                    </div>
+                    <div id="pred-note" class="callout warn hidden" style="display:none;">
+                        <span class="msym sm error">error</span>
+                        <div class="grow" id="pred-note-text"></div>
+                    </div>
+                </div>
+
+                <!-- Unknown connection warning -->
+                <div id="unknown-warning" class="callout warn hidden" style="padding:6px 10px;">
+                    <span class="msym sm error">warning</span>
+                    <span class="body-sm error">Unable to identify this connection. Specify a destination to create a rule, or allow/deny this one-time connection only.</span>
+                </div>
+
+                <!-- Rule Scope -->
+                <div class="card rulematch">
+                    <span class="caps sm muted">RULE WILL MATCH</span>
+
+                    <!-- Process Scope -->
+                    <div class="fieldrow" style="align-items:center;">
+                        <span class="fieldlabel" style="padding-top:0;">App</span>
+                        <div class="seg plain compact" id="process-toggle-group">
+                            <button id="proc-specific" class="active" onclick="setProcessScope('specific')"><span id="proc-specific-label">firefox</span></button>
+                            <button id="proc-all" onclick="setProcessScope('all')">all apps</button>
+                        </div>
+                    </div>
+
+                    <!-- Destination Scope — domain known -->
+                    <div id="dest-scope-domain" class="fieldrow" style="align-items:flex-start;">
+                        <span class="fieldlabel" style="padding-top:4px;">Destination</span>
+                        <div class="destblock">
+                            <div class="seg plain compact" style="flex-wrap:nowrap; align-self:flex-start;">
+                                <button id="dom-exact" class="active" onclick="setDomainScope('exact')">accounts.google.com</button>
+                                <button id="dom-wildcard" onclick="setDomainScope('wildcard')">*.google.com</button>
+                                <button id="dom-any" onclick="setDomainScope('any')">any</button>
+                            </div>
+                            <div class="setpick hidden" id="dom-set-picker"></div>
+                        </div>
+                    </div>
+
+                    <!-- Destination Scope — IP only -->
+                    <div id="dest-scope-ip" class="hidden" style="flex-direction:column; gap:6px;">
+                        <div class="fieldrow" style="align-items:center;">
+                            <span class="fieldlabel" style="padding-top:0;">Destination</span>
+                            <div class="octetrow">
+                                <span class="octet" id="ip-oct-1" onclick="clickOctet(1,'ip')">185</span><span class="dim mono">.</span>
+                                <span class="octet" id="ip-oct-2" onclick="clickOctet(2,'ip')">199</span><span class="dim mono">.</span>
+                                <span class="octet" id="ip-oct-3" onclick="clickOctet(3,'ip')">108</span><span class="dim mono">.</span>
+                                <span class="octet" id="ip-oct-4" onclick="clickOctet(4,'ip')">153</span>
+                                <span class="data xs dim" id="ip-cidr-badge" style="margin-left:4px;">/32</span>
+                            </div>
+                        </div>
+                        <div class="setpick hidden" id="ip-set-picker" style="margin-left:92px;"></div>
+                        <div class="scope-hint" style="padding-left:92px;">Click an octet to widen to a range.</div>
+                    </div>
+
+                    <!-- Destination Scope — both unknown -->
+                    <div id="dest-scope-unknown" class="hidden" style="flex-direction:column; gap:6px;">
+                        <div class="fieldrow" style="align-items:center;">
+                            <span class="fieldlabel" style="padding-top:0;">Destination</span>
+                            <div class="octetrow">
+                                <span class="octet" id="unk-oct-1" onclick="clickOctet(1,'unk')">142</span><span class="dim mono">.</span>
+                                <span class="octet" id="unk-oct-2" onclick="clickOctet(2,'unk')">250</span><span class="dim mono">.</span>
+                                <span class="octet" id="unk-oct-3" onclick="clickOctet(3,'unk')">80</span><span class="dim mono">.</span>
+                                <span class="octet" id="unk-oct-4" onclick="clickOctet(4,'unk')">100</span>
+                                <span class="data xs dim" id="unk-cidr-badge" style="margin-left:4px;">/32</span>
+                            </div>
+                        </div>
+                        <div class="setpick hidden" id="unk-set-picker" style="margin-left:92px;"></div>
+                        <div class="row between" style="padding-left:92px;">
+                            <span class="scope-hint">Click an octet to widen to a range.</span>
+                            <span class="caps xs error" id="unk-dest-required">destination required</span>
+                        </div>
+                    </div>
+
+                    <!-- Whole-set warning (shown only while a set chip is selected) -->
+                    <div id="set-warning" class="callout amber hidden" style="padding:6px 10px;"></div>
+                </div>
+
+                <!-- Duration + Exit -->
+                <div class="do-settings">
+                    <div class="fieldrow" style="align-items:center;">
+                        <span class="fieldlabel" style="padding-top:0;">Duration</span>
+                        <div class="seg compact">
+                            <button id="dur-session" class="active" onclick="setDuration('session')">This session</button>
+                            <button id="dur-perm" onclick="setDuration('permanent')">Permanently</button>
+                        </div>
+                    </div>
+                    <div class="fieldrow" style="align-items:center;">
+                        <span class="fieldlabel" style="padding-top:0;">Exit
+                            <span class="msym sm" id="exit-info" tabindex="0" aria-label="What Automatic means">info</span>
+                        </span>
+                        <div class="picker-w" id="exit-picker"></div>
+                    </div>
+                </div>
+
+            </div>
+            <div class="fade top" id="fade-top"></div>
+            <div class="fade bottom" id="fade-bottom"></div>
+        </div>
+
+        <!-- 3. Pinned footer: summary + ALLOW / DENY + status (never scrolls away) -->
+        <div class="dialog-actions">
+            <div class="inset summary">
+                <div class="row top gap-6">
+                    <span class="msym sm dim">policy</span>
+                    <span class="body-sm" id="summary-main"></span>
+                </div>
+                <span class="body-sm dim" id="summary-sub" style="padding-left:20px;"></span>
+            </div>
+            <div class="row gap-12" style="display:grid; grid-template-columns:1fr 1fr;">
+                <button id="allow-btn" class="allow-btn">
+                    <span class="msym fill">gpp_good</span>
+                    <span class="caps">ALLOW</span>
+                </button>
+                <button id="deny-btn" class="deny-btn">
+                    <span class="msym fill">gpp_bad</span>
+                    <span class="caps">DENY</span>
+                </button>
+            </div>
+            <div class="footline">Netkeep · Fail-close active · Queue: 3 pending</div>
+        </div>
+    </div>
+</div>
+
+<!-- Review annotations (not part of the dialog) -->
+<div class="page" style="padding-top: 0;">
+    <div class="state-board">
+        <div class="anno" style="max-width:360px;"><b>Dialog frame.</b> Width 512px, height capped at <code>min(86vh, 720px)</code>. The header (title + countdown) is fixed at the top; the summary, ALLOW / DENY and the status line are fixed at the bottom. Only the middle content scrolls, with a fade at each edge when more content is above or below.</div>
+        <div class="anno" style="max-width:360px;"><b>Tall content.</b> “Long content (scrolls)” sits in a 560px frame (86vh of a ~650px-tall laptop viewport) with many sets, a selected set (dropdown mode), a pinned exit, a warning and the Exit dropdown open. The popover overlays the dialog; header, timer, summary and buttons stay in place and the dialog height stays capped.</div>
+        <div class="anno" style="max-width:360px;"><b>Flow details.</b> One compact card: Process and Destination side by side, then IP, Protocol and Direction in one inline row of chips.</div>
+        <div class="anno" style="max-width:360px;"><b>Prediction card.</b> Access result, exit if allowed, and one “In set” line. The sets are inline tags with counts; when there are too many the line ends with an ellipsis and the full list is in the tooltip.</div>
+        <div class="anno" style="max-width:360px;"><b>Adaptive pickers (dicto OptionPicker).</b> Both the Exit row and the whole-set row use the picker from <code>dicto/gpui/src/components/option_picker.rs</code>: a wrapped chip row (no scrolling) for up to 4 named exits / 4 matching sets; a 28px trigger (“Exit: VPN ▾” / “Whole set: … ▾”) beyond that, opening an overlay popover with search, a scrollable list with a visible scrollbar, keyboard cursor and outside-click close. The popover overlays the dialog and never changes its height.</div>
+        <div class="anno" style="max-width:360px;"><b>Whole-set picker.</b> Only loaded sets that match this flow appear. Up to 4 wrap as chips; 5 or more collapse into the dropdown (shown in Long content). Picking one makes the rule cover the whole set; Allow then gets an amber warning, Deny the same range in words.</div>
+        <div class="anno" style="max-width:360px;"><b>Exit picker.</b> “Automatic (follow routing rules)” is always a chip, followed by the named exits. Up to 4 named exits wrap as chips (two short rows); 5 or more collapse into the dropdown trigger, shown open in Long content. Offline exits stay listed but disabled with “(offline)”. The hint about Automatic is the info icon next to the Exit label.</div>
+        <div class="anno" style="max-width:360px;"><b>Summary.</b> Lives in the pinned footer directly above the buttons: the user always sees what Allow or Deny will create at the moment they click.</div>
+        <div class="anno" style="max-width:360px;"><b>In set.</b> Every loaded set the flow belongs to (geoip by IP, geosite by domain). Missing or corrupt sets never appear here; a routing rule that names one is reported as skipped instead (see “Set missing”).</div>
+    </div>
+</div>
+
+<script>
+    // ------------------------------------------------------------------
+    // Data the preview reads (same fixture as access_routing_settings.html
+    // and explain_flow.html: geoip:ir / geosite:ir samples).
+    // ------------------------------------------------------------------
+    // Named exits in display order (colour = egress colour, up = target health).
+    // The Exit picker always offers "Automatic (follow routing rules)" first.
+    // The "long" preview uses a larger exit catalog to show the dropdown mode.
+    const EXITS = [
+        { id: 'VPN',         label: 'VPN',              color: 'var(--green)',   up: true },
+        { id: 'Direct',      label: 'Direct',           color: 'var(--primary)', up: true },
+        { id: 'Work SOCKS5', label: 'Work SOCKS5',      color: 'var(--teal)',    up: true },
+        { id: 'Backup',      label: 'Backup (offline)', color: 'var(--amber)',   up: false },
+    ];
+    const EXITS_LONG = EXITS.concat([
+        { id: 'Home VPN',    label: 'Home VPN',         color: 'var(--violet)',  up: true },
+        { id: 'US exit',     label: 'US exit',          color: 'var(--blue)',    up: true },
+        { id: 'DE exit',     label: 'DE exit',          color: 'var(--cyan)',    up: true },
+        { id: 'Office',      label: 'Office',           color: 'var(--red)',     up: true },
+        { id: 'Lab tun0',    label: 'Lab tun0',         color: 'var(--primary)', up: true },
+        { id: 'Old wg1',     label: 'Old wg1 (offline)',color: 'var(--amber)',   up: false },
+    ]);
+    const AUTO_EXIT = { id: 'auto', label: 'Automatic (follow routing rules)', color: null, up: true };
+
+    // Adaptive picker thresholds, following dicto's OptionPicker
+    // (chips_up_to = 4 in quick_translate_panel.rs): wrapped chips while the
+    // list is small, a searchable dropdown beyond.
+    //  - Exit: "Automatic" is always a chip; the named exits decide the mode.
+    //    Up to 4 named exits (5 chips including Automatic) wrap as chips;
+    //    5 or more named exits switch to the dropdown.
+    //  - Whole set: up to 4 matching sets wrap as chips; 5 or more use the dropdown.
+    const EXIT_NAMED_CHIPS_UP_TO = 4;
+    const SET_CHIPS_UP_TO = 4;
+
+    const DEFAULT_EXIT = 'VPN';
+    const DEFAULT_ACCESS = 'Ask';
+
+    // Loaded rule sets the dialog can match a flow against. "scope" limits an
+    // entry to one preview scenario (the long one); real data has no scope.
+    const SETS = {
+        'geoip:ir':          { type: 'geoip',   status: 'loaded',  entries: 1748,  unit: 'networks', cidrs: ['2.144.0.0/16', '5.22.0.0/16', '78.38.0.0/15', '185.105.184.0/22'] },
+        'geosite:ir':        { type: 'geosite', status: 'loaded',  entries: 2214,  unit: 'domains',  domains: ['digikala.com', 'aparat.com', 'varzesh3.com', 'github.ir'] },
+        'geoip:ru':          { type: 'geoip',   status: 'missing', entries: 0,     unit: 'networks', cidrs: [] },
+        'geosite:cn':        { type: 'geosite', status: 'corrupt', entries: 0,     unit: 'domains',  domains: [] },
+        // Extra loaded sets used only by the "long" preview.
+        'geoip:hosting':     { type: 'geoip',   status: 'loaded',  scope: 'long', entries: 9820,  unit: 'networks', cidrs: ['2.0.0.0/8'] },
+        'geoip:as44244':     { type: 'geoip',   status: 'loaded',  scope: 'long', entries: 512,   unit: 'networks', cidrs: ['2.144.1.0/24'] },
+        'geoip:telegram':    { type: 'geoip',   status: 'loaded',  scope: 'long', entries: 812,   unit: 'networks', cidrs: ['2.144.0.0/16'] },
+        'geosite:shopping':  { type: 'geosite', status: 'loaded',  scope: 'long', entries: 3104,  unit: 'domains',  domains: ['digikala.com'] },
+        'geosite:ads':       { type: 'geosite', status: 'loaded',  scope: 'long', entries: 18422, unit: 'domains',  domains: ['digikala.com'] },
+        'geosite:cdn':       { type: 'geosite', status: 'loaded',  scope: 'long', entries: 942,   unit: 'domains',  domains: ['digikala.com'] },
+        'geosite:region-ir': { type: 'geosite', status: 'loaded',  scope: 'long', entries: 1260,  unit: 'domains',  domains: ['digikala.com'] },
+    };
+
+    // Each scenario is one intercepted connection.
+    const SCENARIOS = {
+        domain: {
+            kind: 'domain',
+            process: 'firefox', processIcon: 'local_fire_department', processColor: 'var(--orange)',
+            dest: 'accounts.google.com', ip: '142.250.80.100', proto: 'TCP : 443',
+            access: null,
+            routing: { exit: 'VPN', ruleId: null, desc: null },
+            note: null,
+        },
+        set: {
+            kind: 'domain',
+            process: 'firefox', processIcon: 'local_fire_department', processColor: 'var(--orange)',
+            dest: 'digikala.com', ip: '2.144.1.5', proto: 'TCP : 443',
+            access: null,
+            routing: { exit: 'Direct', ruleId: '5a7d3f12', desc: 'geoip:ir → Direct' },
+            note: null,
+        },
+        steam: {
+            kind: 'domain',
+            process: 'steam', processIcon: 'sports_esports', processColor: 'var(--primary)',
+            dest: 'cdn.steamstatic.com', ip: '23.45.67.89', proto: 'TCP : 443',
+            access: { id: 'd94a1b0e', desc: 'steam → any', action: 'Ask' },
+            routing: { exit: 'VPN', ruleId: 'e4b10c88', desc: 'steam → any → VPN' },
+            note: null,
+        },
+        missing: {
+            kind: 'domain',
+            process: 'firefox', processIcon: 'local_fire_department', processColor: 'var(--orange)',
+            dest: 'yandex.ru', ip: '77.88.55.88', proto: 'TCP : 443',
+            access: null,
+            routing: { exit: 'VPN', ruleId: null, desc: null },
+            note: 'Routing rule c19f0d3e (geoip:ru → Direct) was skipped because set geoip:ru is missing. Fix it in Settings → Rule sets.',
+        },
+        ip: {
+            kind: 'ip',
+            process: 'python3', processIcon: 'terminal', processColor: 'var(--primary)',
+            dest: null, ip: '185.199.108.153', proto: 'TCP : 443',
+            access: null,
+            routing: { exit: 'VPN', ruleId: null, desc: null },
+            note: null,
+        },
+        unknown: {
+            kind: 'unknown',
+            process: null, processIcon: 'help', processColor: 'var(--muted)',
+            dest: null, ip: '142.250.80.100', proto: 'TCP : 443',
+            access: null,
+            routing: { exit: 'VPN', ruleId: null, desc: null },
+            note: null,
+        },
+        // Deliberately tall: many sets in "In set", many set chips, a selected
+        // set (warning), a pinned exit and a skipped-set note. Previewed in a
+        // 560px frame and scrolled halfway to show the fade and pinned regions.
+        long: {
+            kind: 'domain', previewShort: true, exits: EXITS_LONG,
+            preset: { set: 'geosite:ads', exit: 'Work SOCKS5', scroll: 'half', openExit: true },
+            process: 'firefox', processIcon: 'local_fire_department', processColor: 'var(--orange)',
+            dest: 'digikala.com', ip: '2.144.1.5', proto: 'TCP : 443',
+            access: { id: 'd94a1b0e', desc: 'firefox → any', action: 'Ask' },
+            routing: { exit: 'Direct', ruleId: '5a7d3f12', desc: 'geoip:ir → Direct' },
+            note: 'Routing rule c19f0d3e (geoip:ru → Direct) was skipped because set geoip:ru is missing. Fix it in Settings → Rule sets.',
+        },
+    };
+
+    const ACTION_CLASS = { Allow: 'green', Deny: 'error', Ask: 'orange' };
+
+    // ------------------------------------------------------------------
+    // Set matching (IPv4 only, as the mockup's CIDR picker is)
+    // ------------------------------------------------------------------
+    const ipToInt = s => s.trim().split('.').reduce((a, o) => (a << 8) + (Number(o) & 255), 0) >>> 0;
+    function inCidr(ip, cidr) {
+        if (!/^\d+\.\d+\.\d+\.\d+$/.test(ip)) return false;
+        const [net, bitsStr] = cidr.split('/');
+        const bits = bitsStr === undefined ? 32 : Number(bitsStr);
+        const mask = bits === 0 ? 0 : (0xFFFFFFFF << (32 - bits)) >>> 0;
+        return (ipToInt(ip) & mask) === (ipToInt(net) & mask);
+    }
+    const domainIn = (domain, list) => !!domain && list.some(d => domain === d || domain.endsWith('.' + d));
+
+    // Every loaded set this flow belongs to, in set-list order.
+    function flowSets(s) {
+        return Object.entries(SETS)
+            .filter(([, set]) => set.status === 'loaded')
+            .filter(([, set]) => !set.scope || set.scope === scenarioKey)
+            .filter(([, set]) => set.type === 'geoip' ? set.cidrs.some(c => inCidr(s.ip, c)) : domainIn(s.dest, set.domains))
+            .map(([name, set]) => ({ name, ...set }));
+    }
+
+    // "1,748 networks" / "2,214 domains"
+    const entryText = set => `${set.entries.toLocaleString('en-US')} ${set.unit}`;
+
+    // ------------------------------------------------------------------
+    // State
+    // ------------------------------------------------------------------
+    let scenarioKey = 'domain';
+    let processScope = 'specific';   // specific | all
+    let domainScope = 'exact';       // exact | wildcard | any
+    let setSel = null;               // null | set name — the rule's destination becomes the whole set
+    let duration = 'session';        // session | permanent
+    let exitChoice = 'auto';         // auto | egress id
+    let octetBoundary = { ip: 4, unk: 4 };
+    const OCTETS = { ip: ['185','199','108','153'], unk: ['142','250','80','100'] };
+    const exitOpen = { exit: false, set: false };   // dropdown popovers (one-shot; long preview opens one)
+    const exitQuery = { exit: '', set: '' };        // search text inside an open popover
+
+    const $ = id => document.getElementById(id);
+
+    function scenario() { return SCENARIOS[scenarioKey]; }
+    const exitsFor = s => s.exits || EXITS;
+    const exitById = id => (id === 'auto' ? AUTO_EXIT : exitsFor(scenario()).find(e => e.id === id)) || AUTO_EXIT;
+
+    // ------------------------------------------------------------------
+    // Scroll edge fades + pinned-region bookkeeping
+    // ------------------------------------------------------------------
+    function updateFades() {
+        const body = $('dialog-body');
+        const top = body.scrollTop > 1;
+        const bottom = body.scrollTop + body.clientHeight < body.scrollHeight - 1;
+        $('fade-top').classList.toggle('show', top);
+        $('fade-bottom').classList.toggle('show', bottom);
+    }
+    $('dialog-body').addEventListener('scroll', updateFades, { passive: true });
+    window.addEventListener('resize', updateFades);
+
+    // ------------------------------------------------------------------
+    // Adaptive picker — the same contract as dicto's OptionPicker
+    // (dicto/gpui/src/components/option_picker.rs):
+    //   items.length <= CHIPS_UP_TO  -> wrapped chip row (flex-wrap, no scroll)
+    //   items.length >  CHIPS_UP_TO  -> a 28px trigger in the row that opens an
+    //                                   overlay popover (search box, rows, wheel
+    //                                   scroll with a visible scrollbar, keyboard
+    //                                   cursor, closes on outside click)
+    // The popover is position:fixed and anchored to the trigger's rect, so it
+    // overlays the dialog and never changes its height.
+    // ------------------------------------------------------------------
+    function pickerHtml(o) {
+        // o: { key, items:[{id,label,html,disabled}], selected, query, open, chipsUpTo }
+        if (o.items.length <= o.chipsUpTo) {
+            return `<div class="picker-chips" data-picker="${o.key}">` + o.items.map(it =>
+                `<button type="button" class="pchip${it.id === o.selected ? ' selected' : ''}" data-id="${it.id}"${it.disabled ? ' disabled title="This exit is offline"' : ''}>${it.html}</button>`).join('') + `</div>`;
+        }
+        const cur = o.items.find(it => it.id === o.selected) || o.items[0];
+        return `<div class="picker-w" data-picker="${o.key}">` +
+            `<button type="button" class="picker-trigger${o.open ? ' open' : ''}" id="${o.key}-trigger" data-picker="${o.key}" title="Choose from ${o.items.length} options">` +
+            `<span class="val">${o.triggerLabel || ''}${cur ? cur.html : ''}</span><span class="caret">${o.open ? '▴' : '▾'}</span></button>` +
+            `</div>`;
+    }
+
+    function popoverHtml(o) {
+        // o: { key, items, selected, query, cursor }
+        const q = (o.query || '').trim().toLowerCase();
+        const items = q ? o.items.filter(it => it.label.toLowerCase().includes(q) || it.id.toLowerCase().includes(q)) : o.items;
+        const rows = items.length ? items.map((it, ix) => {
+            const cur = ix === o.cursor;
+            return `<div class="picker-row${cur ? ' cursor' : ''}${it.id === o.selected ? ' selected' : ''}${it.disabled ? ' disabled' : ''}" data-id="${it.id}"${it.disabled ? '' : ` data-pick="${it.id}"`}>${it.html}</div>`;
+        }).join('') : `<div class="picker-empty">No matches</div>`;
+        return `<div class="picker-pop" data-picker="${o.key}" id="${o.key}-pop">` +
+            `<div class="search"><input type="text" id="${o.key}-search" placeholder="Search…" value="${(o.query || '').replace(/"/g, '&quot;')}" autocomplete="off" spellcheck="false"/></div>` +
+            `<div class="list" id="${o.key}-list">${rows}</div></div>`;
+    }
+
+    // Render the visible popover for a picker and place it under its trigger.
+    function placePopover(key, o) {
+        document.querySelectorAll('.picker-pop').forEach(p => { if (p.dataset.picker !== key) p.remove(); });
+        if (!o.open) { document.querySelectorAll(`.picker-pop[data-picker="${key}"]`).forEach(p => p.remove()); return; }
+        const trig = document.querySelector(`[data-picker="${key}"].picker-trigger`);
+        if (!trig) return;
+        let pop = document.querySelector(`.picker-pop[data-picker="${key}"]`);
+        if (!pop) { document.body.insertAdjacentHTML('beforeend', popoverHtml(o)); pop = document.querySelector(`.picker-pop[data-picker="${key}"]`); }
+        else { pop.outerHTML = popoverHtml(o); pop = document.querySelector(`.picker-pop[data-picker="${key}"]`); }
+        const r = trig.getBoundingClientRect();
+        const w = 300;
+        let left = Math.min(r.left, window.innerWidth - w - 8);
+        left = Math.max(8, left);
+        const below = window.innerHeight - r.bottom - 8;
+        const popH = Math.min(pop.offsetHeight || 200, 360);
+        let top = r.bottom + 6;
+        if (below < popH && r.top > below) top = Math.max(8, r.top - popH - 6);
+        pop.style.left = left + 'px';
+        pop.style.top = top + 'px';
+        // scroll the cursor row into view
+        const cur = pop.querySelector('.picker-row.cursor');
+        if (cur) {
+            const list = pop.querySelector('.list');
+            if (cur.offsetTop < list.scrollTop) list.scrollTop = cur.offsetTop;
+            else if (cur.offsetTop + cur.offsetHeight > list.scrollTop + list.clientHeight) list.scrollTop = cur.offsetTop + cur.offsetHeight - list.clientHeight;
+        }
+        const input = pop.querySelector('input');
+        if (input && o.focus) { input.focus(); input.setSelectionRange(input.value.length, input.value.length); }
+    }
+
+    // ------------------------------------------------------------------
+    // Rendering
+    // ------------------------------------------------------------------
+    function setScenario(key) {
+        scenarioKey = key;
+        processScope = 'specific';
+        domainScope = 'exact';
+        setSel = null;
+        duration = 'session';
+        exitChoice = 'auto';
+        octetBoundary = { ip: 4, unk: 4 };
+        exitOpen.exit = false; exitOpen.set = false; exitQuery.exit = ''; exitQuery.set = '';
+
+        document.querySelectorAll('#scenario-bar [data-s]').forEach(b => b.classList.toggle('active', b.dataset.s === key));
+
+        const s = scenario();
+        $('dialog').classList.toggle('preview-short', !!s.previewShort);
+
+        $('process-name-display').textContent = s.process || '(unknown)';
+        $('process-name-display').classList.toggle('muted', !s.process);
+        $('process-name-display').classList.toggle('italic', !s.process);
+        const ic = $('process-icon');
+        ic.textContent = s.processIcon; ic.style.color = s.processColor;
+
+        const dd = $('dest-display');
+        if (s.dest) {
+            dd.textContent = s.dest;
+            dd.className = 'data primary truncate'; dd.style.textDecoration = 'none';
+        } else {
+            dd.textContent = '(unknown)';
+            dd.className = 'data muted italic truncate'; dd.style.textDecoration = 'none';
+        }
+        $('ip-display').textContent = s.ip;
+        $('proto-display').textContent = s.proto;
+        $('proc-specific-label').textContent = s.process || 'unknown';
+
+        const domainView = s.kind === 'domain';
+        const ipView = s.kind === 'ip';
+        const unknownView = s.kind === 'unknown';
+        $('dest-scope-domain').classList.toggle('hidden', !domainView);
+        $('dest-scope-domain').style.display = domainView ? 'flex' : 'none';
+        $('dest-scope-ip').classList.toggle('hidden', !ipView);
+        $('dest-scope-ip').style.display = ipView ? 'flex' : 'none';
+        $('dest-scope-unknown').classList.toggle('hidden', !unknownView);
+        $('dest-scope-unknown').style.display = unknownView ? 'flex' : 'none';
+        $('unknown-warning').classList.toggle('hidden', !unknownView);
+        $('unknown-warning').style.display = unknownView ? 'flex' : 'none';
+
+        if (domainView) {
+            const apex = s.dest.split('.').length >= 3 ? s.dest.split('.').slice(1).join('.') : s.dest;
+            $('dom-exact').textContent = s.dest;
+            $('dom-wildcard').textContent = '*.' + apex;
+        }
+
+        renderAll();
+        // Preset choices for the long preview
+        setSel = null;
+        if (s.preset) {
+            if (s.preset.exit) { exitChoice = s.preset.exit; }
+            if (s.preset.set) { setSel = s.preset.set; }
+            if (s.preset.openExit) { exitOpen.exit = true; }
+        }
+        renderAll();
+        const body = $('dialog-body');
+        body.scrollTop = 0;
+        const trigger = document.querySelector('#exit-trigger');
+        if (trigger) trigger.scrollIntoView({ block: 'center' });
+        if (s.preset && s.preset.scroll === 'half') {
+            body.scrollTop = Math.round((body.scrollHeight - body.clientHeight) / 2);
+        }
+        updateFades();
+        placePopover('exit', exitPopoverOpts(true));
+    }
+
+    // Whole-set picker: only loaded sets the flow actually belongs to are offered.
+    // Same adaptive rule as the Exit picker.
+    function setPickerItems() {
+        return flowSets(scenario()).map(set => ({
+            id: set.name, label: `${set.name} ${set.type} ${entryText(set)}`,
+            html: `<span class="tag">${set.type.toUpperCase()}</span><span>${set.name} · ${entryText(set)}</span>`,
+            title: `Match the whole ${set.name} set (${entryText(set)})`,
+        }));
+    }
+
+    function setPickerHtml(kind) {
+        const items = setPickerItems();
+        if (!items.length) return '';
+        const o = { key: 'set', items, selected: setSel || '', query: exitQuery.set, open: exitOpen.set, chipsUpTo: SET_CHIPS_UP_TO };
+        const inner = pickerHtml(o);
+        const curItem = items.find(it => it.id === setSel);
+        if (items.length > SET_CHIPS_UP_TO) {
+            // dropdown mode: trigger shows "Whole set: <current>" or "Choose a whole set…"
+            const triggerLabel = curItem ? 'Whole set: ' : 'Choose a whole set…  ';
+            return `<span class="kicker">or whole set</span>` + inner;
+        }
+        return `<span class="kicker">or whole set</span>` + inner;
+    }
+
+    function setExit(id) {
+        exitChoice = id;
+        exitOpen.exit = false;
+        exitQuery.exit = '';
+        renderAll();
+    }
+
+    function toggleSet(name) {
+        setSel = setSel === name ? null : name;
+        exitOpen.set = false;
+        exitQuery.set = '';
+        renderAll();
+    }
+
+    function setProcessScope(scope) {
+        if (scenarioKey === 'unknown' && scope === 'all') return; // cannot claim a process that is not proven
+        processScope = scope;
+        $('proc-specific').classList.toggle('active', scope === 'specific');
+        $('proc-all').classList.toggle('active', scope === 'all');
+        renderAll();
+    }
+
+    function setDomainScope(scope) {
+        if (processScope === 'all' && scope === 'any') return; // too broad
+        domainScope = scope;
+        setSel = null;
+        ['exact', 'wildcard', 'any'].forEach(v => $('dom-' + v).classList.toggle('active', v === scope));
+        renderAll();
+    }
+
+    function setDuration(d) {
+        duration = d;
+        $('dur-session').classList.toggle('active', d === 'session');
+        $('dur-perm').classList.toggle('active', d === 'permanent');
+        renderAll();
+    }
+
+    function clickOctet(n, which) {
+        const cur = octetBoundary[which];
+        octetBoundary[which] = (n <= cur && n > 1) ? n - 1 : n;
+        setSel = null;
+        renderOctets(which);
+        renderAll();
+    }
+
+    function renderOctets(which) {
+        const active = octetBoundary[which];
+        for (let i = 1; i <= 4; i++) {
+            const el = $(which + '-oct-' + i);
+            if (!el) continue;
+            const on = i <= active;
+            el.classList.toggle('masked', !on);
+            el.textContent = on ? OCTETS[which][i - 1] : '0';
+        }
+        const badge = $(which === 'ip' ? 'ip-cidr-badge' : 'unk-cidr-badge');
+        if (badge) badge.textContent = '/' + (active * 8);
+    }
+
+    function cidrText(which) {
+        const n = octetBoundary[which];
+        if (n === 4) return OCTETS[which].join('.');
+        const octs = OCTETS[which].map((o, i) => i < n ? o : '0');
+        return octs.join('.') + '/' + (n * 8);
+    }
+
+    // The destination string the rule will pin, from the current toggles.
+    function destLabel() {
+        const s = scenario();
+        if (setSel) return setSel;
+        if (s.kind === 'domain') {
+            if (domainScope === 'exact') return s.dest;
+            if (domainScope === 'wildcard') return $('dom-wildcard').textContent;
+            return 'any destination';
+        }
+        return cidrText(s.kind === 'ip' ? 'ip' : 'unk');
+    }
+
+    function processLabel() {
+        const s = scenario();
+        return processScope === 'all' ? 'any app' : (s.process || 'unknown');
+    }
+
+    function tooBroad() {
+        return processScope === 'all' && !setSel && scenario().kind === 'domain' && domainScope === 'any';
+    }
+
+    // "firefox → geoip:ir (whole set, 1,748 networks)" vs plain "firefox → accounts.google.com"
+    function ruleScopeHtml() {
+        const proc = `<b class="data sm">${processLabel()}</b>`;
+        if (setSel) {
+            const set = SETS[setSel];
+            return `${proc} → <b class="data sm">${setSel}</b> <span class="muted">(whole set, ${entryText(set)})</span>`;
+        }
+        return `${proc} → <b class="data sm">${destLabel()}</b>`;
+    }
+
+    function exitItems() {
+        const list = [{ id: 'auto', label: AUTO_EXIT.label, html: AUTO_EXIT.label, disabled: false }];
+        exitsFor(scenario()).forEach(e => list.push({
+            id: e.id, label: e.label, disabled: !e.up,
+            html: `<span class="dot" style="background:${e.color};"></span><span>${e.label}</span>`,
+        }));
+        return list;
+    }
+    function exitPopoverOpts(focus) {
+        const items = exitItems();
+        const q = (exitQuery.exit || '').trim().toLowerCase();
+        const filtered = q ? items.filter(it => it.label.toLowerCase().includes(q)) : items;
+        let cursor = filtered.findIndex(it => it.id === exitChoice);
+        if (cursor < 0) cursor = 0;
+        return { key: 'exit', items, selected: exitChoice, query: exitQuery.exit, cursor, open: exitOpen.exit, focus };
+    }
+    function setPopoverOpts(focus) {
+        const items = setPickerItems();
+        const q = (exitQuery.set || '').trim().toLowerCase();
+        const filtered = q ? items.filter(it => it.label.toLowerCase().includes(q)) : items;
+        let cursor = filtered.findIndex(it => it.id === setSel);
+        if (cursor < 0) cursor = 0;
+        return { key: 'set', items, selected: setSel || '', query: exitQuery.set, cursor, open: exitOpen.set, focus };
+    }
+
+    function renderAll() {
+        const s = scenario();
+        const exits = exitsFor(s);
+
+        // --- Prediction: Access ---
+        const accEl = $('pred-access');
+        if (s.access) {
+            const cls = ACTION_CLASS[s.access.action];
+            accEl.innerHTML = `Access: rule <span class="id">${s.access.id}</span> (${s.access.desc}) → <b class="${cls}">${s.access.action}</b>`;
+        } else {
+            accEl.innerHTML = `Access: no rule → <b class="${ACTION_CLASS[DEFAULT_ACCESS]}">${DEFAULT_ACCESS}</b> (default)`;
+        }
+
+        // --- Prediction: Exit (follows the Exit picker) ---
+        const exitEl = $('pred-exit');
+        if (exitChoice === 'auto') {
+            const eg = exitById(s.routing.exit);
+            const reason = s.routing.ruleId
+                ? `routing rule <span class="id">${s.routing.ruleId}</span>${s.routing.desc ? ` · ${s.routing.desc}` : ''}`
+                : 'default exit';
+            exitEl.innerHTML = `If allowed: exit via <b><span class="dot" style="display:inline-block;vertical-align:middle;margin-right:4px;background:${eg.color};"></span>${eg.label}</b> (${reason})`;
+        } else {
+            const eg = exitById(exitChoice);
+            exitEl.innerHTML = `If allowed: exit via <b><span class="dot" style="display:inline-block;vertical-align:middle;margin-right:4px;background:${eg.color};"></span>${eg.label}</b> (pinned for this connection)`;
+        }
+
+        // --- Prediction: sets this flow belongs to (loaded sets only), one line ---
+        const sets = flowSets(s);
+        $('pred-sets-row').classList.toggle('hidden', !sets.length);
+        $('pred-sets-row').style.display = sets.length ? 'flex' : 'none';
+        const setsEl = $('pred-sets');
+        setsEl.innerHTML = `<span class="muted">In set:</span> ` + sets.map((set, i) =>
+            `<span class="settag">${set.type.toUpperCase()}</span><b class="data sm">${set.name}</b><span class="muted"> · ${entryText(set)}</span>` +
+            (i < sets.length - 1 ? `<span class="inset-sep">·</span>` : '')).join('');
+        setsEl.title = sets.length
+            ? 'In set: ' + sets.map(set => `${set.name} (${set.type}, ${entryText(set)})`).join('; ')
+            : '';
+
+        // --- Prediction note (e.g. missing set) ---
+        $('pred-note').classList.toggle('hidden', !s.note);
+        $('pred-note').style.display = s.note ? 'flex' : 'none';
+        if (s.note) $('pred-note-text').innerHTML = s.note;
+
+        // --- Exit hint: info icon next to the Exit label (title = tooltip) ---
+        $('exit-info').title = exitChoice === 'auto'
+            ? 'Automatic uses the first routing rule that matches this connection, or the default exit. No routing rule is added.'
+            : `Pinning ${exitById(exitChoice).label} adds a routing rule for this connection above your general rules, so it always uses it.`;
+
+        // --- Exit picker ---
+        const exitItemsList = exitItems();
+        const exitHost = $('exit-picker');
+        const namedExits = exitItemsList.length - 1;
+        if (namedExits <= EXIT_NAMED_CHIPS_UP_TO) {
+            exitHost.innerHTML = pickerHtml({ key: 'exit', items: exitItemsList, selected: exitChoice, query: '', open: false, chipsUpTo: 99 });
+        } else {
+            const cur = exitById(exitChoice);
+            const dot = cur.color ? `<span class="dot" style="background:${cur.color};"></span>` : '';
+            exitHost.innerHTML = pickerHtml({ key: 'exit', items: exitItemsList, selected: exitChoice, query: exitQuery.exit, open: exitOpen.exit, chipsUpTo: 0 });
+            // paint the selected exit's dot + label inside the trigger
+            const val = exitHost.querySelector('.val');
+            val.innerHTML = `Exit: ${dot}<span>${cur.label}</span>`;
+        }
+
+        // --- Whole-set pickers (domain / ip / unknown) ---
+        ['dom-set-picker', 'ip-set-picker', 'unk-set-picker'].forEach((id, ix) => {
+            const host = $(id);
+            const kind = ['domain', 'ip', 'unknown'][ix];
+            const html = kind === s.kind ? setPickerHtml(kind) : '';
+            host.innerHTML = html;
+            host.classList.toggle('hidden', !html);
+            host.style.display = html ? 'flex' : 'none';
+        });
+
+        // --- Whole-set warning (Allow is broad; Deny is the same range blocked) ---
+        const setWarn = $('set-warning');
+        if (setSel) {
+            const set = SETS[setSel];
+            const every = `every connection to any of ${entryText(set)} in ${setSel}`;
+            setWarn.classList.remove('hidden');
+            setWarn.style.display = 'flex';
+            setWarn.innerHTML = `<span class="msym sm amber">warning</span><div class="grow">` +
+                `<div><b class="amber">Allow</b> allows ${every} — not only <b>${s.dest || s.ip}</b>.</div>` +
+                `<div class="muted" style="margin-top:2px;"><b>Deny</b> blocks every connection to any of those ${entryText(set)}.</div>` +
+                `</div>`;
+        } else {
+            setWarn.classList.add('hidden');
+            setWarn.style.display = 'none';
+        }
+
+        // Dim the octets while a whole set is selected (the set overrides them).
+        const octetRow = s.kind === 'ip' ? $('dest-scope-ip') : s.kind === 'unknown' ? $('dest-scope-unknown') : null;
+        if (octetRow) octetRow.style.opacity = setSel ? '.45' : '';
+        if (s.kind === 'unknown') $('unk-dest-required').classList.toggle('hidden', !!setSel);
+        if (s.kind === 'domain') {
+            ['exact', 'wildcard', 'any'].forEach(v => $('dom-' + v).classList.toggle('active', !setSel && v === domainScope));
+        }
+
+        // --- Summary kept in the pinned footer ---
+        const scope = ruleScopeHtml();
+        const dur = duration === 'permanent' ? 'permanently' : 'this session';
+        if (tooBroad()) {
+            $('summary-main').innerHTML = `<span class="error">Too broad: pick an app or a destination.</span>`;
+            $('summary-sub').textContent = 'A rule for all apps and any destination would match everything.';
+        } else if (exitChoice === 'auto') {
+            $('summary-main').innerHTML = `Allow adds: Allow ${scope} (${dur}). Exit follows your routing rules.`;
+            $('summary-sub').innerHTML = setSel
+                ? `Deny adds: Deny ${scope}. No exit involved.`
+                : 'Deny adds the same scope with action Deny — no exit involved.';
+        } else {
+            const eg = exitById(exitChoice);
+            $('summary-main').innerHTML = `Allow adds two rules: Allow ${scope} (${dur}) and Routing ${scope} → <b style="color:var(--text);"><span class="dot" style="display:inline-block;vertical-align:middle;margin-right:4px;background:${eg.color};"></span>${eg.label}</b> above the general rules.`;
+            $('summary-sub').innerHTML = setSel
+                ? `Deny adds only: Deny ${scope}.`
+                : 'Deny ignores the exit choice and adds only the Deny rule.';
+        }
+
+        const disabled = tooBroad();
+        $('allow-btn').disabled = disabled;
+        $('deny-btn').disabled = disabled;
+
+        // keep any open popover anchored after layout changes
+        if (exitOpen.exit) placePopover('exit', exitPopoverOpts(false));
+        if (exitOpen.set) placePopover('set', setPopoverOpts(false));
+        requestAnimationFrame(updateFades);
+    }
+
+    // ------------------------------------------------------------------
+    // Picker interactions (chips click, dropdown trigger, popover rows,
+    // search, keyboard). Mirrors dicto OptionPicker behaviour.
+    // ------------------------------------------------------------------
+    function openPicker(key, open) {
+        if (key === 'exit') { exitOpen.exit = open; exitQuery.exit = ''; }
+        else { exitOpen.set = open; exitQuery.set = ''; }
+        renderAll();
+        if (open) {
+            const opts = key === 'exit' ? exitPopoverOpts(true) : setPopoverOpts(true);
+            placePopover(key, opts);
+        } else {
+            document.querySelectorAll(`.picker-pop[data-picker="${key}"]`).forEach(p => p.remove());
+        }
+    }
+    function pick(key, id) {
+        if (key === 'exit') { setExit(id); document.querySelectorAll('.picker-pop').forEach(p => p.remove()); }
+        else { toggleSet(id); document.querySelectorAll('.picker-pop').forEach(p => p.remove()); }
+    }
+    function moveCursor(key, delta) {
+        const o = key === 'exit' ? exitPopoverOpts(false) : setPopoverOpts(false);
+        const q = (o.query || '').trim().toLowerCase();
+        const items = q ? o.items.filter(it => it.label.toLowerCase().includes(q)) : o.items;
+        if (!items.length) return;
+        const cur = Math.max(0, Math.min(items.length - 1, o.cursor + delta));
+        const el = document.querySelector(`#${key}-pop .picker-row`);
+        // recalc target by index
+        const rows = document.querySelectorAll(`#${key}-pop .picker-row`);
+        if (!rows.length) return;
+        const target = Math.max(0, Math.min(rows.length - 1, (o.cursor + delta + rows.length) % rows.length));
+        rows.forEach((r, i) => r.classList.toggle('cursor', i === target));
+        moveCursor._idx = moveCursor._idx || {};
+        moveCursor._idx[key] = target;
+    }
+    function confirmCursor(key) {
+        const rows = document.querySelectorAll(`#${key}-pop .picker-row.cursor`);
+        const row = rows[0];
+        if (!row || row.classList.contains('disabled')) return;
+        pick(key, row.dataset.id);
+    }
+
+    // click handling (chips, triggers, popover rows, outside click)
+    document.addEventListener('click', e => {
+        const chip = e.target.closest('.pchip');
+        if (chip) {
+            if (chip.disabled) return;
+            const key = chip.closest('[data-picker]').dataset.picker;
+            if (chip.dataset.id === (key === 'exit' ? exitChoice : setSel)) {
+                if (key === 'set') toggleSet(chip.dataset.id); // clicking the selected set chip returns to single destination
+                return;
+            }
+            return pick(key, chip.dataset.id);
+        }
+        const trig = e.target.closest('.picker-trigger');
+        if (trig) {
+            const key = trig.dataset.picker;
+            const open = key === 'exit' ? exitOpen.exit : exitOpen.set;
+            openPicker(key, !open);
+            return;
+        }
+        const row = e.target.closest('.picker-row');
+        if (row) {
+            const key = row.closest('.picker-pop').dataset.picker;
+            if (row.classList.contains('disabled')) return;
+            pick(key, row.dataset.id);
+            return;
+        }
+        // outside click closes any open popover
+        if (!e.target.closest('.picker-pop') && (exitOpen.exit || exitOpen.set)) {
+            exitOpen.exit = false; exitOpen.set = false;
+            document.querySelectorAll('.picker-pop').forEach(p => p.remove());
+            renderAll();
+        }
+    });
+
+    // search + keyboard inside open popovers
+    document.addEventListener('input', e => {
+        if (e.target.id === 'exit-search' || e.target.id === 'set-search') {
+            const key = e.target.id === 'exit-search' ? 'exit' : 'set';
+            if (key === 'exit') exitQuery.exit = e.target.value; else exitQuery.set = e.target.value;
+            const o = key === 'exit' ? exitPopoverOpts(true) : setPopoverOpts(true);
+            placePopover(key, o);
+        }
+    });
+    document.addEventListener('keydown', e => {
+        const openKey = exitOpen.exit ? 'exit' : (exitOpen.set ? 'set' : null);
+        if (!openKey) return;
+        if (e.key === 'ArrowDown') { e.preventDefault(); moveCursor(openKey, 1); }
+        else if (e.key === 'ArrowUp') { e.preventDefault(); moveCursor(openKey, -1); }
+        else if (e.key === 'Enter') { e.preventDefault(); confirmCursor(openKey); }
+        else if (e.key === 'Escape') { e.preventDefault(); openPicker(openKey, false); }
+    });
+
+    // Init — optional deep link: #set, #missing, #ip, #unknown, #long, #long=exit (opens the Exit dropdown),
+    // or #<scenario>=<set> to preselect a set chip.
+    (function init() {
+        const [key, arg] = (location.hash || '').replace('#', '').split('=');
+        setScenario(SCENARIOS[key] ? key : 'domain');
+        if (arg && flowSets(scenario()).some(x => x.name === arg)) toggleSet(arg);
+        if (arg === 'exit' && exitItems().length - 1 > EXIT_NAMED_CHIPS_UP_TO) { exitOpen.exit = true; renderAll(); placePopover('exit', exitPopoverOpts(true)); }
+        updateFades();
+    })();
+</script>
+</body>
+</html>
