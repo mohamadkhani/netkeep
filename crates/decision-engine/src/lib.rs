@@ -273,6 +273,7 @@ impl DecisionEngine {
             deadline_at_secs: now_secs + self.timeout_for_protocol(flow.protocol),
             flow,
             created_at_secs: now_secs,
+            matched_sets: Vec::new(),
         };
         self.pending_by_flow.insert(key, id.clone());
         self.pending.insert(id, decision.clone());
@@ -314,6 +315,27 @@ impl DecisionEngine {
     ///
     /// The pending sweep needs the answered flow's process identity to scope
     /// which other pendings may inherit the answer.
+    /// Attach the display-only set matches to a live pending decision.
+    /// Returns `true` when the pending exists. Never affects resolution.
+    pub fn set_pending_matched_sets(
+        &mut self,
+        pending_id: &str,
+        sets: Vec<core_types::SetMatch>,
+    ) -> bool {
+        match self.pending.get_mut(pending_id) {
+            Some(d) => {
+                d.matched_sets = sets;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Look up a live pending's flow (for the read-only `PendingSets` query).
+    pub fn pending_decision(&self, pending_id: &str) -> Option<&PendingDecision> {
+        self.pending.get(pending_id)
+    }
+
     pub fn pending_flow(&self, pending_id: &str) -> Option<&FlowContext> {
         self.pending.get(pending_id).map(|d| &d.flow)
     }

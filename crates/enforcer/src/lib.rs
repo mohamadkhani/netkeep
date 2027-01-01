@@ -71,6 +71,11 @@ pub enum FlowDecision {
     /// No application payload flows before a real verdict: the ClientHello
     /// itself is the first gated packet.
     DeferSni,
+    /// An Access rule matched on a rule set that is missing or corrupt. The
+    /// verdict is a drop (fail closed), counted under its own reason
+    /// (`rule_set_unavailable`) so an operator can tell it apart from a
+    /// plain deny; the daemon raises a `RuleSetUnavailable` alert.
+    RuleSetUnavailable,
 }
 
 /// Registers a classified flow and returns an immediate or pending decision.
@@ -138,11 +143,13 @@ where
             // Deferred-SNI handshake: no payload may flow until the ClientHello
             // is classified, but the bare connection setup passes.
             FlowDecision::DeferSni => EnforcementVerdict::Allow,
-            // Route with no resolved target, Deny, Ask, or pending → drop (fail-close).
+            // Route with no resolved target, Deny, Ask, pending, or an
+            // unavailable rule set → drop (fail-close).
             FlowDecision::Immediate(RuleAction::Route, None)
             | FlowDecision::Immediate(RuleAction::Deny, _)
             | FlowDecision::Immediate(RuleAction::Ask, _)
-            | FlowDecision::Pending { .. } => EnforcementVerdict::Deny,
+            | FlowDecision::Pending { .. }
+            | FlowDecision::RuleSetUnavailable => EnforcementVerdict::Deny,
         };
 
         let _ = self.sink.apply(AppliedVerdict {
