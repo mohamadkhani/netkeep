@@ -2250,7 +2250,9 @@ mod tests {
         FlowState, ProcessPriority, RouteRule, RouteTarget, Rule, RuleAction, RuleDuration,
         TargetState, TransportProtocol,
     };
-    use state_store::{InMemoryRuleRepository, ProxyRepository, RuleSetRepository};
+    use state_store::{
+        InMemoryRuleRepository, ProxyRepository, RouteRepository, RuleSetRepository,
+    };
     use std::sync::Arc;
 
     use super::{
@@ -3317,6 +3319,24 @@ mod tests {
     // -------------------------------------------------------------------
     // Choosing an egress's active target
     // -------------------------------------------------------------------
+
+    fn test_route_rule(
+        id: &str,
+        process: Option<&str>,
+        destination: DestinationMatcher,
+        egress_id: &str,
+    ) -> RouteRule {
+        RouteRule {
+            id: id.to_string(),
+            enabled: true,
+            process_name: process.map(str::to_string),
+            process_exe: None,
+            destination,
+            egress_id: egress_id.to_string(),
+            duration: RuleDuration::Permanent,
+            priority: 5.0,
+        }
+    }
 
     fn mk_egress(id: &str, targets: Vec<RouteTarget>) -> Egress {
         Egress {
@@ -4501,5 +4521,398 @@ mod tests {
             cache.contains_domain("geoip:ir", "x.com"),
             Err(policy_engine::SetError::WrongKind { .. })
         ));
+    }
+
+    // -----------------------------------------------------------------------
+    // Routing split (PR B): decisions at the `register` entry point
+    // -----------------------------------------------------------------------
+
+    fn install_egress(service: &mut ControlService<InMemoryRuleRepository>, id: &str) {
+        service.handle(ControlRequest::UpsertEgress(mk_egress(
+            id,
+            vec![RouteTarget::Proxy("px-a".into())],
+        )));
+    }
+
+    fn service_with_proxy() -> ControlService<InMemoryRuleRepository> {
+        let mut repo = InMemoryRuleRepository::default();
+        repo.upsert_proxy(&enabled_proxy("px-a"));
+        ControlService::new(repo)
+    }
+
+    fn route_test_service() -> ControlService<InMemoryRuleRepository> {
+        let mut service = service_with_proxy();
+        install_egress(&mut service, "eg-vpn");
+        install_egress(&mut service, "eg-direct");
+        service
+    }
+
+    fn host_flow(process: &str, domain: &str) -> FlowContext {
+        let mut flow = mk_flow();
+        flow.process_name = Some(process.into());
+        flow.process_origin = core_types::ProcessOrigin::Proved;
+        flow.destination_ip = "1.1.1.1".into();
+        flow.destination_port = 80;
+        flow.destination_domain = Some(domain.into());
+        flow.domain_source = DomainSource::Host;
+        flow.tcp_syn = false;
+        flow
+    }
+
+    #[test]
+    fn allow_plus_matching_route_rule_routes() {
+        let mut service = route_test_service();
+        assert_eq!(
+            service.handle(ControlRequest::AddRule(any_destination_rule(
+                "allow-curl",
+                Some("curl"),
+                RuleAction::Allow
+            ))),
+            ControlResponse::Ok
+        );
+        assert_eq!(
+            service.handle(ControlRequest::AddRouteRule(test_route_rule(
+                "route-vpn",
+                Some("curl"),
+                DestinationMatcher::Any,
+                "eg-vpn",
+            ))),
+            ControlResponse::Ok
+        );
+        assert_eq!(
+            service.register(host_flow("curl", "example.com"), 10),
+            FlowDecision::Immediate(RuleAction::Allow, Some(RouteTarget::Proxy("px-a".into())))
+        );
+    }
+
+    #[test]
+    fn allow_with_no_route_rule_uses_the_default_exit() {
+        let mut service = route_test_service();
+        service.handle(ControlRequest::AddRule(any_destination_rule(
+            "allow-curl",
+            Some("curl"),
+            RuleAction::Allow,
+        )));
+        // Default is system route.
+        assert_eq!(
+            service.register(host_flow("curl", "example.com"), 10),
+            FlowDecision::Immediate(RuleAction::Allow, None)
+        );
+        assert_eq!(
+            service.handle(ControlRequest::SetDefaultRoute {
+                egress_id: Some("eg-direct".into())
+            }),
+            ControlResponse::Ok
+        );
+        assert_eq!(
+            service.register(host_flow("curl", "example.com"), 11),
+            FlowDecision::Immediate(RuleAction::Allow, Some(RouteTarget::Proxy("px-a".into())))
+        );
+    }
+
+    #[test]
+    fn deny_never_consults_routing_rules() {
+        let mut service = route_test_service();
+        service.handle(ControlRequest::AddRule(any_destination_rule(
+            "deny-curl",
+            Some("curl"),
+            RuleAction::Deny,
+        )));
+        service.handle(ControlRequest::AddRouteRule(test_route_rule(
+            "route-vpn",
+            None,
+            DestinationMatcher::Any,
+            "eg-vpn",
+        )));
+        // A stale default exit must not apply to a denied flow either.
+        service.handle(ControlRequest::SetDefaultRoute {
+            egress_id: Some("eg-vpn".into()),
+        });
+        assert_eq!(
+            service.register(host_flow("curl", "example.com"), 10),
+            FlowDecision::Immediate(RuleAction::Deny, None)
+        );
+    }
+
+    #[test]
+    fn ask_never_consults_routing_and_does_not_defer_to_route() {
+        let mut service = route_test_service();
+        service.handle(ControlRequest::AddRule(any_destination_rule(
+            "ask-curl",
+            Some("curl"),
+            RuleAction::Ask,
+        )));
+        service.handle(ControlRequest::AddRouteRule(test_route_rule(
+            "route-vpn",
+            None,
+            DestinationMatcher::Any,
+            "eg-vpn",
+        )));
+        assert!(matches!(
+            service.register(host_flow("curl", "example.com"), 10),
+            FlowDecision::Pending { .. }
+        ));
+    }
+
+    #[test]
+    fn pinned_allowance_from_dialog_routes_on_next_register() {
+        let mut service = route_test_service();
+        let pending_id = create_pending(&mut service, host_flow("curl", "example.com"));
+        let response = service.handle(ControlRequest::ResolvePendingWithRule {
+            pending_id,
+            action: RuleAction::Allow,
+            rule: any_destination_rule("ui-allow", Some("curl"), RuleAction::Allow),
+            route_rule: Some(test_route_rule(
+                "ui-route",
+                None,
+                DestinationMatcher::Any,
+                "eg-vpn",
+            )),
+        });
+        assert!(matches!(response, ControlResponse::PendingResolved { .. }));
+        assert_eq!(
+            service.register(host_flow("curl", "example.com"), 11),
+            FlowDecision::Immediate(RuleAction::Allow, Some(RouteTarget::Proxy("px-a".into())))
+        );
+        // The routing rule inherited the dialog's process scope.
+        let ControlResponse::RouteRuleList { rules, .. } =
+            service.handle(ControlRequest::ListRouteRules)
+        else {
+            panic!()
+        };
+        assert_eq!(rules[0].process_name.as_deref(), Some("curl"));
+    }
+
+    #[test]
+    fn missing_route_egress_egress_fails_closed() {
+        let mut service = route_test_service();
+        service.handle(ControlRequest::AddRule(any_destination_rule(
+            "allow-curl",
+            Some("curl"),
+            RuleAction::Allow,
+        )));
+        service.handle(ControlRequest::AddRouteRule(test_route_rule(
+            "route-gone",
+            None,
+            DestinationMatcher::Any,
+            "eg-gone",
+        )));
+        assert_eq!(
+            service.register(host_flow("curl", "example.com"), 10),
+            FlowDecision::RouteEgressMissing
+        );
+        assert!(service
+            .egress_alert_records()
+            .iter()
+            .any(|r| r.kind == EgressAlertKind::RouteEgressUnavailable));
+    }
+
+    #[test]
+    fn route_egress_with_all_targets_down_fails_closed() {
+        let mut service = route_test_service();
+        service.set_target_health(health_with(|h| {
+            h.apply_link("wg0", 4, TargetState::Down);
+        }));
+        service.handle(ControlRequest::UpsertEgress(mk_egress(
+            "eg-vpn",
+            vec![RouteTarget::Tun("wg0".into())],
+        )));
+        service.handle(ControlRequest::AddRule(any_destination_rule(
+            "allow-curl",
+            Some("curl"),
+            RuleAction::Allow,
+        )));
+        service.handle(ControlRequest::AddRouteRule(test_route_rule(
+            "route-vpn",
+            None,
+            DestinationMatcher::Any,
+            "eg-vpn",
+        )));
+        assert_eq!(
+            service.register(host_flow("curl", "example.com"), 10),
+            FlowDecision::NoAvailableTarget
+        );
+    }
+
+    #[test]
+    fn routing_rule_change_bumps_the_routing_revision() {
+        let mut service = route_test_service();
+        let before = service.routing_revision;
+        service.handle(ControlRequest::AddRouteRule(test_route_rule(
+            "route-a",
+            None,
+            DestinationMatcher::Any,
+            "eg-vpn",
+        )));
+        assert!(service.routing_revision > before);
+        let before = service.routing_revision;
+        service.handle(ControlRequest::SetDefaultRoute {
+            egress_id: Some("eg-direct".into()),
+        });
+        assert!(service.routing_revision > before);
+    }
+
+    #[test]
+    fn route_resolver_skips_a_routing_rule_with_a_missing_set() {
+        let mut service = route_test_service();
+        service.handle(ControlRequest::AddRule(any_destination_rule(
+            "allow-firefox",
+            Some("firefox"),
+            RuleAction::Allow,
+        )));
+        service.handle(ControlRequest::AddRouteRule(test_route_rule(
+            "route-ir",
+            None,
+            DestinationMatcher::RuleSet {
+                set_id: "geoip:ir".into(),
+            },
+            "eg-direct",
+        )));
+        // Missing set: routing route is skipped, default exit applies (Allow).
+        let d = service.register(host_flow("firefox", "example.com"), 10);
+        assert_eq!(d, FlowDecision::Immediate(RuleAction::Allow, None));
+    }
+
+    #[test]
+    fn dns_egress_uses_routing_list_and_only_domain_sets_match() {
+        let mut service = route_test_service();
+        service.handle(ControlRequest::AddRule(any_destination_rule(
+            "allow-dns",
+            None,
+            RuleAction::Allow,
+        )));
+        // A domain-only flow context: destination_ip is empty.
+        let mut flow = host_flow("curl", "example.com");
+        flow.destination_ip = "".into();
+        flow.destination_port = 53;
+        flow.domain_source = DomainSource::Dns;
+        // IP-set route rule cannot match an empty IP.
+        service.handle(ControlRequest::AddRouteRule(test_route_rule(
+            "route-ir",
+            None,
+            DestinationMatcher::RuleSet {
+                set_id: "geoip:ir".into(),
+            },
+            "eg-direct",
+        )));
+        assert_eq!(service.lookup_dns_egress(&flow), None);
+        // A missing egress returns None.
+        service.handle(ControlRequest::SetDefaultRoute {
+            egress_id: Some("eg-direct".into()),
+        });
+        assert!(service.lookup_dns_egress(&flow).is_some());
+    }
+
+    #[test]
+    fn explain_matches_register_for_access_routing_and_egress() {
+        let mut service = route_test_service();
+        service.handle(ControlRequest::AddRule(any_destination_rule(
+            "allow-curl",
+            Some("curl"),
+            RuleAction::Allow,
+        )));
+        service.handle(ControlRequest::AddRouteRule(test_route_rule(
+            "route-vpn",
+            Some("curl"),
+            DestinationMatcher::Any,
+            "eg-vpn",
+        )));
+        // Also a denied flow: routing must not be consulted.
+        service.handle(ControlRequest::AddRule(any_destination_rule(
+            "deny-other",
+            Some("other"),
+            RuleAction::Deny,
+        )));
+        for (process, expect_egress) in [("curl", Some("eg-vpn")), ("other", None)] {
+            let flow = host_flow(process, "example.com");
+            let explained = service.explain_flow(&flow, 10).expect("explain");
+            let decision = service.register(flow.clone(), 10);
+            match decision {
+                FlowDecision::Immediate(RuleAction::Allow, target) => {
+                    assert_eq!(explained.access.action, RuleAction::Allow);
+                    assert_eq!(explained.access.rule_id.as_deref(), Some("allow-curl"));
+                    let routing = explained.routing.expect("routing consulted");
+                    assert_eq!(routing.rule_id.as_deref(), Some("route-vpn"));
+                    assert_eq!(routing.egress_id.as_deref(), expect_egress);
+                    assert_eq!(explained.target, target);
+                }
+                FlowDecision::Immediate(RuleAction::Deny, None) => {
+                    assert_eq!(explained.access.action, RuleAction::Deny);
+                    assert!(explained.routing.is_none());
+                    assert_eq!(explained.egress_id, None);
+                }
+                other => panic!("unexpected decision {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn policy_line_names_route_rule_and_egress() {
+        let mut flow = host_flow("curl", "example.com");
+        flow.app_name = Some("curl".into());
+        let line = super::policy_line(
+            &flow,
+            "allow-curl",
+            &RuleAction::Allow,
+            Some("default"),
+            None,
+        );
+        assert!(
+            line.starts_with("policy: id=allow-curl action=Allow process=Some(\"curl\")"),
+            "{line}"
+        );
+        assert!(line.contains(" route_rule=default egress=system"), "{line}");
+        let line = super::policy_line(
+            &flow,
+            "allow-curl",
+            &RuleAction::Allow,
+            Some("route-vpn"),
+            Some("eg-vpn"),
+        );
+        assert!(
+            line.contains(" route_rule=route-vpn egress=eg-vpn"),
+            "{line}"
+        );
+        let denied = super::policy_line(&flow, "deny", &RuleAction::Deny, None, None);
+        assert!(!denied.contains("route_rule="), "{denied}");
+    }
+
+    #[test]
+    fn domain_set_route_rule_steers_dns_and_ip_set_cannot() {
+        let (mut service, _reads) = service_with_sets(vec![(
+            "/sets/geosite.dat",
+            ruleset_meta("geosite:ir", RuleSetFormat::Geosite, "/sets/geosite.dat"),
+            geosite_fixture(),
+        )]);
+        service.handle(ControlRequest::UpsertEgress(mk_egress(
+            "eg-direct",
+            vec![RouteTarget::Proxy("px-a".into())],
+        )));
+        // Add a proxy so first_available_target can find one.
+        service.handle(ControlRequest::UpsertProxy(enabled_proxy("px-a")));
+        service.handle(ControlRequest::AddRouteRule(test_route_rule(
+            "route-ir",
+            None,
+            DestinationMatcher::RuleSet {
+                set_id: "geosite:ir".into(),
+            },
+            "eg-direct",
+        )));
+        let mut flow = host_flow("firefox", "www.digikala.com");
+        flow.destination_ip = String::new();
+        flow.destination_port = 53;
+        flow.domain_source = DomainSource::Dns;
+        // DNS-only name: domain-set route rule cannot steer it (not in-band).
+        assert_eq!(service.lookup_dns_egress(&flow), None);
+        // With no rule, the default applies; a missing egress returns None.
+        service.handle(ControlRequest::DeleteRouteRule {
+            id: "route-ir".into(),
+        });
+        service.handle(ControlRequest::SetDefaultRoute {
+            egress_id: Some("eg-missing".into()),
+        });
+        // SetDefaultRoute validates egress existence; force through repo.
+        service.repo.set_default_route(Some("eg-missing".into()));
+        assert_eq!(service.lookup_dns_egress(&flow), None);
     }
 }

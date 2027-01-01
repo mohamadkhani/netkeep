@@ -748,7 +748,35 @@ pub struct ProxyConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{RouteTarget, TargetState};
+    use super::{RouteRule, RouteTarget, RuleAction, RuleDuration, TargetState};
+
+    #[test]
+    fn rule_action_wire_form_has_no_route() {
+        for (a, text) in [
+            (RuleAction::Allow, "\"Allow\""),
+            (RuleAction::Deny, "\"Deny\""),
+            (RuleAction::Ask, "\"Ask\""),
+        ] {
+            assert_eq!(serde_json::to_string(&a).unwrap(), text);
+        }
+        assert!(serde_json::from_str::<RuleAction>("\"Route\"").is_err());
+        // The legacy decoder maps only known access actions; "Route" returns None.
+        assert_eq!(
+            RuleAction::from_legacy_wire("Allow"),
+            Some(RuleAction::Allow)
+        );
+        assert_eq!(RuleAction::from_legacy_wire("Route"), None);
+    }
+
+    #[test]
+    fn route_rule_json_defaults_enabled_duration_and_priority() {
+        let json = r#"{"id":"r1","destination":"Any","egress_id":"eg-vpn"}"#;
+        let rule: RouteRule = serde_json::from_str(json).unwrap();
+        assert!(rule.enabled);
+        assert_eq!(rule.duration, RuleDuration::UntilRestart);
+        assert_eq!(rule.priority, 1.0);
+        assert_eq!(rule.egress_id, "eg-vpn");
+    }
 
     #[test]
     fn tun_unknown_operstate_counts_as_up() {

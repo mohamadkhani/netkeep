@@ -1062,6 +1062,126 @@ mod tests {
         }
     }
 
+    /// Registrar returning a scripted sequence of decisions, for testing
+    /// cache invalidation and failed-exit drops.
+    struct ScriptRegistrar {
+        decisions: std::collections::VecDeque<FlowDecision>,
+        attempts: usize,
+        revision: u64,
+    }
+
+    impl FlowRegistrar for ScriptRegistrar {
+        fn register(&mut self, _flow: FlowContext, _now_secs: u64) -> FlowDecision {
+            self.attempts += 1;
+            self.decisions.pop_front().unwrap_or(FlowDecision::DeferSni)
+        }
+
+        fn route_mark(&mut self, _target: &RouteTarget) -> Option<u32> {
+            Some(20000)
+        }
+
+        fn routing_revision(&mut self) -> u64 {
+            self.revision
+        }
+    }
+
+    fn syn_raw() -> RawPacket {
+        RawPacket {
+            src_ip: "192.0.2.1".into(),
+            src_port: 12345,
+            dst_ip: "198.51.100.1".into(),
+            dst_port: 443,
+            protocol: TransportProtocol::Tcp,
+            sni_hint: None,
+            domain_hint_source: DomainSource::None,
+            ingress_interface: None,
+            tcp_payload_empty: true,
+            tcp_syn: true,
+            tcp_fin: false,
+            tcp_rst: false,
+            sk_uid: None,
+            forwarded: false,
+        }
+    }
+
+    fn script_processor(
+        decisions: Vec<FlowDecision>,
+        revision: u64,
+    ) -> NfqueueProcessor<FakeClassifier, ScriptRegistrar> {
+        let flow = FlowContext {
+            reverse_dns: None,
+            process_origin: core_types::ProcessOrigin::Unresolved,
+            process_name: Some("curl".into()),
+            process_exe: None,
+            app_name: None,
+            source_ip: "192.0.2.1".into(),
+            source_port: 12345,
+            destination_ip: "198.51.100.1".into(),
+            destination_port: 443,
+            destination_domain: Some("example.com".into()),
+            domain_source: DomainSource::Sni,
+            protocol: TransportProtocol::Tcp,
+            direction: FlowDirection::Outbound,
+            device_label: None,
+            tcp_syn: true,
+        };
+        NfqueueProcessor {
+            queue: Queue::open().expect("open netlink socket"),
+            classifier: FakeClassifier { result: flow },
+            registrar: ScriptRegistrar {
+                decisions: decisions.into(),
+                attempts: 0,
+                revision,
+            },
+            dns_cache: SniDnsCache::new(),
+            decided: HashMap::new(),
+            attr_cache: AttrCache::new(),
+        }
+    }
+
+    /// A routing rule or rule-set edit bumps `routing_revision`; the next SYN
+    /// re-resolves instead of reusing the cached verdict from the old rule.
+    #[test]
+    fn routing_revision_change_resolves_next_syn_again() {
+        let raw = syn_raw();
+        let mut processor = script_processor(
+            vec![
+                FlowDecision::Immediate(RuleAction::Allow, Some(RouteTarget::Tun("wg0".into()))),
+                FlowDecision::Immediate(RuleAction::Allow, Some(RouteTarget::Tun("wg1".into()))),
+            ],
+            1,
+        );
+        assert_eq!(processor.decide(&raw, 1000), (Verdict::Accept, Some(20000)));
+        // Same revision: cached, no new registration.
+        assert_eq!(processor.decide(&raw, 1001), (Verdict::Accept, Some(20000)));
+        assert_eq!(processor.registrar.attempts, 1);
+        // A routing rule edit bumps the revision: the SYN re-resolves and the
+        // cached verdict is replaced with the new route target's mark.
+        processor.registrar.revision = 2;
+        assert_eq!(processor.decide(&raw, 1002), (Verdict::Accept, Some(20000)));
+        assert_eq!(processor.registrar.attempts, 2);
+    }
+
+    /// A failed-exit drop (missing egress or no available target) is never
+    /// cached: the next SYN retries the decision.
+    #[test]
+    fn failed_exit_drops_are_not_cached() {
+        let raw = syn_raw();
+        let mut processor = script_processor(
+            vec![
+                FlowDecision::RouteEgressMissing,
+                FlowDecision::NoAvailableTarget,
+                FlowDecision::Immediate(RuleAction::Allow, Some(RouteTarget::Tun("wg0".into()))),
+            ],
+            1,
+        );
+        assert_eq!(processor.decide(&raw, 1000), (Verdict::Drop, None));
+        assert_eq!(processor.decide(&raw, 1001), (Verdict::Drop, None));
+        assert_eq!(processor.registrar.attempts, 2);
+        assert_eq!(processor.decide(&raw, 1002), (Verdict::Accept, Some(20000)));
+        assert_eq!(processor.registrar.attempts, 3);
+    }
+
     /// Registrar that always allows, counting how often it was asked to decide.
     struct AllowRegistrar {
         attempts: usize,

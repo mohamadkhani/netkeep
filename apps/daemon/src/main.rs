@@ -34,7 +34,8 @@ use hickory_resolver::config::{NameServerConfig, Protocol, ResolverConfig, Resol
 use hickory_resolver::Resolver;
 use rusqlite::{params, Connection};
 use state_store::{
-    EgressRepository, PendingRepository, ProxyRepository, RuleRepository, SqliteRuleRepository,
+    EgressRepository, PendingRepository, ProxyRepository, RouteRepository, RuleRepository,
+    SqliteRuleRepository,
 };
 use tokio::sync::broadcast;
 
@@ -1032,8 +1033,11 @@ fn handle_client(
     if bytes == 0 {
         return Err("empty request".to_string());
     }
-    let request: ControlRequest =
-        serde_json::from_str(line.trim_end()).map_err(|e| e.to_string())?;
+    let requests = control_api::decode_request(line.trim_end())?;
+    let request = requests
+        .first()
+        .cloned()
+        .ok_or_else(|| "empty request".to_string())?;
 
     let is_subscribe = matches!(request, ControlRequest::SubscribeToPending);
     // The system-default egress is where the settings UI stores the fallback
@@ -1106,7 +1110,13 @@ fn handle_client(
         let mut svc = service
             .lock()
             .map_err(|_| "service lock poisoned".to_string())?;
-        svc.handle(request)
+        let mut response = svc.handle(request);
+        for extra in requests.iter().skip(1) {
+            if matches!(response, ControlResponse::Ok) {
+                response = svc.handle(extra.clone());
+            }
+        }
+        response
     };
 
     if matches!(&response, ControlResponse::Ok) {
@@ -1221,6 +1231,7 @@ fn main() {
 
     // Bug 2: delete all UntilRestart rules on every startup.
     repo.purge_session_rules();
+    repo.purge_session_route_rules();
 
     // Ensure the system default egress exists; do not auto-seed per-interface egresses.
     // Interface availability is checked at routing time by first_available_target().

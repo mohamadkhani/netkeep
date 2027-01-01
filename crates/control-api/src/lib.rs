@@ -1186,4 +1186,120 @@ mod rule_set_tests {
         let json = serde_json::to_string(&req).unwrap();
         assert_eq!(serde_json::from_str::<ControlRequest>(&json).unwrap(), req);
     }
+
+    fn route_rule_json() -> serde_json::Value {
+        serde_json::json!({
+            "id": "r1",
+            "destination": "Any",
+            "egress_id": "eg-vpn"
+        })
+    }
+
+    #[test]
+    fn legacy_add_rule_with_route_translates_to_allow_plus_route_rule() {
+        let legacy = serde_json::json!({
+            "AddRule": {
+                "id": "old",
+                "enabled": true,
+                "action": "Route",
+                "duration": "Permanent",
+                "process_name": "curl",
+                "destination": {"DomainExact": "example.com"},
+                "egress_id": "eg-vpn",
+                "priority": 3.0
+            }
+        })
+        .to_string();
+        let reqs = decode_request(&legacy).expect("translated");
+        assert_eq!(reqs.len(), 2);
+        match &reqs[0] {
+            ControlRequest::AddRule(rule) => {
+                assert_eq!(rule.action, RuleAction::Allow);
+                assert_eq!(rule.process_name.as_deref(), Some("curl"));
+            }
+            other => panic!("{other:?}"),
+        }
+        match &reqs[1] {
+            ControlRequest::AddRouteRule(route) => {
+                assert_eq!(route.egress_id, "eg-vpn");
+                assert_eq!(route.process_name.as_deref(), Some("curl"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_resolve_pending_with_route_translates_and_plain_resolve_is_rejected() {
+        let legacy = serde_json::json!({
+            "ResolvePendingWithRule": {
+                "pending_id": "p1",
+                "action": "Route",
+                "rule": {
+                    "id": "ui",
+                    "enabled": true,
+                    "action": "Route",
+                    "duration": "UntilRestart",
+                    "process_name": "curl",
+                    "destination": "Any",
+                    "egress_id": "eg-vpn",
+                    "priority": 0.0
+                }
+            }
+        })
+        .to_string();
+        let reqs = decode_request(&legacy).expect("translated");
+        assert!(matches!(
+            &reqs[0],
+            ControlRequest::ResolvePendingWithRule {
+                action: RuleAction::Allow,
+                route_rule: Some(_),
+                ..
+            }
+        ));
+        let rejected = serde_json::json!({
+            "ResolvePending": {"pending_id": "p1", "action": "Route"}
+        })
+        .to_string();
+        assert!(decode_request(&rejected).is_err());
+    }
+
+    #[test]
+    fn route_rule_requests_validate_and_round_trip() {
+        let ok = serde_json::from_value::<ControlRequest>(serde_json::json!({
+            "AddRouteRule": route_rule_json()
+        }))
+        .unwrap();
+        assert_eq!(validate_request(&ok), Ok(()));
+        // A route rule needs an egress and a non-empty id.
+        let no_egress = serde_json::from_value::<ControlRequest>(serde_json::json!({
+            "AddRouteRule": {"id":"r1","destination":"Any","egress_id":" "}
+        }))
+        .unwrap();
+        assert!(validate_request(&no_egress).is_err());
+        let bad_set = serde_json::from_value::<ControlRequest>(serde_json::json!({
+            "AddRouteRule": {"id":"r1","destination":{"RuleSet":{"set_id":"bogus:x"}},"egress_id":"eg"}
+        }))
+        .unwrap();
+        assert!(validate_request(&bad_set).is_err());
+        let pair = serde_json::from_value::<ControlRequest>(serde_json::json!({
+            "ResolvePendingWithRule": {
+                "pending_id": "p1",
+                "action": "Allow",
+                "rule": {
+                    "id": "ui",
+                    "enabled": true,
+                    "action": "Allow",
+                    "duration": "UntilRestart",
+                    "process_name": null,
+                    "destination": "Any",
+                    "priority": 0.0
+                },
+                "route_rule": route_rule_json()
+            }
+        }))
+        .unwrap();
+        assert_eq!(validate_request(&pair), Ok(()));
+        let json = serde_json::to_string(&pair).unwrap();
+        assert_eq!(serde_json::from_str::<ControlRequest>(&json).unwrap(), pair);
+    }
 }

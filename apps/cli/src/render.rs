@@ -1639,6 +1639,52 @@ fn render_alerts_flat(rows: &[control_api::EgressAlertRecord]) -> Result<String,
     Ok(out.trim_end().to_string())
 }
 
+/// Rendering for the routing list: one rule per line, then the pinned default
+/// exit. Shared by every output format so `netkeep-cli route list` is
+/// readable with or without colour.
+pub fn render_route_rules(
+    rules: &[core_types::RouteRule],
+    default_egress_id: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    for rule in rules {
+        out.push_str(&format!(
+            "route {} ({}) process={} destination={} egress={} duration={}\n",
+            rule.id,
+            if rule.enabled { "enabled" } else { "disabled" },
+            rule.process_name.as_deref().unwrap_or("-"),
+            destination_str(&rule.destination),
+            rule.egress_id,
+            format_duration(&rule.duration),
+        ));
+    }
+    out.push_str(&format!(
+        "default exit: {}\n",
+        default_egress_id.unwrap_or("system route")
+    ));
+    out
+}
+
+/// Rendering for `explain`: access decision, optional routing decision, then
+/// the one-line summary.
+pub fn render_explain(result: &control_api::ExplainResult) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "access: {} ({})\n",
+        format_action(&result.access.action),
+        result.access.rule_id.as_deref().unwrap_or("default")
+    ));
+    if let Some(routing) = &result.routing {
+        out.push_str(&format!(
+            "routing: {} -> {}\n",
+            routing.rule_id.as_deref().unwrap_or("default"),
+            routing.egress_id.as_deref().unwrap_or("system route")
+        ));
+    }
+    out.push_str(&result.summary);
+    out
+}
+
 #[cfg(test)]
 mod rule_set_render_tests {
     use super::*;
@@ -1703,50 +1749,4 @@ mod rule_set_render_tests {
         let wm = crate::cmd::parse_destination("geosite:ads").expect("parse");
         assert_eq!(destination_str(&wm), "geosite:ads");
     }
-}
-
-/// Rendering for the routing list: one rule per line, then the pinned default
-/// exit. Shared by every output format so `netkeep-cli route list` is
-/// readable with or without colour.
-pub fn render_route_rules(
-    rules: &[core_types::RouteRule],
-    default_egress_id: Option<&str>,
-) -> String {
-    let mut out = String::new();
-    for rule in rules {
-        out.push_str(&format!(
-            "route {} ({}) process={} destination={} egress={} duration={}\n",
-            rule.id,
-            if rule.enabled { "enabled" } else { "disabled" },
-            rule.process_name.as_deref().unwrap_or("-"),
-            destination_str(&rule.destination),
-            rule.egress_id,
-            format_duration(&rule.duration),
-        ));
-    }
-    out.push_str(&format!(
-        "default exit: {}\n",
-        default_egress_id.unwrap_or("system route")
-    ));
-    out
-}
-
-/// Rendering for `explain`: access decision, optional routing decision, then
-/// the one-line summary.
-pub fn render_explain(result: &control_api::ExplainResult) -> String {
-    let mut out = String::new();
-    out.push_str(&format!(
-        "access: {} ({})\n",
-        format_action(&result.access.action),
-        result.access.rule_id.as_deref().unwrap_or("default")
-    ));
-    if let Some(routing) = &result.routing {
-        out.push_str(&format!(
-            "routing: {} -> {}\n",
-            routing.rule_id.as_deref().unwrap_or("default"),
-            routing.egress_id.as_deref().unwrap_or("system route")
-        ));
-    }
-    out.push_str(&result.summary);
-    out
 }

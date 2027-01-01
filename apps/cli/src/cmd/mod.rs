@@ -11,10 +11,6 @@ fn build_request(cmd: args::Command) -> Result<ControlRequest, CliError> {
     match cmd {
         args::Command::Rule { action } => match action {
             args::RuleAction::Add(args) => {
-                if args.action.eq_ignore_ascii_case("route") {
-                    let (allow, _route) = args.parse_route_pair()?;
-                    return Ok(ControlRequest::AddRule(allow));
-                }
                 let rule = args.parse_rule()?;
                 Ok(ControlRequest::AddRule(rule))
             }
@@ -49,6 +45,65 @@ fn build_request(cmd: args::Command) -> Result<ControlRequest, CliError> {
 
         args::Command::Allow(_) | args::Command::Deny(_) | args::Command::Route(_) => {
             unreachable!("shortcut commands are handled before request building")
+        }
+
+        args::Command::RouteRule { action } => Ok(build_route_request(action)?),
+
+        args::Command::Explain {
+            process,
+            destination,
+            process_exe,
+            domain,
+        } => {
+            // An IP/domain destination parses into a matcher for the flow.
+            let dest = args::parse_destination(&destination).map_err(CliError::Usage)?;
+            let mut flow = core_types::FlowContext {
+                reverse_dns: None,
+                process_origin: core_types::ProcessOrigin::Unresolved,
+                process_name: Some(process),
+                process_exe,
+                app_name: None,
+                source_ip: "0.0.0.0".to_string(),
+                source_port: 0,
+                destination_ip: String::new(),
+                destination_port: 443,
+                destination_domain: None,
+                domain_source: core_types::DomainSource::None,
+                protocol: core_types::TransportProtocol::Tcp,
+                direction: core_types::FlowDirection::Outbound,
+                device_label: None,
+                tcp_syn: false,
+            };
+            match dest {
+                core_types::DestinationMatcher::IpExact(ip) => flow.destination_ip = ip,
+                core_types::DestinationMatcher::DomainExact(d) => {
+                    flow.destination_domain = Some(d);
+                    flow.domain_source = core_types::DomainSource::Sni;
+                }
+                core_types::DestinationMatcher::DomainWildcard(d) => {
+                    flow.destination_domain = Some(d);
+                    flow.domain_source = core_types::DomainSource::Sni;
+                }
+                core_types::DestinationMatcher::RuleSet { set_id } => {
+                    // A set explanation uses the set's kind: IP sets need an IP.
+                    if let Some((format, _)) = core_types::parse_set_id(&set_id) {
+                        if matches!(format, core_types::RuleSetFormat::Geosite) {
+                            flow.destination_domain = Some(destination.clone());
+                            flow.domain_source = core_types::DomainSource::Sni;
+                        } else {
+                            flow.destination_ip = destination.clone();
+                        }
+                    }
+                }
+                _ => {
+                    flow.destination_ip = destination.clone();
+                }
+            }
+            if let Some(domain) = domain {
+                flow.destination_domain = Some(domain);
+                flow.domain_source = core_types::DomainSource::Sni;
+            }
+            Ok(ControlRequest::Explain { flow })
         }
 
         args::Command::Pending { action } => match action {
@@ -322,6 +377,55 @@ fn build_request(cmd: args::Command) -> Result<ControlRequest, CliError> {
     }
 }
 
+fn build_route_request(action: args::RouteRuleAction) -> Result<ControlRequest, CliError> {
+    match action {
+        args::RouteRuleAction::List => Ok(ControlRequest::ListRouteRules),
+        args::RouteRuleAction::Add {
+            id,
+            destination,
+            target,
+            via,
+            process,
+            process_exe,
+            duration,
+        } => {
+            let dest = args::resolve_destination(destination.as_deref(), target.as_ref())
+                .map_err(CliError::Usage)?;
+            let rule = core_types::RouteRule {
+                id: shortcut_rule_id(id),
+                enabled: true,
+                process_name: process,
+                process_exe,
+                destination: dest,
+                egress_id: via,
+                duration: parse_rule_duration(&duration)?,
+                priority: 0.0,
+            };
+            Ok(ControlRequest::AddRouteRule(rule))
+        }
+        args::RouteRuleAction::Delete { id, force } => {
+            if !force {
+                return Err(CliError::Usage(format!(
+                    "deleting route rule {id:?} is irreversible; add --force to confirm"
+                )));
+            }
+            Ok(ControlRequest::DeleteRouteRule { id })
+        }
+        args::RouteRuleAction::Move { id, before, after } => Ok(ControlRequest::MoveRouteRule {
+            id,
+            before_id: before,
+            after_id: after,
+        }),
+        args::RouteRuleAction::Default { egress } => Ok(ControlRequest::SetDefaultRoute {
+            egress_id: if egress.eq_ignore_ascii_case("system") {
+                None
+            } else {
+                Some(egress)
+            },
+        }),
+    }
+}
+
 // ---------- impls for arg types ----------
 
 fn parse_rule_action(s: &str) -> core_types::RuleAction {
@@ -336,48 +440,6 @@ fn parse_rule_action(s: &str) -> core_types::RuleAction {
 }
 
 impl args::RuleAddArgs {
-    /// Routing shortcut as a pair of requests (access Allow + route rule).
-    fn parse_route_pair(&self) -> Result<(core_types::Rule, core_types::RouteRule), CliError> {
-        let egress = self
-            .egress
-            .clone()
-            .ok_or_else(|| CliError::Usage("action route requires --egress <id>".to_string()))?;
-        let destination =
-            args::resolve_destination(self.destination.as_deref(), self.target.as_ref())
-                .map_err(CliError::Usage)?;
-        let duration = match self.duration.as_str() {
-            "until-restart" | "session" => core_types::RuleDuration::UntilRestart,
-            "permanent" => core_types::RuleDuration::Permanent,
-            other => {
-                return Err(CliError::Usage(format!(
-                    "unknown duration {other:?}; use until-restart or permanent"
-                )))
-            }
-        };
-        let id = self.id.clone().unwrap_or_default();
-        let allow = core_types::Rule {
-            id: id.clone(),
-            enabled: true,
-            action: core_types::RuleAction::Allow,
-            duration,
-            process_name: self.process.clone(),
-            process_exe: self.process_exe.clone(),
-            destination: destination.clone(),
-            priority: 0.0,
-        };
-        let route = core_types::RouteRule {
-            id: id.clone(),
-            enabled: true,
-            process_name: self.process.clone(),
-            process_exe: self.process_exe.clone(),
-            destination,
-            egress_id: egress,
-            duration,
-            priority: 0.0,
-        };
-        Ok((allow, route))
-    }
-
     fn parse_rule(&self) -> Result<core_types::Rule, CliError> {
         let destination =
             args::resolve_destination(self.destination.as_deref(), self.target.as_ref())
@@ -629,3 +691,96 @@ impl args::Command {
 }
 
 // ---------- impls for arg types ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        cmd: args::Command,
+    }
+
+    fn parse(argv: &[&str]) -> args::Command {
+        use clap::Parser as _;
+        Cli::parse_from(std::iter::once("netkeep-cli").chain(argv.iter().copied())).cmd
+    }
+
+    #[test]
+    fn route_rule_add_maps_to_add_route_rule() {
+        let cmd = parse(&[
+            "route-rule",
+            "add",
+            "geosite:ads",
+            "--via",
+            "eg-vpn",
+            "--process",
+            "firefox",
+        ]);
+        let request = build_request(cmd).expect("request");
+        match request {
+            ControlRequest::AddRouteRule(rule) => {
+                assert_eq!(rule.egress_id, "eg-vpn");
+                assert_eq!(rule.process_name.as_deref(), Some("firefox"));
+                assert_eq!(
+                    rule.destination,
+                    core_types::DestinationMatcher::RuleSet {
+                        set_id: "geosite:ads".into()
+                    }
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn route_rule_default_accepts_egress_or_system() {
+        let cmd = parse(&["route-rule", "default", "system"]);
+        assert_eq!(
+            build_request(cmd).unwrap(),
+            ControlRequest::SetDefaultRoute { egress_id: None }
+        );
+        let cmd = parse(&["route-rule", "default", "eg-vpn"]);
+        assert_eq!(
+            build_request(cmd).unwrap(),
+            ControlRequest::SetDefaultRoute {
+                egress_id: Some("eg-vpn".into())
+            }
+        );
+    }
+
+    #[test]
+    fn route_rule_move_and_delete_map() {
+        let cmd = parse(&["route-rule", "move", "--id", "r1", "--before", "r2"]);
+        assert_eq!(
+            build_request(cmd).unwrap(),
+            ControlRequest::MoveRouteRule {
+                id: "r1".into(),
+                before_id: Some("r2".into()),
+                after_id: None,
+            }
+        );
+        let needs_force = parse(&["route-rule", "delete", "--id", "r1"]);
+        assert!(build_request(needs_force).is_err());
+        let forced = parse(&["route-rule", "delete", "--id", "r1", "--force"]);
+        assert_eq!(
+            build_request(forced).unwrap(),
+            ControlRequest::DeleteRouteRule { id: "r1".into() }
+        );
+    }
+
+    #[test]
+    fn explain_builds_a_flow_from_process_and_destination() {
+        let cmd = parse(&["explain", "--process", "firefox", "1.1.1.1"]);
+        match build_request(cmd).unwrap() {
+            ControlRequest::Explain { flow } => {
+                assert_eq!(flow.process_name.as_deref(), Some("firefox"));
+                assert_eq!(flow.destination_ip, "1.1.1.1");
+            }
+            other => panic!("{other:?}"),
+        }
+        let cmd = parse(&["explain", "--process", "firefox", "https://x"]);
+        assert!(build_request(cmd).is_ok());
+    }
+}

@@ -1858,4 +1858,65 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert!(!sets.lookups.borrow().iter().any(|l| l.contains("geosite")));
     }
+
+    #[test]
+    fn resolve_route_first_match_disabled_and_default() {
+        let mut flow = flow_unknown_proc(Some("example.com"), "1.1.1.1");
+        flow.process_name = Some("firefox".into());
+        let low = mk_route("a-low", Some("firefox"), DestinationMatcher::Any, "eg-low");
+        let mut high = mk_route(
+            "b-high",
+            Some("firefox"),
+            DestinationMatcher::Any,
+            "eg-high",
+        );
+        high.priority = 10.0;
+        let mut disabled = mk_route("c-off", Some("firefox"), DestinationMatcher::Any, "eg-off");
+        disabled.enabled = false;
+        disabled.priority = 50.0;
+        let rules = vec![low, high, disabled];
+        let outcome = resolve_route(&rules, Some("eg-default"), &flow, &NoSets);
+        assert_eq!(
+            outcome,
+            RouteOutcome::Matched {
+                rule_id: "b-high".into(),
+                egress_id: "eg-high".into()
+            }
+        );
+        // No rule matches: default applies.
+        let outcome = resolve_route(
+            &rules,
+            Some("eg-default"),
+            &flow_unknown_proc(None, "9.9.9.9"),
+            &NoSets,
+        );
+        assert_eq!(
+            outcome,
+            RouteOutcome::Default {
+                egress_id: Some("eg-default".into())
+            }
+        );
+    }
+
+    /// A domain-set route rule must not match a DNS-only name on a SYN.
+    #[test]
+    fn domain_set_route_rule_does_not_match_dns_only_name_on_syn() {
+        let sets = FakeSetIndex::default().with_domain("geosite:ir", &["digikala.com"]);
+        let rule = mk_route(
+            "route-ir",
+            None,
+            DestinationMatcher::RuleSet {
+                set_id: "geosite:ir".into(),
+            },
+            "eg-direct",
+        );
+        let mut flow = flow_unknown_proc(None, "5.144.130.1");
+        flow.destination_domain = Some("digikala.com".into());
+        flow.domain_source = DomainSource::Dns;
+        flow.tcp_syn = true;
+        assert_eq!(
+            resolve_route(std::slice::from_ref(&rule), None, &flow, &sets),
+            RouteOutcome::Default { egress_id: None }
+        );
+    }
 }

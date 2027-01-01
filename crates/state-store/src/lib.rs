@@ -2358,4 +2358,99 @@ mod tests {
         assert!(repo.delete_rule_set("geoip:ir"));
         assert!(repo.get_rule_set("geoip:ir").is_none());
     }
+
+    #[test]
+    fn legacy_route_rows_migrate_to_allow_and_route_rule_once() {
+        let file = NamedTempFile::new().expect("temp file");
+        let path = file.path().to_string_lossy().to_string();
+        {
+            let conn = Connection::open(&path).expect("open");
+            conn.execute_batch(
+                "CREATE TABLE rules (
+                    id TEXT PRIMARY KEY, enabled INTEGER NOT NULL, action INTEGER NOT NULL,
+                    duration INTEGER NOT NULL, process_name TEXT NULL,
+                    destination_kind INTEGER NOT NULL, destination_value TEXT NOT NULL,
+                    egress_id TEXT NULL, process_exe TEXT NULL,
+                    priority REAL NOT NULL DEFAULT 1.0
+                );
+                INSERT INTO rules VALUES
+                  ('legacy-route', 1, 4, 2, 'curl', 3, 'example.com', 'eg-vpn', NULL, 500.0),
+                  ('legacy-no-egress', 1, 4, 2, NULL, 0, '', NULL, NULL, 400.0),
+                  ('plain-allow', 1, 1, 2, 'curl', 3, 'other.com', NULL, NULL, 9.5);
+                PRAGMA user_version = 2;",
+            )
+            .expect("seed legacy db");
+        }
+        let repo = SqliteRuleRepository::open(&path).expect("migrate");
+        let allow = repo.get_rule("legacy-route").expect("converted Allow");
+        assert_eq!(allow.action, RuleAction::Allow);
+        assert_eq!(allow.process_name.as_deref(), Some("curl"));
+        let route = repo
+            .get_route_rule("legacy-route")
+            .expect("converted route");
+        assert_eq!(route.egress_id, "eg-vpn");
+        assert_eq!(
+            route.destination,
+            DestinationMatcher::DomainExact("example.com".into())
+        );
+        assert_eq!(route.duration, RuleDuration::Permanent);
+        assert_eq!(route.priority, 500.0, "route keeps its original priority");
+        // The Allow rule was re-seeded from the ladder (not 500).
+        assert!(
+            allow.priority < 20.0,
+            "allow got re-seeded: {}",
+            allow.priority
+        );
+        // A Route row with no egress becomes only the Allow rule.
+        assert!(repo.get_route_rule("legacy-no-egress").is_none());
+        assert_eq!(
+            repo.get_rule("legacy-no-egress").unwrap().action,
+            RuleAction::Allow
+        );
+        // Unrelated rules untouched.
+        assert_eq!(repo.get_rule("plain-allow").unwrap().priority, 9.5);
+
+        // Reopening is a no-op: the route rule keeps the migrated priority.
+        let mut reopened = SqliteRuleRepository::open(&path).expect("reopen");
+        assert_eq!(
+            reopened.get_route_rule("legacy-route").unwrap().priority,
+            500.0
+        );
+        // A route rule referencing a now-missing egress still loads.
+        assert_eq!(reopened.list_route_rules().len(), 1);
+        assert!(reopened.get_egress("eg-vpn").is_none());
+        reopened.delete_route_rule("legacy-route");
+        assert!(reopened.list_route_rules().is_empty());
+    }
+
+    #[test]
+    fn routing_default_and_route_rule_round_trip_in_sqlite() {
+        let file = NamedTempFile::new().expect("temp file");
+        let path = file.path().to_string_lossy().to_string();
+        let mut repo = SqliteRuleRepository::open(&path).expect("open");
+        assert_eq!(repo.get_default_route(), None);
+        repo.set_default_route(Some("eg-vpn".into()));
+        assert_eq!(repo.get_default_route().as_deref(), Some("eg-vpn"));
+        repo.set_default_route(None);
+        assert_eq!(repo.get_default_route(), None);
+
+        let mut rule = RouteRule {
+            id: "r".into(),
+            enabled: true,
+            process_name: Some("curl".into()),
+            process_exe: None,
+            destination: DestinationMatcher::RuleSet {
+                set_id: "geoip:ir".into(),
+            },
+            egress_id: "eg-vpn".into(),
+            duration: RuleDuration::Permanent,
+            priority: 3.0,
+        };
+        repo.upsert_route_rule(rule.clone());
+        let got = repo.get_route_rule("r").expect("route rule");
+        assert_eq!(got, rule);
+        rule.egress_id = "eg-direct".into();
+        repo.upsert_route_rule(rule.clone());
+        assert_eq!(repo.get_route_rule("r").unwrap().egress_id, "eg-direct");
+    }
 }
