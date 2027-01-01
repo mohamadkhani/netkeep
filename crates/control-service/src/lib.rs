@@ -6,8 +6,8 @@ use control_api::{
 };
 use core_types::{
     DestinationMatcher, Egress, EgressAlert, EgressAlertKind, FlowContext, FlowEvent, FlowState,
-    ProcessPriority, RouteTarget, Rule, RuleAction, RuleSetFormat, RuleSetMeta, SetMatch,
-    TargetHealth, TargetState, TransportProtocol,
+    ProcessPriority, RouteRule, RouteTarget, Rule, RuleAction, RuleSetFormat, RuleSetMeta,
+    SetMatch, TargetHealth, TargetState, TransportProtocol,
 };
 use decision_engine::{DecisionEngine, DecisionOutcome, OverflowPolicy};
 use enforcer::{FlowDecision, FlowRegistrar};
@@ -79,6 +79,27 @@ impl SharedTargetHealth {
     }
 }
 
+/// Why an allowed flow was dropped at the routing stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteFailure {
+    /// The winning exit names an egress that no longer exists.
+    EgressMissing,
+    /// The egress exists but none of its targets is available.
+    NoAvailableTarget,
+}
+
+/// Routing outcome for an allowed flow, used for decisions and logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteResolution {
+    /// `Some(rule_id)` or `Some("default")` for the default exit.
+    pub route_rule_id: Option<String>,
+    /// Egress the flow exits through (`None` = system route).
+    pub egress_id: Option<String>,
+    /// Concrete target (first available), when pinned to an egress.
+    pub target: Option<RouteTarget>,
+    pub failure: Option<RouteFailure>,
+}
+
 pub struct ControlService<R: Repository> {
     repo: R,
     decision_engine: DecisionEngine,
@@ -114,6 +135,8 @@ pub struct ControlService<R: Repository> {
     pending_events_recorded: HashSet<String>,
     /// Parsed rule sets, loaded lazily on first reference and cached by id.
     sets: SetCache,
+    /// Creation counter for routing rules (priority seeding recency).
+    route_seq: i64,
     /// Directory imported rule-set files are copied into (the directory of
     /// `NETKEEP_DB_PATH` in the daemon). `None` in tests stores the source
     /// path as given.
@@ -203,6 +226,7 @@ impl<R: Repository> ControlService<R> {
             egress_alerts: Vec::new(),
             pending_events_recorded: HashSet::new(),
             sets: SetCache::new(),
+            route_seq: 0,
             rule_set_data_dir: None,
         }
     }
@@ -365,6 +389,7 @@ impl<R: Repository> ControlService<R> {
             egress_alerts: Vec::new(),
             pending_events_recorded: HashSet::new(),
             sets: SetCache::new(),
+            route_seq: 0,
             rule_set_data_dir: None,
         }
     }
@@ -409,14 +434,35 @@ impl<R: Repository> ControlService<R> {
         self.notification_tx.clone()
     }
 
-    /// Pure rule lookup without side effects: no pending registration, no event logging.
-    /// Used by the DNS forwarder to find the egress for a `(process, domain)` pair.
-    /// Returns `Some((action, egress_id))` for the best matching rule, or `None`.
-    pub fn lookup_rule_only(&mut self, flow: &FlowContext) -> Option<(RuleAction, Option<String>)> {
+    /// Pure access lookup without side effects: no pending registration, no
+    /// event logging, no routing. Returns the access action for the best
+    /// matching rule, or `None`.
+    pub fn lookup_rule_only(&mut self, flow: &FlowContext) -> Option<RuleAction> {
         let rules = self.repo.list_rules();
-        self.prepare_sets(&rules, self.now_secs);
+        self.prepare_sets(&rules, &[], self.now_secs);
         let resolved = resolve_action(&rules, flow, &self.sets)?;
-        Some((resolved.action, resolved.egress_id))
+        Some(resolved.action)
+    }
+
+    /// Egress choice for a DNS query (the forwarder's egress resolver).
+    ///
+    /// DNS uses the routing list directly — there is no access rule on this
+    /// path — with a domain-only flow context (`destination_ip` is empty,
+    /// `domain_source = Dns`). A domain-set route rule steers DNS; an IP-set
+    /// route rule cannot match an empty IP. The winning egress must have an
+    /// available target (`first_available_target`, so DNS and packets pick the
+    /// same target); a missing egress or none available returns `None`, and
+    /// the forwarder falls back to its documented behaviour.
+    pub fn lookup_dns_egress(&mut self, flow: &FlowContext) -> Option<(RouteTarget, Vec<String>)> {
+        let route_rules = self.repo.list_route_rules();
+        self.prepare_sets(&[], &route_rules, self.now_secs);
+        let default = self.repo.get_default_route();
+        let outcome =
+            policy_engine::resolve_route(&route_rules, default.as_deref(), flow, &self.sets);
+        let egress_id = outcome.egress_id()?;
+        let egress = self.repo.get_egress(egress_id)?;
+        let target = self.first_available_target(&egress)?;
+        Some((target, egress.dns_servers))
     }
 
     /// Install the rule-set file loader (tests inject a counting fake).
@@ -430,21 +476,28 @@ impl<R: Repository> ControlService<R> {
         self.rule_set_data_dir = Some(dir.into());
     }
 
-    /// Make sure every rule set referenced by `rules` has been through the
-    /// cache (loaded or cached as failed). A **new** failure is counted
-    /// (`netkeep.rule_set.load_failed`) and raised as a
-    /// `RuleSetUnavailable` alert once; the cached error then makes every
-    /// Access rule that uses the set fail closed. Never parses a file on the
-    /// packet path after the first reference.
-    fn prepare_sets(&mut self, rules: &[Rule], now_secs: u64) {
+    /// Make sure every rule set referenced by the access rules or routing
+    /// rules has been through the cache (loaded or cached as failed). A
+    /// **new** failure is counted (`netkeep.rule_set.load_failed`) and raised
+    /// as a `RuleSetUnavailable` alert once; the cached error then makes an
+    /// Access rule that uses the set fail closed, while a routing rule that
+    /// uses it is skipped. Never parses a file on the packet path after the
+    /// first reference.
+    fn prepare_sets(&mut self, rules: &[Rule], route_rules: &[RouteRule], now_secs: u64) {
         let mut ids: Vec<String> = Vec::new();
-        for rule in rules {
-            if let DestinationMatcher::RuleSet { set_id } = &rule.destination {
+        let mut push = |dest: &DestinationMatcher| {
+            if let DestinationMatcher::RuleSet { set_id } = dest {
                 let id = normalize_set_id(set_id).unwrap_or_else(|| set_id.clone());
                 if !self.sets.contains(&id) && !ids.contains(&id) {
                     ids.push(id);
                 }
             }
+        };
+        for rule in rules {
+            push(&rule.destination);
+        }
+        for rule in route_rules {
+            push(&rule.destination);
         }
         for id in ids {
             match self.repo.get_rule_set(&id) {
@@ -597,52 +650,6 @@ impl<R: Repository> ControlService<R> {
         ControlResponse::RuleSetStatus(self.rule_set_status_record(&meta))
     }
 
-    /// Resolve the first available `RouteTarget` for a Route action.
-    /// Checks interface operstate for Device/Tun targets; Proxy targets are
-    /// considered available unless the ProxyRepository marks them disabled.
-    fn resolve_route_target(&mut self, egress_id: &Option<String>) -> Option<RouteTarget> {
-        let id = egress_id.as_deref()?;
-        let egress = self.repo.get_egress(id)?;
-        let chosen = self.first_available_target(&egress);
-        if chosen.is_none() && !egress.targets.is_empty() {
-            // The rule wants a route, the egress has targets, and none of them
-            // is usable. The packet path drops these flows (`no_target`); say
-            // why so the tray and the activity log can show it.
-            let states: Vec<String> = egress
-                .targets
-                .iter()
-                .map(|t| format!("{t:?}={}", self.target_state(t).label()))
-                .collect();
-            let detail = format!(
-                "egress '{}' has no available target: {}",
-                egress.name,
-                states.join(", ")
-            );
-            // This runs for every flow decision on the packet path. Once a
-            // failure is recorded, repeat occurrences inside the publish
-            // interval only update the count and timestamps, so a busy app
-            // hitting a dead egress does not grow `recent` or scan it on each
-            // packet.
-            if let Some(entry) = self.egress_alerts.iter_mut().find(|e| {
-                e.record.kind == EgressAlertKind::NoAvailableTarget
-                    && e.record.target_id.as_deref() == Some(id)
-            }) {
-                if self.now_secs.saturating_sub(entry.last_emit_secs) < ALERT_EMIT_INTERVAL_SECS {
-                    entry.record.count = entry.record.count.saturating_add(1);
-                    entry.record.last_at_secs = self.now_secs;
-                    return chosen;
-                }
-            }
-            let alert = EgressAlert {
-                kind: EgressAlertKind::NoAvailableTarget,
-                target_id: Some(id.to_string()),
-                detail,
-            };
-            self.record_egress_alert(alert, self.now_secs);
-        }
-        chosen
-    }
-
     /// Walk an egress's targets in order and return the first available one.
     /// Uses the shared health map when present; otherwise falls back to the
     /// live `operstate`/`enabled` check so tests without a listener keep their
@@ -653,6 +660,98 @@ impl<R: Repository> ControlService<R> {
             .iter()
             .find(|t| self.target_state(t).is_available())
             .cloned()
+    }
+
+    /// Resolve the exit for an allowed flow: consult the routing list, then
+    /// the pinned default exit. Missing egress / no available target fail
+    /// closed (drop) with an alert. Returns the concrete target (`None` for
+    /// the system route or a failed exit) plus the route fields for logs.
+    fn route_allowed_flow(&mut self, flow: &FlowContext) -> RouteResolution {
+        let route_rules = self.repo.list_route_rules();
+        let default = self.repo.get_default_route();
+        let outcome =
+            policy_engine::resolve_route(&route_rules, default.as_deref(), flow, &self.sets);
+        let (route_rule_id, egress_id) = match &outcome {
+            policy_engine::RouteOutcome::Matched { rule_id, egress_id } => {
+                (Some(rule_id.clone()), Some(egress_id.clone()))
+            }
+            policy_engine::RouteOutcome::Default { egress_id } => {
+                (Some("default".to_string()), egress_id.clone())
+            }
+        };
+        let mut out = RouteResolution {
+            route_rule_id,
+            egress_id: egress_id.clone(),
+            target: None,
+            failure: None,
+        };
+        let Some(id) = egress_id else {
+            // System route: the kernel's default routing table.
+            return out;
+        };
+        let Some(egress) = self.repo.get_egress(&id) else {
+            self.record_egress_alert(
+                EgressAlert {
+                    kind: EgressAlertKind::RouteEgressUnavailable,
+                    target_id: Some(id.clone()),
+                    detail: format!("routing exit '{id}' does not exist"),
+                },
+                self.now_secs,
+            );
+            out.failure = Some(RouteFailure::EgressMissing);
+            return out;
+        };
+        match self.first_available_target(&egress) {
+            Some(target) => {
+                out.target = Some(target);
+                out
+            }
+            None => {
+                // A targetless egress (the seeded `eg-default`, or one saved
+                // as "system routing") means the kernel's routing table: no
+                // mark, no failure.
+                if !egress.targets.is_empty() {
+                    self.record_no_available_target(&egress, &id);
+                    out.failure = Some(RouteFailure::NoAvailableTarget);
+                }
+                out
+            }
+        }
+    }
+
+    fn record_no_available_target(&mut self, egress: &Egress, id: &str) {
+        // Once a failure is recorded, repeat occurrences inside the publish
+        // interval only update the count and timestamps, so a busy app hitting
+        // a dead egress does not grow `recent` or scan the target list on
+        // each packet.
+        if let Some(entry) = self.egress_alerts.iter_mut().find(|e| {
+            e.record.kind == EgressAlertKind::NoAvailableTarget
+                && e.record.target_id.as_deref() == Some(id)
+        }) {
+            if self.now_secs.saturating_sub(entry.last_emit_secs) < ALERT_EMIT_INTERVAL_SECS {
+                entry.record.count = entry.record.count.saturating_add(1);
+                entry.record.last_at_secs = self.now_secs;
+                return;
+            }
+        }
+        let states: Vec<String> = egress
+            .targets
+            .iter()
+            .map(|t| format!("{t:?}={}", self.target_state(t).label()))
+            .collect();
+        let detail = format!(
+            "egress '{}' has no available target: {}",
+            egress.name,
+            states.join(", ")
+        );
+        self.record_egress_alert(
+            EgressAlert {
+                kind: EgressAlertKind::NoAvailableTarget,
+                target_id: Some(id.to_string()),
+                detail,
+            },
+            self.now_secs,
+        );
     }
 
     /// Display name for an egress id, when the egress still exists. Log
@@ -726,27 +825,30 @@ impl<R: Repository> ControlService<R> {
         true
     }
 
-    fn log_policy_match(&mut self, flow: &FlowContext, resolved: &ResolvedRule, now_secs: u64) {
+    fn log_policy_match(
+        &mut self,
+        flow: &FlowContext,
+        resolved: &ResolvedRule,
+        route: Option<&RouteResolution>,
+        now_secs: u64,
+    ) {
         if !self.should_log_policy_match(flow, now_secs) {
             return;
         }
         eprintln!(
-            "policy: id={} action={:?} process={:?}{} domain={:?} dst={}:{} src=:{}",
-            resolved.rule_id,
-            resolved.action,
-            flow.process_name,
-            flow.app_name
-                .as_deref()
-                .map(|a| format!(" ({})", a))
-                .unwrap_or_default(),
-            flow.destination_domain,
-            flow.destination_ip,
-            flow.destination_port,
-            flow.source_port
+            "{}",
+            policy_line(
+                flow,
+                &resolved.rule_id,
+                &resolved.action,
+                route.and_then(|r| r.route_rule_id.as_deref()),
+                route.and_then(|r| r.egress_id.as_deref()),
+            )
         );
         // Also push a structured log event for clients that listen (e.g. the
         // --log-viewer) so every request is captured, not just the first in a
         // 5-min window. The UI groups by (process, destination_ip:port).
+        let egress_id = route.and_then(|r| r.egress_id.clone());
         let _ = self.notification_tx.send(PushNotification::PolicyMatch {
             process_name: flow.process_name.clone(),
             destination_ip: flow.destination_ip.clone(),
@@ -754,8 +856,9 @@ impl<R: Repository> ControlService<R> {
             destination_domain: flow.destination_domain.clone(),
             rule_id: resolved.rule_id.clone(),
             action: resolved.action.clone(),
-            egress_id: resolved.egress_id.clone(),
-            egress_name: self.egress_name(&resolved.egress_id),
+            egress_name: self.egress_name(&egress_id),
+            egress_id,
+            route_rule_id: route.and_then(|r| r.route_rule_id.clone()),
         });
     }
 
@@ -800,6 +903,12 @@ impl<R: Repository> ControlService<R> {
             ControlRequest::ReloadRuleSet { .. } => "reload_rule_set",
             ControlRequest::DeleteRuleSet { .. } => "delete_rule_set",
             ControlRequest::PendingSets { .. } => "pending_sets",
+            ControlRequest::ListRouteRules => "list_route_rules",
+            ControlRequest::AddRouteRule(_) => "add_route_rule",
+            ControlRequest::DeleteRouteRule { .. } => "delete_route_rule",
+            ControlRequest::MoveRouteRule { .. } => "move_route_rule",
+            ControlRequest::SetDefaultRoute { .. } => "set_default_route",
+            ControlRequest::Explain { .. } => "explain",
         };
         counter!("netkeep.control.requests", "type" => request_type).increment(1);
         let handle_start = Instant::now();
@@ -853,34 +962,43 @@ impl<R: Repository> ControlService<R> {
             }
             ControlRequest::RegisterUnknownFlow { flow, now_secs } => {
                 let rules = self.repo.list_rules();
-                self.prepare_sets(&rules, now_secs);
+                let route_rules = self.repo.list_route_rules();
+                self.prepare_sets(&rules, &route_rules, now_secs);
                 if let Some(resolved) = resolve_action(&rules, &flow, &self.sets) {
-                    self.log_policy_match(&flow, &resolved, now_secs);
                     if let Some(err) = &resolved.set_unavailable {
+                        self.log_policy_match(&flow, &resolved, None, now_secs);
                         self.report_set_failure(err.set_id(), err.reason(), now_secs, "");
+                        return ControlResponse::ImmediateVerdict {
+                            action: RuleAction::Deny,
+                            route_target: None,
+                        };
                     }
                     match resolved.action {
-                        RuleAction::Allow | RuleAction::Deny | RuleAction::Route => {
-                            let route_target = if resolved.action == RuleAction::Route {
-                                self.resolve_route_target(&resolved.egress_id)
+                        RuleAction::Allow => {
+                            let r = self.route_allowed_flow(&flow);
+                            self.log_policy_match(&flow, &resolved, Some(&r), now_secs);
+                            let (state, route_target) = if r.failure.is_some() {
+                                (FlowState::Denied, None)
                             } else {
-                                None
-                            };
-                            let state = if matches!(resolved.action, RuleAction::Deny) {
-                                FlowState::Denied
-                            } else {
-                                FlowState::Allowed
+                                (FlowState::Allowed, r.target)
                             };
                             self.record_event(&flow, state, now_secs);
-                            let response = ControlResponse::ImmediateVerdict {
-                                action: resolved.action,
+                            return ControlResponse::ImmediateVerdict {
+                                action: RuleAction::Allow,
                                 route_target,
                             };
-                            histogram!("netkeep.control.request.duration", "type" => request_type)
-                                .record(handle_start.elapsed().as_secs_f64());
-                            return response;
                         }
-                        RuleAction::Ask => {}
+                        RuleAction::Deny => {
+                            self.log_policy_match(&flow, &resolved, None, now_secs);
+                            self.record_event(&flow, FlowState::Denied, now_secs);
+                            return ControlResponse::ImmediateVerdict {
+                                action: RuleAction::Deny,
+                                route_target: None,
+                            };
+                        }
+                        RuleAction::Ask => {
+                            self.log_policy_match(&flow, &resolved, None, now_secs);
+                        }
                     }
                 }
                 // A socket the kernel itself owns has no user-space process to
@@ -939,12 +1057,9 @@ impl<R: Repository> ControlService<R> {
                 }
             }
             ControlRequest::AwaitPendingDecision { pending_id } => {
-                if let Some((action, egress_id)) = self.decision_engine.take_resolved(&pending_id) {
-                    let route_target = if action == RuleAction::Route {
-                        self.resolve_route_target(&egress_id)
-                    } else {
-                        None
-                    };
+                if let Some((action, _egress_id)) = self.decision_engine.take_resolved(&pending_id)
+                {
+                    let route_target = None;
                     ControlResponse::PendingResolved {
                         action,
                         route_target,
@@ -961,12 +1076,7 @@ impl<R: Repository> ControlService<R> {
                         .resolve_pending(&pending_id, action, None)
                 {
                     self.drop_pending(&pending_id);
-                    let route_target = if chosen == RuleAction::Route {
-                        // No rule context here — best-effort: no target
-                        None
-                    } else {
-                        None
-                    };
+                    let route_target = None;
                     let _ = self
                         .notification_tx
                         .send(PushNotification::PendingResolved {
@@ -987,29 +1097,51 @@ impl<R: Repository> ControlService<R> {
                 pending_id,
                 action,
                 rule,
+                route_rule,
             } => {
-                // Install the rule first, then sweep: any other pending
-                // decision already in the queue that this rule covers *for
-                // the same process* is auto-resolved without showing another
-                // dialog. The answered pending is excluded — it is resolved
-                // explicitly below with the user's chosen action.
-                let egress_id = rule.egress_id.clone();
+                // Install the rule(s) first, then sweep: any other pending
+                // decision already in the queue that the new access rule
+                // covers *for the same process* is auto-resolved without
+                // showing another dialog. The answered pending is excluded —
+                // it is resolved explicitly below with the user's chosen
+                // action. Neither rule is installed when the pending is gone.
+                let Some(answered_flow) = self.decision_engine.pending_flow(&pending_id).cloned()
+                else {
+                    return ControlResponse::Error("pending decision not found".to_string());
+                };
                 let rule_id = rule.id.clone();
-                let answered = self.decision_engine.pending_flow(&pending_id).cloned();
+                // A pinned exit from the dialog is a routing rule with the
+                // dialog's chosen scope and duration. Installed only for an
+                // Allow: Deny never considers an exit.
+                let pinned = match (action.clone(), route_rule) {
+                    (RuleAction::Allow, Some(mut rr)) => {
+                        if rr.process_name.is_none() && rr.process_exe.is_none() {
+                            rr.process_name = rule.process_name.clone();
+                            rr.process_exe = rule.process_exe.clone();
+                        }
+                        if rr.priority == 0.0 {
+                            let seq = self.next_route_seq();
+                            rr.priority = seed_route_priority(&rr, seq);
+                        }
+                        Some(rr)
+                    }
+                    _ => None,
+                };
                 self.add_rule_with_seeded_priority(rule, ProcessPriority::High);
                 if let Some(installed) = self.repo.get_rule(&rule_id) {
-                    self.sweep_pending(&installed, answered.as_ref(), Some(&pending_id));
+                    self.sweep_pending(&installed, Some(&answered_flow), Some(&pending_id));
                 }
+                if let Some(rr) = pinned {
+                    self.repo.upsert_route_rule(rr);
+                    // Cached verdicts may hold the old default exit.
+                    self.routing_revision = self.routing_revision.wrapping_add(1);
+                }
+                let egress_id: Option<String> = None;
                 if let Some(chosen) =
                     self.decision_engine
                         .resolve_pending(&pending_id, action, egress_id.clone())
                 {
                     self.drop_pending(&pending_id);
-                    let route_target = if chosen == RuleAction::Route {
-                        self.resolve_route_target(&egress_id)
-                    } else {
-                        None
-                    };
                     let egress_name = self.egress_name(&egress_id);
                     let _ = self
                         .notification_tx
@@ -1021,7 +1153,7 @@ impl<R: Repository> ControlService<R> {
                         });
                     ControlResponse::PendingResolved {
                         action: chosen,
-                        route_target,
+                        route_target: None,
                     }
                 } else {
                     ControlResponse::Error("pending decision not found".to_string())
@@ -1343,6 +1475,71 @@ impl<R: Repository> ControlService<R> {
                     matched_sets: matched,
                 }
             }
+            ControlRequest::ListRouteRules => ControlResponse::RouteRuleList {
+                rules: self.repo.list_route_rules(),
+                default_egress_id: self.repo.get_default_route(),
+            },
+            ControlRequest::AddRouteRule(mut rule) => {
+                let existing = self.repo.get_route_rule(&rule.id);
+                if rule.priority == 0.0 {
+                    match existing {
+                        Some(prior) => rule.priority = prior.priority,
+                        None => {
+                            let seq = self.next_route_seq();
+                            rule.priority = seed_route_priority(&rule, seq);
+                        }
+                    }
+                }
+                if let DestinationMatcher::RuleSet { set_id } = &rule.destination {
+                    if let Some(id) = normalize_set_id(set_id) {
+                        if !self.sets.contains(&id) {
+                            match self.repo.get_rule_set(&id) {
+                                Some(meta) => {
+                                    let _ = self.sets.ensure(&meta);
+                                }
+                                None => self.sets.mark_missing(&id),
+                            }
+                        }
+                    }
+                }
+                self.repo.upsert_route_rule(rule);
+                self.routing_revision = self.routing_revision.wrapping_add(1);
+                ControlResponse::Ok
+            }
+            ControlRequest::DeleteRouteRule { id } => {
+                if self.repo.delete_route_rule(&id) {
+                    self.routing_revision = self.routing_revision.wrapping_add(1);
+                    ControlResponse::Ok
+                } else {
+                    ControlResponse::Error("route rule not found".to_string())
+                }
+            }
+            ControlRequest::MoveRouteRule {
+                id,
+                before_id,
+                after_id,
+            } => {
+                if self.move_route_rule(&id, before_id.as_deref(), after_id.as_deref()) {
+                    self.routing_revision = self.routing_revision.wrapping_add(1);
+                    ControlResponse::Ok
+                } else {
+                    ControlResponse::Error("route rule not found".to_string())
+                }
+            }
+            ControlRequest::SetDefaultRoute { egress_id } => {
+                if let Some(id) = &egress_id {
+                    if self.repo.get_egress(id).is_none() {
+                        return ControlResponse::Error(format!("egress '{id}' not found"));
+                    }
+                }
+                self.repo.set_default_route(egress_id);
+                self.routing_revision = self.routing_revision.wrapping_add(1);
+                ControlResponse::Ok
+            }
+            ControlRequest::Explain { flow } => match self.explain_flow(&flow, self.now_secs) {
+                Ok(result) => ControlResponse::Explain(result),
+                Err(e) => ControlResponse::Error(e),
+            },
         };
         histogram!("netkeep.control.request.duration", "type" => request_type)
             .record(handle_start.elapsed().as_secs_f64());
@@ -1384,7 +1581,8 @@ impl<R: Repository> ControlService<R> {
         }
 
         let rules = self.repo.list_rules();
-        self.prepare_sets(&rules, self.now_secs);
+        let route_rules = self.repo.list_route_rules();
+        self.prepare_sets(&rules, &route_rules, self.now_secs);
         let pending = self.decision_engine.list_pending();
         let mut swept: u64 = 0;
         for p in pending {
@@ -1416,20 +1614,16 @@ impl<R: Repository> ControlService<R> {
                 p.flow.domain_source
             );
             swept += 1;
-            self.decision_engine.resolve_pending(
-                &p.id,
-                resolved.action.clone(),
-                resolved.egress_id.clone(),
-            );
+            self.decision_engine
+                .resolve_pending(&p.id, resolved.action.clone(), None);
             self.drop_pending(&p.id);
-            let egress_name = self.egress_name(&resolved.egress_id);
             let _ = self
                 .notification_tx
                 .send(PushNotification::PendingResolved {
                     pending_id: p.id,
                     action: resolved.action,
-                    egress_id: resolved.egress_id,
-                    egress_name,
+                    egress_id: None,
+                    egress_name: None,
                 });
         }
         if swept > 0 {
@@ -1564,6 +1758,171 @@ impl<R: Repository> ControlService<R> {
         }
     }
 
+    /// One pure explanation of how `flow` would be decided right now.
+    ///
+    /// Uses the same `resolve_action`, `resolve_route` and target-availability
+    /// check as the packet path, so `netkeep-cli explain`, the Settings
+    /// Explain view and the decision dialog's prediction cannot disagree with
+    /// what `register` does. Read-only: no events, no pending, no alerts.
+    pub fn explain_flow(
+        &mut self,
+        flow: &FlowContext,
+        now_secs: u64,
+    ) -> Result<control_api::ExplainResult, String> {
+        let rules = self.repo.list_rules();
+        let route_rules = self.repo.list_route_rules();
+        self.prepare_sets(&rules, &route_rules, now_secs);
+        let resolved = resolve_action(&rules, flow, &self.sets);
+        let access = match &resolved {
+            Some(r) => control_api::AccessExplain {
+                rule_id: Some(r.rule_id.clone()),
+                action: r.action.clone(),
+                is_default: false,
+            },
+            None => control_api::AccessExplain {
+                rule_id: None,
+                action: RuleAction::Ask,
+                is_default: true,
+            },
+        };
+        let mut result = control_api::ExplainResult {
+            access: access.clone(),
+            routing: None,
+            egress_id: None,
+            target: None,
+            summary: String::new(),
+        };
+        match access.action {
+            RuleAction::Deny => {
+                result.summary = if access.is_default {
+                    "Denied — no dialog, no exit (default access: Deny).".to_string()
+                } else {
+                    "Denied — no dialog, no exit.".to_string()
+                };
+                return Ok(result);
+            }
+            RuleAction::Ask => {
+                result.summary = if access.is_default {
+                    "Dialog shown (default access: Ask). If allowed, routing decides the exit."
+                        .to_string()
+                } else {
+                    "Dialog shown (access rule: Ask). If allowed, routing decides the exit."
+                        .to_string()
+                };
+                return Ok(result);
+            }
+            RuleAction::Allow => {}
+        }
+        let default = self.repo.get_default_route();
+        let outcome =
+            policy_engine::resolve_route(&route_rules, default.as_deref(), flow, &self.sets);
+        let (rule_id, egress_id) = match outcome {
+            policy_engine::RouteOutcome::Matched { rule_id, egress_id } => {
+                (Some(rule_id), Some(egress_id))
+            }
+            policy_engine::RouteOutcome::Default { egress_id } => (None, egress_id),
+        };
+        let mut routing = control_api::RoutingExplain {
+            rule_id: rule_id.clone(),
+            egress_id: egress_id.clone(),
+            egress_name: None,
+            target: None,
+            egress_missing: false,
+            no_available_target: false,
+        };
+        let mut summary;
+        match &egress_id {
+            None => {
+                summary = "Allowed — exits via the system route (default exit).".to_string();
+            }
+            Some(id) => match self.repo.get_egress(id) {
+                None => {
+                    routing.egress_missing = true;
+                    summary = format!(
+                        "Allowed, but exit '{id}' does not exist — the connection is dropped."
+                    );
+                }
+                Some(egress) => {
+                    routing.egress_name = Some(egress.name.clone());
+                    let target = self.first_available_target(&egress);
+                    if target.is_none() && !egress.targets.is_empty() {
+                        routing.no_available_target = true;
+                        summary = format!(
+                            "Allowed, but exit '{}' has no available target — the connection is dropped.",
+                            egress.name
+                        );
+                    } else {
+                        routing.target = target.clone();
+                        result.target = target;
+                        summary = format!("Allowed — exits via {}.", egress.name);
+                    }
+                }
+            },
+        }
+        if summary.is_empty() {
+            summary = "Allowed.".to_string();
+        }
+        result.summary = summary;
+        result.routing = Some(routing);
+        result.egress_id = egress_id;
+        Ok(result)
+    }
+
+    fn next_route_seq(&mut self) -> i64 {
+        self.route_seq += 1;
+        self.route_seq
+    }
+
+    /// Reorder a routing rule via midpoint insertion, same rules as `MoveRule`.
+    fn move_route_rule(
+        &mut self,
+        id: &str,
+        before_id: Option<&str>,
+        after_id: Option<&str>,
+    ) -> bool {
+        let ordered = self.repo.list_route_rules();
+        if !ordered.iter().any(|r| r.id == id) {
+            return false;
+        }
+        let priority_of = |rid: &str| -> f64 {
+            ordered
+                .iter()
+                .find(|r| r.id == rid)
+                .map(|r| r.priority)
+                .unwrap_or(0.0)
+        };
+        let new_priority = match (before_id, after_id) {
+            (Some(before), Some(after)) => {
+                let p = (priority_of(before) + priority_of(after)) / 2.0;
+                if p == priority_of(before) || p == priority_of(after) || !p.is_finite() {
+                    if self.repo.rebalance_route_priorities().is_none() {
+                        return false;
+                    }
+                    let ordered = self.repo.list_route_rules();
+                    let get = |rid: &str| {
+                        ordered
+                            .iter()
+                            .find(|r| r.id == rid)
+                            .map(|r| r.priority)
+                            .unwrap_or(0.0)
+                    };
+                    (get(before) + get(after)) / 2.0
+                } else {
+                    p
+                }
+            }
+            (None, Some(_)) => {
+                let top = ordered.first().map(|r| r.priority).unwrap_or(1.0);
+                top + 1.0
+            }
+            _ => {
+                let bottom = ordered.last().map(|r| r.priority).unwrap_or(1.0);
+                (bottom - 1.0).max(0.0001)
+            }
+        };
+        self.repo.set_route_rule_priority(id, new_priority)
+    }
+
     /// Reorder a rule via midpoint insertion. `before_id` is the
     /// rule that should sit above the moved rule afterwards, `after_id` the
     /// one below. Both `None` → move to the very bottom.
@@ -1663,6 +2022,55 @@ impl<R: Repository> ControlService<R> {
     }
 }
 
+/// Seed a routing rule's priority from the same restriction ladder as access
+/// rules, with a recency fraction from the routing creation counter.
+pub fn seed_route_priority(rule: &RouteRule, creation_seq: i64) -> f64 {
+    let as_access = Rule {
+        id: rule.id.clone(),
+        enabled: rule.enabled,
+        action: RuleAction::Allow,
+        duration: rule.duration,
+        process_name: rule.process_name.clone(),
+        process_exe: rule.process_exe.clone(),
+        destination: rule.destination.clone(),
+        priority: 0.0,
+    };
+    seed_priority(&as_access, creation_seq, ProcessPriority::High)
+}
+
+/// The `policy:` line for a rule decision.
+///
+/// Grammar: `policy: id=<access rule> action=<Allow|Deny|Ask> process=...
+/// domain=... dst=... src=...` followed, when routing was consulted (Allow),
+/// by ` route_rule=<id|default> egress=<egress id or system>`.
+pub fn policy_line(
+    flow: &FlowContext,
+    rule_id: &str,
+    action: &RuleAction,
+    route_rule_id: Option<&str>,
+    egress_id: Option<&str>,
+) -> String {
+    let mut line = format!(
+        "policy: id={} action={:?} process={:?}{} domain={:?} dst={}:{} src=:{}",
+        rule_id,
+        action,
+        flow.process_name,
+        flow.app_name
+            .as_deref()
+            .map(|a| format!(" ({})", a))
+            .unwrap_or_default(),
+        flow.destination_domain,
+        flow.destination_ip,
+        flow.destination_port,
+        flow.source_port
+    );
+    if let Some(route_rule) = route_rule_id {
+        line.push_str(&format!(" route_rule={route_rule}"));
+        line.push_str(&format!(" egress={}", egress_id.unwrap_or("system")));
+    }
+    line
+}
+
 /// The `policy:` line for a kernel-owned socket.
 ///
 /// Same grammar as a rule decision — `id=`, `action=`, the matched fields — so
@@ -1709,13 +2117,14 @@ impl<R: Repository> FlowRegistrar for ControlService<R> {
 
     fn register(&mut self, flow: FlowContext, now_secs: u64) -> FlowDecision {
         let rules = self.repo.list_rules();
-        self.prepare_sets(&rules, now_secs);
+        let route_rules = self.repo.list_route_rules();
+        self.prepare_sets(&rules, &route_rules, now_secs);
         if let Some(resolved) = resolve_action(&rules, &flow, &self.sets) {
-            self.log_policy_match(&flow, &resolved, now_secs);
             if let Some(err) = &resolved.set_unavailable {
                 // The winning Access rule names a set that cannot be
                 // evaluated: fail closed (drop) under its own reason, and
                 // raise the alert once per load failure.
+                self.log_policy_match(&flow, &resolved, None, now_secs);
                 self.report_set_failure(err.set_id(), err.reason(), now_secs, "");
                 counter!(
                     "netkeep.control.immediate_verdicts",
@@ -1726,32 +2135,46 @@ impl<R: Repository> FlowRegistrar for ControlService<R> {
                 return FlowDecision::RuleSetUnavailable;
             }
             match resolved.action {
-                RuleAction::Allow | RuleAction::Deny | RuleAction::Route => {
-                    // `Ask` is the only other variant, so these two wrappers
-                    // are exhaustive by the time this arm runs.
-                    let action_str = if matches!(resolved.action, RuleAction::Deny) {
-                        "deny"
-                    } else if matches!(resolved.action, RuleAction::Route) {
-                        "route"
-                    } else {
-                        "allow"
-                    };
-                    counter!("netkeep.control.immediate_verdicts", "action" => action_str)
+                RuleAction::Allow => {
+                    // Routing runs only after access is Allow. A Deny or Ask
+                    // never consults the routing list.
+                    let r = self.route_allowed_flow(&flow);
+                    self.log_policy_match(&flow, &resolved, Some(&r), now_secs);
+                    counter!("netkeep.control.immediate_verdicts", "action" => "allow")
                         .increment(1);
-                    let route_target = if resolved.action == RuleAction::Route {
-                        self.resolve_route_target(&resolved.egress_id)
-                    } else {
-                        None
-                    };
-                    let state = if matches!(resolved.action, RuleAction::Deny) {
-                        FlowState::Denied
-                    } else {
-                        FlowState::Allowed
-                    };
-                    self.record_event(&flow, state, now_secs);
-                    return FlowDecision::Immediate(resolved.action, route_target);
+                    match r.failure {
+                        Some(RouteFailure::EgressMissing) => {
+                            counter!(
+                                "netkeep.control.immediate_verdicts",
+                                "action" => "route_egress_missing"
+                            )
+                            .increment(1);
+                            self.record_event(&flow, FlowState::Denied, now_secs);
+                            return FlowDecision::RouteEgressMissing;
+                        }
+                        Some(RouteFailure::NoAvailableTarget) => {
+                            counter!(
+                                "netkeep.control.immediate_verdicts",
+                                "action" => "no_target"
+                            )
+                            .increment(1);
+                            self.record_event(&flow, FlowState::Denied, now_secs);
+                            return FlowDecision::NoAvailableTarget;
+                        }
+                        None => {}
+                    }
+                    self.record_event(&flow, FlowState::Allowed, now_secs);
+                    return FlowDecision::Immediate(RuleAction::Allow, r.target);
                 }
-                RuleAction::Ask => {}
+                RuleAction::Deny => {
+                    self.log_policy_match(&flow, &resolved, None, now_secs);
+                    counter!("netkeep.control.immediate_verdicts", "action" => "deny").increment(1);
+                    self.record_event(&flow, FlowState::Denied, now_secs);
+                    return FlowDecision::Immediate(RuleAction::Deny, None);
+                }
+                RuleAction::Ask => {
+                    self.log_policy_match(&flow, &resolved, None, now_secs);
+                }
             }
         }
         // Kernel-owned sockets have no app to ask about, and the SNI deferral
@@ -1787,7 +2210,7 @@ impl<R: Repository> FlowRegistrar for ControlService<R> {
         {
             DecisionOutcome::Immediate(action) => {
                 let state = match &action {
-                    RuleAction::Allow | RuleAction::Route => FlowState::Allowed,
+                    RuleAction::Allow => FlowState::Allowed,
                     RuleAction::Deny | RuleAction::Ask => FlowState::Denied,
                 };
                 self.record_event(&flow, state, now_secs);
@@ -1824,8 +2247,8 @@ mod tests {
     use control_api::{ControlRequest, ControlResponse};
     use core_types::{
         DestinationMatcher, DomainSource, Egress, EgressAlertKind, FlowContext, FlowDirection,
-        FlowState, ProcessPriority, RouteTarget, Rule, RuleAction, RuleDuration, TargetState,
-        TransportProtocol,
+        FlowState, ProcessPriority, RouteRule, RouteTarget, Rule, RuleAction, RuleDuration,
+        TargetState, TransportProtocol,
     };
     use state_store::{InMemoryRuleRepository, ProxyRepository, RuleSetRepository};
     use std::sync::Arc;
@@ -1846,7 +2269,6 @@ mod tests {
             process_name: None,
             process_exe: None,
             destination: DestinationMatcher::DomainExact("example.com".to_string()),
-            egress_id: None,
             priority: 5.0,
         }
     }
@@ -2738,6 +3160,7 @@ mod tests {
             pending_id: first,
             action: RuleAction::Allow,
             rule,
+            route_rule: None,
         });
 
         assert!(
@@ -2758,6 +3181,7 @@ mod tests {
             pending_id: curl_pending,
             action: RuleAction::Allow,
             rule,
+            route_rule: None,
         });
         assert!(
             matches!(response, ControlResponse::PendingResolved { .. }),
@@ -2788,6 +3212,7 @@ mod tests {
             pending_id: first,
             action: RuleAction::Allow,
             rule,
+            route_rule: None,
         });
 
         assert!(
@@ -2811,6 +3236,7 @@ mod tests {
             pending_id: answered,
             action: RuleAction::Allow,
             rule,
+            route_rule: None,
         });
 
         assert!(
@@ -2927,18 +3353,47 @@ mod tests {
         }
     }
 
-    fn route_rule_for(egress_id: &str, domain: &str) -> Rule {
+    fn allow_rule_for(domain: &str) -> Rule {
         Rule {
-            id: format!("rule-{egress_id}"),
+            id: "allow-curl".to_string(),
             enabled: true,
-            action: RuleAction::Route,
+            action: RuleAction::Allow,
             duration: RuleDuration::UntilRestart,
             process_name: None,
             process_exe: None,
             destination: DestinationMatcher::DomainExact(domain.to_string()),
-            egress_id: Some(egress_id.to_string()),
             priority: 5.0,
         }
+    }
+
+    fn route_rule_for(egress_id: &str, domain: &str) -> RouteRule {
+        RouteRule {
+            id: format!("route-{egress_id}"),
+            enabled: true,
+            duration: RuleDuration::UntilRestart,
+            process_name: None,
+            process_exe: None,
+            destination: DestinationMatcher::DomainExact(domain.to_string()),
+            egress_id: egress_id.to_string(),
+            priority: 5.0,
+        }
+    }
+
+    /// Allow the flow's destination and route it through `egress_id`.
+    fn allow_and_route(service: &mut ControlService<InMemoryRuleRepository>, egress_id: &str) {
+        assert_eq!(
+            service.handle(ControlRequest::AddRule(allow_rule_for(&format!(
+                "{egress_id}.example.com"
+            )))),
+            ControlResponse::Ok
+        );
+        assert_eq!(
+            service.handle(ControlRequest::AddRouteRule(route_rule_for(
+                egress_id,
+                &format!("{egress_id}.example.com")
+            ))),
+            ControlResponse::Ok
+        );
     }
 
     fn enabled_proxy(id: &str) -> core_types::ProxyConfig {
@@ -2973,15 +3428,12 @@ mod tests {
             ],
         )));
         let flow = route_flow_to("eg-vpn");
-        service.handle(ControlRequest::AddRule(route_rule_for(
-            "eg-vpn",
-            "eg-vpn.example.com",
-        )));
+        allow_and_route(&mut service, "eg-vpn");
 
         let before = service.register(flow.clone(), 10);
         assert_eq!(
             before,
-            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-a".into()))),
+            FlowDecision::Immediate(RuleAction::Allow, Some(RouteTarget::Proxy("px-a".into()))),
             "the first target in the list wins by default"
         );
 
@@ -2997,7 +3449,7 @@ mod tests {
         let after = service.register(second, 11);
         assert_eq!(
             after,
-            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-b".into()))),
+            FlowDecision::Immediate(RuleAction::Allow, Some(RouteTarget::Proxy("px-b".into()))),
             "the chosen target must be used by the packet path"
         );
     }
@@ -3099,10 +3551,7 @@ mod tests {
             vec![RouteTarget::Proxy("px1".into())],
         )));
         let flow = route_flow_to("eg-vpn");
-        service.handle(ControlRequest::AddRule(route_rule_for(
-            "eg-vpn",
-            "eg-vpn.example.com",
-        )));
+        allow_and_route(&mut service, "eg-vpn");
 
         service.handle(ControlRequest::AddEgressTarget {
             egress_id: "eg-vpn".into(),
@@ -3111,7 +3560,7 @@ mod tests {
 
         assert_eq!(
             service.register(flow, 10),
-            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px1".into()))),
+            FlowDecision::Immediate(RuleAction::Allow, Some(RouteTarget::Proxy("px1".into()))),
             "the target traffic was already using must win"
         );
     }
@@ -3220,10 +3669,7 @@ mod tests {
             ],
         )));
         let flow = route_flow_to("eg-vpn");
-        service.handle(ControlRequest::AddRule(route_rule_for(
-            "eg-vpn",
-            "eg-vpn.example.com",
-        )));
+        allow_and_route(&mut service, "eg-vpn");
 
         service.handle(ControlRequest::RemoveEgressTarget {
             egress_id: "eg-vpn".into(),
@@ -3232,7 +3678,7 @@ mod tests {
 
         assert_eq!(
             service.register(flow, 10),
-            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-b".into()))),
+            FlowDecision::Immediate(RuleAction::Allow, Some(RouteTarget::Proxy("px-b".into()))),
             "the packet path must use the target that is still there"
         );
     }
@@ -3311,14 +3757,11 @@ mod tests {
                 RouteTarget::Proxy("px-b".into()),
             ],
         )));
-        service.handle(ControlRequest::AddRule(route_rule_for(
-            "eg-vpn",
-            "eg-vpn.example.com",
-        )));
+        allow_and_route(&mut service, "eg-vpn");
         let decision = service.register(route_flow_to("eg-vpn"), 10);
         assert_eq!(
             decision,
-            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-b".into()))),
+            FlowDecision::Immediate(RuleAction::Allow, Some(RouteTarget::Proxy("px-b".into()))),
             "the first target is down in the health map, so the next one must be used"
         );
     }
@@ -3339,20 +3782,17 @@ mod tests {
                 RouteTarget::Proxy("px-a".into()),
             ],
         )));
-        service.handle(ControlRequest::AddRule(route_rule_for(
-            "eg-vpn",
-            "eg-vpn.example.com",
-        )));
+        allow_and_route(&mut service, "eg-vpn");
         let before = service.register(route_flow_to("eg-vpn"), 10);
         assert_eq!(
             before,
-            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-a".into())))
+            FlowDecision::Immediate(RuleAction::Allow, Some(RouteTarget::Proxy("px-a".into())))
         );
         health.write(|h| h.apply_link("wg0", 4, TargetState::Up));
         let after = service.register(route_flow_to("eg-vpn"), 11);
         assert_eq!(
             after,
-            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Tun("wg0".into())))
+            FlowDecision::Immediate(RuleAction::Allow, Some(RouteTarget::Tun("wg0".into())))
         );
     }
 
@@ -3366,12 +3806,9 @@ mod tests {
             "eg-vpn",
             vec![RouteTarget::Tun("wg0".into())],
         )));
-        service.handle(ControlRequest::AddRule(route_rule_for(
-            "eg-vpn",
-            "eg-vpn.example.com",
-        )));
+        allow_and_route(&mut service, "eg-vpn");
         let decision = service.register(route_flow_to("eg-vpn"), 10);
-        assert_eq!(decision, FlowDecision::Immediate(RuleAction::Route, None));
+        assert_eq!(decision, FlowDecision::NoAvailableTarget);
         let alert = service
             .egress_alert_records()
             .into_iter()
@@ -3395,10 +3832,7 @@ mod tests {
             "eg-vpn",
             vec![RouteTarget::Tun("wg0".into())],
         )));
-        service.handle(ControlRequest::AddRule(route_rule_for(
-            "eg-vpn",
-            "eg-vpn.example.com",
-        )));
+        allow_and_route(&mut service, "eg-vpn");
         // 500 decisions inside one publish interval: the alert is recorded,
         // counted and the detail is built on the first one; the rest only bump
         // the count.
@@ -3471,15 +3905,12 @@ mod tests {
                 RouteTarget::Proxy("px-b".into()),
             ],
         )));
-        service.handle(ControlRequest::AddRule(route_rule_for(
-            "eg-vpn",
-            "eg-vpn.example.com",
-        )));
+        allow_and_route(&mut service, "eg-vpn");
         // No tests have run: both proxies are usable.
         let before = service.register(route_flow_to("eg-vpn"), 10);
         assert_eq!(
             before,
-            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-a".into())))
+            FlowDecision::Immediate(RuleAction::Allow, Some(RouteTarget::Proxy("px-a".into())))
         );
         // Record a failed test for px-a, as the daemon's TestRouteTarget
         // handler does after the probe fails.
@@ -3492,7 +3923,7 @@ mod tests {
         let after = service.register(route_flow_to("eg-vpn"), 11);
         assert_eq!(
             after,
-            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-b".into()))),
+            FlowDecision::Immediate(RuleAction::Allow, Some(RouteTarget::Proxy("px-b".into()))),
             "a proxy whose last test failed is skipped on the next decision"
         );
     }
@@ -3513,21 +3944,18 @@ mod tests {
             ],
         )));
         service.handle(ControlRequest::UpsertProxy(enabled_proxy("px-b")));
-        service.handle(ControlRequest::AddRule(route_rule_for(
-            "eg-vpn",
-            "eg-vpn.example.com",
-        )));
+        allow_and_route(&mut service, "eg-vpn");
         service.record_proxy_test("px-a", false);
         assert_eq!(
             service.register(route_flow_to("eg-vpn"), 10),
-            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-b".into())))
+            FlowDecision::Immediate(RuleAction::Allow, Some(RouteTarget::Proxy("px-b".into())))
         );
         // The user fixes the proxy address: the old failure must not stick.
         px.host = "10.0.0.9".into();
         service.handle(ControlRequest::UpsertProxy(px));
         assert_eq!(
             service.register(route_flow_to("eg-vpn"), 11),
-            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-a".into()))),
+            FlowDecision::Immediate(RuleAction::Allow, Some(RouteTarget::Proxy("px-a".into()))),
             "editing a proxy clears its previous test result"
         );
         service.record_proxy_test("px-a", false);
@@ -3536,7 +3964,7 @@ mod tests {
         service.handle(ControlRequest::UpsertProxy(enabled_proxy("px-a")));
         assert_eq!(
             service.register(route_flow_to("eg-vpn"), 12),
-            FlowDecision::Immediate(RuleAction::Route, Some(RouteTarget::Proxy("px-a".into()))),
+            FlowDecision::Immediate(RuleAction::Allow, Some(RouteTarget::Proxy("px-a".into()))),
             "a deleted and re-created proxy starts without a stale failure"
         );
     }

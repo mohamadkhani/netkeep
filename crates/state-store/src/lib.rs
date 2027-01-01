@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use core_types::{
     DestinationMatcher, Egress, FlowEvent, FlowState, PendingDecision, ProxyAuth, ProxyConfig,
-    ProxyProtocol, RouteTarget, Rule, RuleAction, RuleDuration, RuleSetFormat, RuleSetMeta,
-    TransportProtocol,
+    ProxyProtocol, RouteRule, RouteTarget, Rule, RuleAction, RuleDuration, RuleSetFormat,
+    RuleSetMeta, TransportProtocol,
 };
 use rusqlite::{params, Connection};
 
@@ -107,6 +107,27 @@ pub trait RuleSetRepository {
 }
 
 // ---------------------------------------------------------------------------
+// RouteRepository — routing rules and the pinned default exit
+// ---------------------------------------------------------------------------
+
+pub trait RouteRepository {
+    fn upsert_route_rule(&mut self, rule: RouteRule);
+    fn get_route_rule(&self, id: &str) -> Option<RouteRule>;
+    /// Routing rules in evaluation order: `priority DESC`, ties by
+    /// lexicographically greater id.
+    fn list_route_rules(&self) -> Vec<RouteRule>;
+    fn delete_route_rule(&mut self, id: &str) -> bool;
+    fn set_route_rule_priority(&mut self, id: &str, priority: f64) -> bool;
+    /// Rewrite all routing-rule priorities evenly, preserving order.
+    fn rebalance_route_priorities(&mut self) -> Option<usize>;
+    /// Remove routing rules with `duration == UntilRestart`.
+    fn purge_session_route_rules(&mut self);
+    /// Pinned default exit (`None` = system route).
+    fn get_default_route(&self) -> Option<String>;
+    fn set_default_route(&mut self, egress_id: Option<String>);
+}
+
+// ---------------------------------------------------------------------------
 // Combined supertrait used by ControlService
 // ---------------------------------------------------------------------------
 
@@ -117,6 +138,7 @@ pub trait Repository:
     + EgressRepository
     + ProxyRepository
     + RuleSetRepository
+    + RouteRepository
 {
 }
 impl<
@@ -125,7 +147,8 @@ impl<
             + PendingRepository
             + EgressRepository
             + ProxyRepository
-            + RuleSetRepository,
+            + RuleSetRepository
+            + RouteRepository,
     > Repository for T
 {
 }
@@ -142,6 +165,8 @@ pub struct InMemoryRuleRepository {
     egresses: HashMap<String, Egress>,
     proxies: HashMap<String, ProxyConfig>,
     rule_sets: HashMap<String, RuleSetMeta>,
+    route_rules: HashMap<String, RouteRule>,
+    default_route: Option<String>,
     /// Mirrors SQLite's rowid: monotonic across inserts, never decremented.
     creation_seq: i64,
 }
@@ -314,6 +339,64 @@ impl RuleSetRepository for InMemoryRuleRepository {
     }
 }
 
+impl RouteRepository for InMemoryRuleRepository {
+    fn upsert_route_rule(&mut self, rule: RouteRule) {
+        self.route_rules.insert(rule.id.clone(), rule);
+    }
+
+    fn get_route_rule(&self, id: &str) -> Option<RouteRule> {
+        self.route_rules.get(id).cloned()
+    }
+
+    fn list_route_rules(&self) -> Vec<RouteRule> {
+        let mut rules: Vec<RouteRule> = self.route_rules.values().cloned().collect();
+        rules.sort_by(|a, b| {
+            b.priority
+                .partial_cmp(&a.priority)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        rules
+    }
+
+    fn delete_route_rule(&mut self, id: &str) -> bool {
+        self.route_rules.remove(id).is_some()
+    }
+
+    fn set_route_rule_priority(&mut self, id: &str, priority: f64) -> bool {
+        match self.route_rules.get_mut(id) {
+            Some(rule) => {
+                rule.priority = priority;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn rebalance_route_priorities(&mut self) -> Option<usize> {
+        let ordered: Vec<String> = self.list_route_rules().into_iter().map(|r| r.id).collect();
+        for (i, id) in ordered.iter().enumerate() {
+            if let Some(rule) = self.route_rules.get_mut(id) {
+                rule.priority = 1000.0 - i as f64;
+            }
+        }
+        Some(ordered.len())
+    }
+
+    fn purge_session_route_rules(&mut self) {
+        self.route_rules
+            .retain(|_, v| v.duration == RuleDuration::Permanent);
+    }
+
+    fn get_default_route(&self) -> Option<String> {
+        self.default_route.clone()
+    }
+
+    fn set_default_route(&mut self, egress_id: Option<String>) {
+        self.default_route = egress_id;
+    }
+}
+
 impl ProxyRepository for InMemoryRuleRepository {
     fn upsert_proxy(&mut self, proxy: &ProxyConfig) {
         self.proxies.insert(proxy.id.clone(), proxy.clone());
@@ -415,6 +498,21 @@ impl SqliteRuleRepository {
                  digest TEXT NOT NULL,
                  entry_count INTEGER NOT NULL DEFAULT 0,
                  updated_at_secs INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS route_rules (
+                 id TEXT PRIMARY KEY,
+                 enabled INTEGER NOT NULL,
+                 duration INTEGER NOT NULL,
+                 process_name TEXT NULL,
+                 process_exe TEXT NULL,
+                 destination_kind INTEGER NOT NULL,
+                 destination_value TEXT NOT NULL,
+                 egress_id TEXT NOT NULL,
+                 priority REAL NOT NULL DEFAULT 1.0
+             );
+             CREATE TABLE IF NOT EXISTS routing_default (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 egress_id TEXT NULL
              );",
         )
         .map_err(|e| e.to_string())?;
@@ -442,6 +540,7 @@ impl SqliteRuleRepository {
         // not on every open (a legitimately seeded first catch-all rule is
         // also exactly 1.0, so the value alone can't be the marker).
         const PRIORITY_MIGRATION_VERSION: i64 = 2;
+        const ROUTING_SPLIT_MIGRATION_VERSION: i64 = 3;
         let current_version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap_or(0);
@@ -451,6 +550,12 @@ impl SqliteRuleRepository {
             let _ = repo
                 .conn
                 .pragma_update(None, "user_version", PRIORITY_MIGRATION_VERSION);
+        }
+        if current_version < ROUTING_SPLIT_MIGRATION_VERSION {
+            repo.migrate_route_rules();
+            let _ = repo
+                .conn
+                .pragma_update(None, "user_version", ROUTING_SPLIT_MIGRATION_VERSION);
         }
         Ok(repo)
     }
@@ -463,16 +568,17 @@ fn action_to_i64(action: &RuleAction) -> i64 {
         RuleAction::Allow => 1,
         RuleAction::Deny => 2,
         RuleAction::Ask => 3,
-        RuleAction::Route => 4,
     }
 }
 
+/// Legacy `action = 4` is `Route`, which the routing-split migration removes
+/// from the `rules` table. It is never written again; rows that still carry
+/// it (pre-migration DBs) are rewritten by `migrate_route_rules`.
 fn i64_to_action(v: i64) -> Option<RuleAction> {
     match v {
         1 => Some(RuleAction::Allow),
         2 => Some(RuleAction::Deny),
         3 => Some(RuleAction::Ask),
-        4 => Some(RuleAction::Route),
         _ => None,
     }
 }
@@ -681,7 +787,6 @@ fn map_rule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Rule> {
         process_name: row.get(4)?,
         process_exe: row.get(8)?,
         destination,
-        egress_id: row.get(7)?,
         priority: row.get::<_, f64>(9)?,
     })
 }
@@ -710,7 +815,7 @@ impl RuleRepository for SqliteRuleRepository {
                 rule.process_name,
                 destination_kind,
                 destination_value,
-                rule.egress_id,
+                Option::<String>::None,
                 rule.process_exe,
                 rule.priority,
             ],
@@ -739,7 +844,6 @@ impl RuleRepository for SqliteRuleRepository {
             process_name: row.get(4).ok()?,
             process_exe: row.get(8).ok()?,
             destination,
-            egress_id: row.get(7).ok()?,
             priority: row.get(9).ok()?,
         })
     }
@@ -931,6 +1035,267 @@ impl PendingRepository for SqliteRuleRepository {
 }
 
 // --- EgressRepository impl ---
+
+impl SqliteRuleRepository {
+    /// Eager migration for the access/routing split (PRAGMA user_version 3).
+    ///
+    /// Every legacy `action = 4` (Route) row becomes an Allow rule plus a
+    /// `RouteRule` with the same process, destination, duration and egress.
+    /// The route rule keeps the original priority; the Allow rule is
+    /// re-seeded from the ladder so it does not sit above access rules it
+    /// used to outrank only because of its route slot. A Route row with no
+    /// egress converts to the Allow rule alone (there is nothing to route
+    /// through); the count is returned for the caller's log line.
+    pub fn migrate_route_rules(&self) -> usize {
+        let mut stmt = match self.conn.prepare(
+            "SELECT id, enabled, duration, process_name, process_exe, destination_kind, destination_value, egress_id, priority
+             FROM rules WHERE action = 4 ORDER BY rowid ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return 0,
+        };
+        struct LegacyRoute {
+            id: String,
+            enabled: bool,
+            duration: RuleDuration,
+            process_name: Option<String>,
+            process_exe: Option<String>,
+            destination: DestinationMatcher,
+            egress_id: Option<String>,
+            priority: f64,
+        }
+        let rows: Vec<LegacyRoute> = match stmt.query_map([], |row| {
+            let duration = i64_to_duration(row.get::<_, i64>(2)?).ok_or(
+                rusqlite::Error::InvalidColumnType(
+                    2,
+                    "duration".to_string(),
+                    rusqlite::types::Type::Integer,
+                ),
+            )?;
+            let destination = parts_to_destination(row.get::<_, i64>(5)?, row.get::<_, String>(6)?)
+                .ok_or(rusqlite::Error::InvalidColumnType(
+                    5,
+                    "destination_kind".to_string(),
+                    rusqlite::types::Type::Integer,
+                ))?;
+            Ok(LegacyRoute {
+                id: row.get(0)?,
+                enabled: row.get::<_, i64>(1)? != 0,
+                duration,
+                process_name: row.get(3)?,
+                process_exe: row.get(4)?,
+                destination,
+                egress_id: row.get(7)?,
+                priority: row.get(8)?,
+            })
+        }) {
+            Ok(m) => m.filter_map(Result::ok).collect(),
+            Err(_) => return 0,
+        };
+        let mut converted = 0usize;
+        for legacy in rows {
+            let allow = Rule {
+                id: legacy.id.clone(),
+                enabled: legacy.enabled,
+                action: RuleAction::Allow,
+                duration: legacy.duration,
+                process_name: legacy.process_name.clone(),
+                process_exe: legacy.process_exe.clone(),
+                destination: legacy.destination.clone(),
+                priority: legacy.priority,
+            };
+            let seq: i64 = self
+                .conn
+                .query_row(
+                    "SELECT rowid FROM rules WHERE id = ?1",
+                    params![legacy.id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let seeded =
+                policy_engine::seed_priority(&allow, seq, core_types::ProcessPriority::High);
+            let (dk, dv) = destination_to_parts(&legacy.destination);
+            let _ = self.conn.execute(
+                "UPDATE rules SET action = 1, priority = ?1 WHERE id = ?2",
+                params![seeded, legacy.id],
+            );
+            if let Some(egress_id) = legacy.egress_id.filter(|e| !e.trim().is_empty()) {
+                let route = RouteRule {
+                    id: legacy.id.clone(),
+                    enabled: legacy.enabled,
+                    process_name: legacy.process_name,
+                    process_exe: legacy.process_exe,
+                    destination: legacy.destination,
+                    egress_id,
+                    duration: legacy.duration,
+                    priority: legacy.priority,
+                };
+                let (_, route_dv) = destination_to_parts(&route.destination);
+                let _ = self.conn.execute(
+                    "INSERT OR REPLACE INTO route_rules (id, enabled, duration, process_name, process_exe, destination_kind, destination_value, egress_id, priority)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        route.id,
+                        if route.enabled { 1i64 } else { 0i64 },
+                        duration_to_i64(route.duration),
+                        route.process_name,
+                        route.process_exe,
+                        dk,
+                        route_dv,
+                        route.egress_id,
+                        route.priority,
+                    ],
+                );
+            } else {
+                let _ = &dv;
+            }
+            converted += 1;
+        }
+        converted
+    }
+}
+
+fn map_route_rule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RouteRule> {
+    let duration =
+        i64_to_duration(row.get::<_, i64>(2)?).ok_or(rusqlite::Error::InvalidColumnType(
+            2,
+            "duration".to_string(),
+            rusqlite::types::Type::Integer,
+        ))?;
+    let destination = parts_to_destination(row.get::<_, i64>(5)?, row.get::<_, String>(6)?).ok_or(
+        rusqlite::Error::InvalidColumnType(
+            5,
+            "destination_kind".to_string(),
+            rusqlite::types::Type::Integer,
+        ),
+    )?;
+    Ok(RouteRule {
+        id: row.get(0)?,
+        enabled: row.get::<_, i64>(1)? != 0,
+        process_name: row.get(3)?,
+        process_exe: row.get(4)?,
+        destination,
+        egress_id: row.get(7)?,
+        duration,
+        priority: row.get(8)?,
+    })
+}
+
+impl RouteRepository for SqliteRuleRepository {
+    fn upsert_route_rule(&mut self, rule: RouteRule) {
+        let (dk, dv) = destination_to_parts(&rule.destination);
+        let _ = self.conn.execute(
+            "INSERT INTO route_rules (id, enabled, duration, process_name, process_exe, destination_kind, destination_value, egress_id, priority)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                 enabled=excluded.enabled,
+                 duration=excluded.duration,
+                 process_name=excluded.process_name,
+                 process_exe=excluded.process_exe,
+                 destination_kind=excluded.destination_kind,
+                 destination_value=excluded.destination_value,
+                 egress_id=excluded.egress_id,
+                 priority=excluded.priority;",
+            params![
+                rule.id,
+                if rule.enabled { 1i64 } else { 0i64 },
+                duration_to_i64(rule.duration),
+                rule.process_name,
+                rule.process_exe,
+                dk,
+                dv,
+                rule.egress_id,
+                rule.priority,
+            ],
+        );
+    }
+
+    fn get_route_rule(&self, id: &str) -> Option<RouteRule> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, enabled, duration, process_name, process_exe, destination_kind, destination_value, egress_id, priority
+                 FROM route_rules WHERE id = ?1",
+            )
+            .ok()?;
+        let mut rows = stmt.query(params![id]).ok()?;
+        let row = rows.next().ok()??;
+        map_route_rule_row(row).ok()
+    }
+
+    fn list_route_rules(&self) -> Vec<RouteRule> {
+        let mut stmt = match self.conn.prepare(
+            "SELECT id, enabled, duration, process_name, process_exe, destination_kind, destination_value, egress_id, priority
+             FROM route_rules ORDER BY priority DESC, id DESC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows: Vec<RouteRule> = match stmt.query_map([], map_route_rule_row) {
+            Ok(m) => m.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        };
+        rows
+    }
+
+    fn delete_route_rule(&mut self, id: &str) -> bool {
+        self.conn
+            .execute("DELETE FROM route_rules WHERE id = ?1", params![id])
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    fn set_route_rule_priority(&mut self, id: &str, priority: f64) -> bool {
+        self.conn
+            .execute(
+                "UPDATE route_rules SET priority = ?1 WHERE id = ?2",
+                params![priority, id],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    fn rebalance_route_priorities(&mut self) -> Option<usize> {
+        let ordered = self.list_route_rules();
+        let n = ordered.len();
+        let tx = self.conn.transaction().ok()?;
+        for (i, rule) in ordered.iter().enumerate() {
+            tx.execute(
+                "UPDATE route_rules SET priority = ?1 WHERE id = ?2",
+                params![1000.0 - i as f64, rule.id],
+            )
+            .ok()?;
+        }
+        tx.commit().ok()?;
+        Some(n)
+    }
+
+    fn purge_session_route_rules(&mut self) {
+        let _ = self.conn.execute(
+            "DELETE FROM route_rules WHERE duration = ?1",
+            params![duration_to_i64(RuleDuration::UntilRestart)],
+        );
+    }
+
+    fn get_default_route(&self) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT egress_id FROM routing_default WHERE id = 1",
+                [],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+    }
+
+    fn set_default_route(&mut self, egress_id: Option<String>) {
+        let _ = self.conn.execute(
+            "INSERT INTO routing_default (id, egress_id) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET egress_id = excluded.egress_id",
+            params![egress_id],
+        );
+    }
+}
 
 impl EgressRepository for SqliteRuleRepository {
     fn upsert_egress(&mut self, egress: &Egress) {
@@ -1379,7 +1744,6 @@ mod tests {
             process_name: Some("curl".to_string()),
             process_exe: None,
             destination: DestinationMatcher::DomainExact("example.com".to_string()),
-            egress_id: None,
             priority: 5.0,
         }
     }

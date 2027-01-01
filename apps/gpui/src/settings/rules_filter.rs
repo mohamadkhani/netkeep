@@ -15,7 +15,6 @@ pub struct RulesFilter {
     pub duration: Option<DurationFilter>,
     /// Some(enabled) / Some(disabled)
     pub status: Option<bool>,
-    pub route: Option<RouteFilter>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +22,6 @@ pub enum ActionFilter {
     Allow,
     Deny,
     Ask,
-    Route,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,19 +30,12 @@ pub enum DurationFilter {
     UntilRestart,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RouteFilter {
-    Unrouted,
-    Egress(String),
-}
-
 impl RulesFilter {
     pub fn is_active(&self) -> bool {
         !self.search.is_empty()
             || self.action.is_some()
             || self.duration.is_some()
             || self.status.is_some()
-            || self.route.is_some()
     }
 
     pub fn clear(&mut self) {
@@ -73,7 +64,6 @@ impl RulesFilter {
                         (RuleAction::Allow, ActionFilter::Allow)
                             | (RuleAction::Deny, ActionFilter::Deny)
                             | (RuleAction::Ask, ActionFilter::Ask)
-                            | (RuleAction::Route, ActionFilter::Route)
                     );
                     if !matches {
                         return false;
@@ -91,15 +81,6 @@ impl RulesFilter {
                 }
                 if let Some(status) = self.status {
                     if r.enabled != status {
-                        return false;
-                    }
-                }
-                if let Some(route) = &self.route {
-                    let matches = match route {
-                        RouteFilter::Unrouted => r.egress_id.is_none(),
-                        RouteFilter::Egress(id) => r.egress_id.as_deref() == Some(id.as_str()),
-                    };
-                    if !matches {
                         return false;
                     }
                 }

@@ -35,7 +35,6 @@ pub struct FacetSelects {
     pub action: gpui::Entity<SelectState<Vec<String>>>,
     pub duration: gpui::Entity<SelectState<Vec<String>>>,
     pub status: gpui::Entity<SelectState<Vec<String>>>,
-    pub route: gpui::Entity<SelectState<Vec<String>>>,
 }
 
 pub struct RulesToolbar<'a> {
@@ -78,8 +77,7 @@ impl<'a> RulesToolbar<'a> {
                 "Duration",
                 104.,
             ))
-            .child(facet(&self.facets.status, "filter-status", "Status", 104.))
-            .child(facet(&self.facets.route, "filter-route", "Route", 120.));
+            .child(facet(&self.facets.status, "filter-status", "Status", 104.));
 
         row = row.child(
             Label::new(format!("{} of {} rules", self.shown, self.total))

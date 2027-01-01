@@ -50,9 +50,10 @@ pub trait PacketSource {
 
 /// Decision returned by `FlowRegistrar` for a classified flow.
 ///
-/// For `Immediate(Route, Some(target))` the NFQUEUE processor calls
-/// `route_mark(&target)` and sets the fwmark before accepting the packet.
-/// `route_target` is `None` for all non-Route actions.
+/// For `Immediate(Allow, Some(target))` the flow passed access and routing
+/// chose `target`: the NFQUEUE processor calls `route_mark(&target)` and sets
+/// the fwmark before accepting the packet. `route_target` is `None` for all
+/// other actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlowDecision {
     Immediate(RuleAction, Option<RouteTarget>),
@@ -76,6 +77,15 @@ pub enum FlowDecision {
     /// (`rule_set_unavailable`) so an operator can tell it apart from a
     /// plain deny; the daemon raises a `RuleSetUnavailable` alert.
     RuleSetUnavailable,
+    /// Access allowed the flow, but the winning exit (a routing rule or the
+    /// default exit) names an egress that no longer exists. Dropped (fail
+    /// closed) under its own reason counter (`route_egress_missing`) and
+    /// never cached, so the flow is re-decided once the egress is restored.
+    RouteEgressMissing,
+    /// Access allowed the flow and the chosen egress exists, but none of its
+    /// targets is available. Dropped under its own reason counter
+    /// (`no_target`) and never cached.
+    NoAvailableTarget,
 }
 
 /// Registers a classified flow and returns an immediate or pending decision.
@@ -136,17 +146,18 @@ where
         let decision = self.registrar.register(flow, now_secs);
 
         let verdict = match &decision {
-            FlowDecision::Immediate(RuleAction::Allow, _) => EnforcementVerdict::Allow,
-            FlowDecision::Immediate(RuleAction::Route, Some(target)) => EnforcementVerdict::Route {
+            FlowDecision::Immediate(RuleAction::Allow, Some(target)) => EnforcementVerdict::Route {
                 target: target.clone(),
             },
+            FlowDecision::Immediate(RuleAction::Allow, None) => EnforcementVerdict::Allow,
+            FlowDecision::RouteEgressMissing | FlowDecision::NoAvailableTarget => {
+                EnforcementVerdict::Deny
+            }
             // Deferred-SNI handshake: no payload may flow until the ClientHello
             // is classified, but the bare connection setup passes.
             FlowDecision::DeferSni => EnforcementVerdict::Allow,
-            // Route with no resolved target, Deny, Ask, pending, or an
-            // unavailable rule set → drop (fail-close).
-            FlowDecision::Immediate(RuleAction::Route, None)
-            | FlowDecision::Immediate(RuleAction::Deny, _)
+            // Deny, Ask, pending, or an unavailable rule set → drop (fail-close).
+            FlowDecision::Immediate(RuleAction::Deny, _)
             | FlowDecision::Immediate(RuleAction::Ask, _)
             | FlowDecision::Pending { .. }
             | FlowDecision::RuleSetUnavailable => EnforcementVerdict::Deny,
@@ -1218,7 +1229,7 @@ mod tests {
         let mut p = processor(
             vec![event("f-route")],
             vec![FlowDecision::Immediate(
-                RuleAction::Route,
+                RuleAction::Allow,
                 Some(target.clone()),
             )],
         );

@@ -125,6 +125,11 @@ pub fn render(
 fn render_ps(response: &ControlResponse, filter: Option<&RuleFilter>) -> Result<String, String> {
     match response {
         ControlResponse::RuleList(rules) => ps_rules(rules, filter),
+        ControlResponse::RouteRuleList {
+            rules,
+            default_egress_id,
+        } => Ok(render_route_rules(rules, default_egress_id.as_deref())),
+        ControlResponse::Explain(result) => Ok(render_explain(result)),
         ControlResponse::PendingList(pendings) => ps_pending(pendings),
         ControlResponse::FlowList(flows) => ps_flows(flows),
         ControlResponse::EgressAlertList(rows) => render_alerts_flat(rows),
@@ -428,6 +433,11 @@ fn flat_header(header: &str) -> String {
 fn render_table(response: &ControlResponse, filter: Option<&RuleFilter>) -> Result<String, String> {
     match response {
         ControlResponse::RuleList(rules) => render_rules_table(rules, filter),
+        ControlResponse::RouteRuleList {
+            rules,
+            default_egress_id,
+        } => Ok(render_route_rules(rules, default_egress_id.as_deref())),
+        ControlResponse::Explain(result) => Ok(render_explain(result)),
         ControlResponse::PendingList(pendings) => render_pending_table(pendings),
         ControlResponse::FlowList(flows) => render_flows_table(flows),
         ControlResponse::EgressAlertList(rows) => render_alerts_flat(rows),
@@ -893,6 +903,11 @@ fn render_flat(response: &ControlResponse, filter: Option<&RuleFilter>) -> Resul
             }
             Ok(out)
         }
+        ControlResponse::RouteRuleList {
+            rules,
+            default_egress_id,
+        } => Ok(render_route_rules(rules, default_egress_id.as_deref())),
+        ControlResponse::Explain(result) => Ok(render_explain(result)),
         ControlResponse::PendingList(pendings) => render_pending_flat(pendings),
         ControlResponse::FlowList(flows) => render_flows_flat(flows),
         ControlResponse::EgressAlertList(rows) => render_alerts_flat(rows),
@@ -1063,6 +1078,11 @@ fn render_text(response: &ControlResponse, filter: Option<&RuleFilter>) -> Resul
             }
             Ok(out.trim_end().to_string())
         }
+        ControlResponse::RouteRuleList {
+            rules,
+            default_egress_id,
+        } => Ok(render_route_rules(rules, default_egress_id.as_deref())),
+        ControlResponse::Explain(result) => Ok(render_explain(result)),
         ControlResponse::PendingList(pendings) => {
             let mut out = String::new();
             if pendings.is_empty() {
@@ -1222,6 +1242,11 @@ fn render_text(response: &ControlResponse, filter: Option<&RuleFilter>) -> Resul
 fn render_md(response: &ControlResponse, filter: Option<&RuleFilter>) -> Result<String, String> {
     match response {
         ControlResponse::RuleList(rules) => render_rules_md(rules, filter),
+        ControlResponse::RouteRuleList {
+            rules,
+            default_egress_id,
+        } => Ok(render_route_rules(rules, default_egress_id.as_deref())),
+        ControlResponse::Explain(result) => Ok(render_explain(result)),
         ControlResponse::PendingList(pendings) => render_pending_md(pendings),
         ControlResponse::FlowList(flows) => render_flows_md(flows),
         ControlResponse::EgressAlertList(rows) => render_alerts_flat(rows),
@@ -1495,7 +1520,6 @@ fn format_action(action: &RuleAction) -> &'static str {
         RuleAction::Allow => "allow",
         RuleAction::Deny => "deny",
         RuleAction::Ask => "ask",
-        RuleAction::Route => "route",
     }
 }
 
@@ -1511,7 +1535,6 @@ fn format_verdict(action: &RuleAction) -> &'static str {
         RuleAction::Allow => "verdict: allow",
         RuleAction::Deny => "verdict: deny",
         RuleAction::Ask => "verdict: ask",
-        RuleAction::Route => "verdict: route",
     }
 }
 
@@ -1634,7 +1657,6 @@ mod rule_set_render_tests {
             destination: DestinationMatcher::RuleSet {
                 set_id: "geoip:ir".into(),
             },
-            egress_id: None,
             priority: 8.5,
         };
         rule.priority = 8.5;
@@ -1681,4 +1703,50 @@ mod rule_set_render_tests {
         let wm = crate::cmd::parse_destination("geosite:ads").expect("parse");
         assert_eq!(destination_str(&wm), "geosite:ads");
     }
+}
+
+/// Rendering for the routing list: one rule per line, then the pinned default
+/// exit. Shared by every output format so `netkeep-cli route list` is
+/// readable with or without colour.
+pub fn render_route_rules(
+    rules: &[core_types::RouteRule],
+    default_egress_id: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    for rule in rules {
+        out.push_str(&format!(
+            "route {} ({}) process={} destination={} egress={} duration={}\n",
+            rule.id,
+            if rule.enabled { "enabled" } else { "disabled" },
+            rule.process_name.as_deref().unwrap_or("-"),
+            destination_str(&rule.destination),
+            rule.egress_id,
+            format_duration(&rule.duration),
+        ));
+    }
+    out.push_str(&format!(
+        "default exit: {}\n",
+        default_egress_id.unwrap_or("system route")
+    ));
+    out
+}
+
+/// Rendering for `explain`: access decision, optional routing decision, then
+/// the one-line summary.
+pub fn render_explain(result: &control_api::ExplainResult) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "access: {} ({})\n",
+        format_action(&result.access.action),
+        result.access.rule_id.as_deref().unwrap_or("default")
+    ));
+    if let Some(routing) = &result.routing {
+        out.push_str(&format!(
+            "routing: {} -> {}\n",
+            routing.rule_id.as_deref().unwrap_or("default"),
+            routing.egress_id.as_deref().unwrap_or("system route")
+        ));
+    }
+    out.push_str(&result.summary);
+    out
 }

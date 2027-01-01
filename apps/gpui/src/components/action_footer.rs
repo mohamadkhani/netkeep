@@ -729,7 +729,7 @@ fn allow_button(button: ActionButton, selected_egress: Egress) -> gpui::AnyEleme
         state,
     } = button;
     let is_default = selected_egress.is_system_default;
-    let egress_id = if is_default {
+    let pinned_egress = if is_default {
         None
     } else {
         Some(selected_egress.id.clone())
@@ -772,31 +772,37 @@ fn allow_button(button: ActionButton, selected_egress: Egress) -> gpui::AnyEleme
                     }
                     let pid = pid.clone();
                     let mk_perm = make_permanent;
-                    let eid = egress_id.clone();
+                    let eid = pinned_egress.clone();
                     let dest = dest_matcher.clone();
                     let proc = rule_process_name.clone();
                     let proc_exe = rule_process_exe.clone();
                     cx.spawn(async move |cx| {
-                        let action = if eid.is_some() {
-                            RuleAction::Route
+                        let action = RuleAction::Allow;
+                        let duration = if mk_perm {
+                            RuleDuration::Permanent
                         } else {
-                            RuleAction::Allow
+                            RuleDuration::UntilRestart
                         };
                         let rule = Rule {
                             id: format!("ui-{}", daemon::unix_now()),
                             enabled: true,
                             action: action.clone(),
-                            duration: if mk_perm {
-                                RuleDuration::Permanent
-                            } else {
-                                RuleDuration::UntilRestart
-                            },
+                            duration,
+                            process_name: proc.clone(),
+                            process_exe: proc_exe.clone(),
+                            destination: dest.clone(),
+                            priority: 0.0,
+                        };
+                        let route_rule = eid.map(|egress_id| core_types::RouteRule {
+                            id: format!("ui-route-{}", daemon::unix_now()),
+                            enabled: true,
                             process_name: proc,
                             process_exe: proc_exe,
                             destination: dest,
-                            egress_id: eid,
+                            egress_id,
+                            duration,
                             priority: 0.0,
-                        };
+                        });
                         let socket = std::env::var("NETKEEP_SOCKET_PATH")
                             .unwrap_or_else(|_| SOCKET_PATH.to_string());
                         let _ = cx
@@ -808,6 +814,7 @@ fn allow_button(button: ActionButton, selected_egress: Egress) -> gpui::AnyEleme
                                         pending_id: pid,
                                         action,
                                         rule,
+                                        route_rule,
                                     },
                                 )
                             })
@@ -909,7 +916,6 @@ fn deny_button(button: ActionButton) -> gpui::AnyElement {
                             process_name: proc,
                             process_exe: proc_exe,
                             destination: dest,
-                            egress_id: None,
                             // Daemon re-seeds priority at AddRule time from
                             // the restriction ladder; this value is ignored.
                             priority: 0.0,
@@ -925,6 +931,7 @@ fn deny_button(button: ActionButton) -> gpui::AnyElement {
                                         pending_id: pid,
                                         action: RuleAction::Deny,
                                         rule,
+                                        route_rule: None,
                                     },
                                 )
                             })

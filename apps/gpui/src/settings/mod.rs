@@ -54,7 +54,6 @@ fn apply_action(label: &str, f: &mut rules_filter::RulesFilter) {
         "Allow" => Some(ActionFilter::Allow),
         "Deny" => Some(ActionFilter::Deny),
         "Ask" => Some(ActionFilter::Ask),
-        "Route" => Some(ActionFilter::Route),
         _ => None,
     };
 }
@@ -161,7 +160,6 @@ pub struct SettingsApp {
     rules_facets: rules_toolbar::FacetSelects,
     /// Egress (id, name) snapshot the Route select was last built from;
     /// items are only rebuilt when this changes.
-    route_items_key: Vec<(String, String)>,
     rules_table: Entity<TableState<RulesDelegate>>,
     egress_table: Entity<TableState<EgressDelegate>>,
     targets_table: Entity<TableState<TargetsDelegate>>,
@@ -201,7 +199,7 @@ impl SettingsApp {
         let rules_facets = rules_toolbar::FacetSelects {
             action: cx.new(|cx| {
                 SelectState::new(
-                    facet_items(&["Any", "Allow", "Deny", "Ask", "Route"]),
+                    facet_items(&["Any", "Allow", "Deny", "Ask"]),
                     None,
                     window,
                     cx,
@@ -223,7 +221,6 @@ impl SettingsApp {
                     cx,
                 )
             }),
-            route: cx.new(|cx| SelectState::new(vec!["Any".into()], None, window, cx)),
         };
         // Confirm → apply to filter state. Confirm carries the selected
         // label; we map label → filter value. Route labels are dynamic
@@ -250,28 +247,6 @@ impl SettingsApp {
                 },
             ));
         }
-        subscriptions.push(cx.subscribe_in(
-            &rules_facets.route,
-            window,
-            |this, _, event: &SelectEvent<Vec<String>>, _, cx| {
-                if let SelectEvent::Confirm(Some(label)) = event {
-                    let label = label.clone();
-                    cx.update_entity(&this.state, |s, cx| {
-                        s.rules_filter.route = match label.as_str() {
-                            "Any" => None,
-                            "Unrouted" => Some(rules_filter::RouteFilter::Unrouted),
-                            name => s
-                                .egresses
-                                .iter()
-                                .find(|e| e.name == name)
-                                .map(|e| rules_filter::RouteFilter::Egress(e.id.clone())),
-                        };
-                        cx.notify();
-                    });
-                }
-            },
-        ));
-
         // Create table delegates
         let rules_table = cx.new(|cx| {
             TableState::new(
@@ -407,7 +382,6 @@ impl SettingsApp {
             state,
             rules_search_input,
             rules_facets,
-            route_items_key: Vec::new(),
             rules_table,
             egress_table,
             targets_table,
@@ -504,10 +478,6 @@ impl SettingsApp {
             Some(DestinationMatcher::RuleSet { set_id }) => ("ruleset", set_id.clone()),
             Some(DestinationMatcher::Any) | None => ("any", String::new()),
         };
-        let init_route = existing
-            .as_ref()
-            .and_then(|r| r.egress_id.clone())
-            .unwrap_or_default();
         // For an existing process+Any rule, infer the tier from its stored
         // priority (base 7 = High, base 2 = Low). New rules default to High.
         let init_proc_priority = existing
@@ -535,14 +505,6 @@ impl SettingsApp {
             s.set_value(init_dest_value.clone(), window, cx);
             s
         });
-        // Available egresses for the route-target selector (id, display name).
-        let available_egresses: Vec<(String, String)> = self
-            .state
-            .read(cx)
-            .egresses
-            .iter()
-            .map(|e| (e.id.clone(), e.name.clone()))
-            .collect();
         // Imported sets available for a RuleSet destination (id + loaded).
         let set_options_c: Vec<(String, bool)> = self
             .state
@@ -553,7 +515,6 @@ impl SettingsApp {
             .collect();
 
         // Interior-mutable route selection — replaces the old free-text InputState.
-        let selected_route: Arc<Mutex<String>> = Arc::new(Mutex::new(init_route.clone()));
 
         // Interior-mutable shared state for radio-group selections inside Fn closure.
         let selected_action: Arc<Mutex<RuleAction>> = Arc::new(Mutex::new(init_action));
@@ -581,33 +542,11 @@ impl SettingsApp {
             let cur_pprio = *pprio_c.lock().unwrap();
 
             // Action button colors
-            let (ac_allow, ac_deny, ac_ask, ac_route) = match cur_action {
-                RuleAction::Allow => (
-                    colors::green(),
-                    colors::muted(),
-                    colors::muted(),
-                    colors::muted(),
-                ),
-                RuleAction::Deny => (
-                    colors::muted(),
-                    colors::error(),
-                    colors::muted(),
-                    colors::muted(),
-                ),
-                RuleAction::Ask => (
-                    colors::muted(),
-                    colors::muted(),
-                    colors::orange(),
-                    colors::muted(),
-                ),
-                RuleAction::Route => (
-                    colors::muted(),
-                    colors::muted(),
-                    colors::muted(),
-                    colors::primary(),
-                ),
+            let (ac_allow, ac_deny, ac_ask) = match cur_action {
+                RuleAction::Allow => (colors::green(), colors::muted(), colors::muted()),
+                RuleAction::Deny => (colors::muted(), colors::error(), colors::muted()),
+                RuleAction::Ask => (colors::muted(), colors::muted(), colors::orange()),
             };
-            let is_route_action = matches!(cur_action, RuleAction::Route);
             // Duration button colors
             let (dc_perm, dc_sess) = match cur_duration {
                 RuleDuration::Permanent => (colors::primary(), colors::muted()),
@@ -647,7 +586,6 @@ impl SettingsApp {
             // Clones for on_ok
             let proc_i = proc_c.clone();
             let dest_i = dest_c.clone();
-            let route_ok = selected_route.clone();
             let action_ok = action_c.clone();
             let dur_ok = dur_c.clone();
             let dtype_ok = dtype_c.clone();
@@ -680,16 +618,6 @@ impl SettingsApp {
                         "any" => DestinationMatcher::Any,
                         _ => DestinationMatcher::IpExact(dest_val),
                     };
-                    let route_raw = route_ok.lock().unwrap().clone();
-                    let (action, egress_id) = if action == RuleAction::Route {
-                        if route_raw.is_empty() {
-                            (RuleAction::Allow, None)
-                        } else {
-                            (RuleAction::Route, Some(route_raw))
-                        }
-                    } else {
-                        (action, None)
-                    };
                     let id = eid
                         .clone()
                         .unwrap_or_else(|| format!("ui-{}", crate::daemon::unix_now()));
@@ -705,7 +633,6 @@ impl SettingsApp {
                         process_name,
                         process_exe: None,
                         destination,
-                        egress_id,
                         priority: 0.0,
                     };
                     let to_send = rule.clone();
@@ -773,7 +700,6 @@ impl SettingsApp {
             let act_allow = selected_action.clone();
             let act_deny = selected_action.clone();
             let act_ask = selected_action.clone();
-            let act_route = selected_action.clone();
             let dur_perm = selected_duration.clone();
             let dur_sess = selected_duration.clone();
             let dt_ip = selected_dest_type.clone();
@@ -882,67 +808,9 @@ impl SettingsApp {
                                     }))
                                     .child(proto_btn("ASK", ac_ask, ac_ask, move |_, _, _| {
                                         *act_ask.lock().unwrap() = RuleAction::Ask;
-                                    }))
-                                    .child(proto_btn(
-                                        "ROUTE",
-                                        ac_route,
-                                        ac_route,
-                                        move |_, _, _| {
-                                            *act_route.lock().unwrap() = RuleAction::Route;
-                                        },
-                                    )),
+                                    })),
                             ),
                         )
-                        // Route target egress selector — shown only when action is ROUTE
-                        .when(is_route_action, |el| {
-                            let cur_route = selected_route.lock().unwrap().clone();
-                            let route_arc = selected_route.clone();
-                            let egress_btns: Vec<gpui::AnyElement> = available_egresses
-                                .iter()
-                                .map(|(eid, ename)| {
-                                    let is_sel = cur_route == *eid;
-                                    let color = if is_sel {
-                                        colors::primary()
-                                    } else {
-                                        colors::muted()
-                                    };
-                                    let eid_c = eid.clone();
-                                    let rt = route_arc.clone();
-                                    div()
-                                        .id(gpui::ElementId::Name(format!("eg-sel-{eid_c}").into()))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .px(px(10.))
-                                        .py(px(5.))
-                                        .rounded(px(4.))
-                                        .border_1()
-                                        .border_color(color)
-                                        .text_color(color)
-                                        .text_size(px(10.))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, _| {
-                                            *rt.lock().unwrap() = eid_c.clone();
-                                        })
-                                        .child(ename.clone())
-                                        .into_any_element()
-                                })
-                                .collect();
-                            if egress_btns.is_empty() {
-                                el.child(
-                                    div().text_color(colors::muted()).text_size(px(11.)).child(
-                                        "No egresses configured — add one in the Egress tab.",
-                                    ),
-                                )
-                            } else {
-                                el.child(
-                                    v_flex().gap(px(4.)).child(field_label("ROUTE VIA")).child(
-                                        div().flex().flex_wrap().gap(px(6.)).children(egress_btns),
-                                    ),
-                                )
-                            }
-                        })
                         // Destination type
                         .child(
                             v_flex()
@@ -2870,37 +2738,12 @@ impl Render for SettingsApp {
         // Table content for the active tab
         let table_content = match active_tab {
             SettingsTab::Rules => {
-                let (filter, egresses_snapshot): (rules_filter::RulesFilter, Vec<Egress>) = {
-                    let s = self.state.read(cx);
-                    (s.rules_filter.clone(), s.egresses.clone())
-                };
-                let egress_names: Vec<String> =
-                    egresses_snapshot.iter().map(|e| e.name.clone()).collect();
+                let filter: rules_filter::RulesFilter = self.state.read(cx).rules_filter.clone();
                 let (shown, total) = {
                     let t = &self.state.read(cx).rules;
                     let s = self.state.read(cx).rules_filter.apply(t).len();
                     (s, t.len())
                 };
-                // Rebuild Route select items only when the egress list
-                // actually changes. Selection is NOT touched during render —
-                // the SelectState owns it; CLEAR resets it explicitly.
-                {
-                    let egress_key: Vec<(String, String)> = egresses_snapshot
-                        .iter()
-                        .map(|e| (e.id.clone(), e.name.clone()))
-                        .collect();
-                    if self.route_items_key != egress_key {
-                        let route_items: Vec<String> = std::iter::once("Any".to_string())
-                            .chain(std::iter::once("Unrouted".to_string()))
-                            .chain(egress_names)
-                            .collect();
-                        self.rules_facets.route.update(cx, |st, cx| {
-                            st.set_items(route_items, window, cx);
-                        });
-                        self.route_items_key = egress_key;
-                    }
-                }
-
                 // CLEAR resets filter state; the selects and search input
                 // are re-synced on the next render via the reconciliation
                 // above + explicit resets here.
@@ -2915,12 +2758,7 @@ impl Render for SettingsApp {
                     search_input.update(cx, |input, cx| {
                         input.set_value("", window, cx);
                     });
-                    for st in [
-                        &facets.action,
-                        &facets.duration,
-                        &facets.status,
-                        &facets.route,
-                    ] {
+                    for st in [&facets.action, &facets.duration, &facets.status] {
                         st.update(cx, |st, cx| {
                             st.set_selected_index(None, window, cx);
                         });

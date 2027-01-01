@@ -11,6 +11,10 @@ fn build_request(cmd: args::Command) -> Result<ControlRequest, CliError> {
     match cmd {
         args::Command::Rule { action } => match action {
             args::RuleAction::Add(args) => {
+                if args.action.eq_ignore_ascii_case("route") {
+                    let (allow, _route) = args.parse_route_pair()?;
+                    return Ok(ControlRequest::AddRule(allow));
+                }
                 let rule = args.parse_rule()?;
                 Ok(ControlRequest::AddRule(rule))
             }
@@ -78,6 +82,20 @@ fn build_request(cmd: args::Command) -> Result<ControlRequest, CliError> {
                     .map(|a| parse_rule_action(&a))
                     .unwrap_or(req_action);
                 let req_action = rule_action_type;
+                let route_duration: core_types::RuleDuration =
+                    args::Duration::from_str(&rule_duration)
+                        .map_err(CliError::Usage)?
+                        .into();
+                let route_rule = rule_egress.map(|egress_id| core_types::RouteRule {
+                    id: format!("{rule_id}-route"),
+                    enabled: true,
+                    process_name: rule_process.clone(),
+                    process_exe: None,
+                    destination: dest.clone(),
+                    egress_id,
+                    duration: route_duration,
+                    priority: 0.0,
+                });
                 let rule = core_types::Rule {
                     id: rule_id,
                     enabled: true,
@@ -88,13 +106,13 @@ fn build_request(cmd: args::Command) -> Result<ControlRequest, CliError> {
                     process_name: rule_process,
                     process_exe: None,
                     destination: dest,
-                    egress_id: rule_egress,
                     priority: 0.0,
                 };
                 Ok(ControlRequest::ResolvePendingWithRule {
                     pending_id: id,
                     action: req_action,
                     rule,
+                    route_rule,
                 })
             }
         },
@@ -311,14 +329,55 @@ fn parse_rule_action(s: &str) -> core_types::RuleAction {
         "allow" => core_types::RuleAction::Allow,
         "deny" => core_types::RuleAction::Deny,
         "ask" => core_types::RuleAction::Ask,
-        "route" => core_types::RuleAction::Route,
         other => {
-            panic!("unknown action {other:?}; use allow, deny, ask, or route");
+            panic!("unknown action {other:?}; use allow, deny, or ask");
         }
     }
 }
 
 impl args::RuleAddArgs {
+    /// Routing shortcut as a pair of requests (access Allow + route rule).
+    fn parse_route_pair(&self) -> Result<(core_types::Rule, core_types::RouteRule), CliError> {
+        let egress = self
+            .egress
+            .clone()
+            .ok_or_else(|| CliError::Usage("action route requires --egress <id>".to_string()))?;
+        let destination =
+            args::resolve_destination(self.destination.as_deref(), self.target.as_ref())
+                .map_err(CliError::Usage)?;
+        let duration = match self.duration.as_str() {
+            "until-restart" | "session" => core_types::RuleDuration::UntilRestart,
+            "permanent" => core_types::RuleDuration::Permanent,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unknown duration {other:?}; use until-restart or permanent"
+                )))
+            }
+        };
+        let id = self.id.clone().unwrap_or_default();
+        let allow = core_types::Rule {
+            id: id.clone(),
+            enabled: true,
+            action: core_types::RuleAction::Allow,
+            duration,
+            process_name: self.process.clone(),
+            process_exe: self.process_exe.clone(),
+            destination: destination.clone(),
+            priority: 0.0,
+        };
+        let route = core_types::RouteRule {
+            id: id.clone(),
+            enabled: true,
+            process_name: self.process.clone(),
+            process_exe: self.process_exe.clone(),
+            destination,
+            egress_id: egress,
+            duration,
+            priority: 0.0,
+        };
+        Ok((allow, route))
+    }
+
     fn parse_rule(&self) -> Result<core_types::Rule, CliError> {
         let destination =
             args::resolve_destination(self.destination.as_deref(), self.target.as_ref())
@@ -333,10 +392,9 @@ impl args::RuleAddArgs {
             "allow" => core_types::RuleAction::Allow,
             "deny" => core_types::RuleAction::Deny,
             "ask" => core_types::RuleAction::Ask,
-            "route" => core_types::RuleAction::Route,
             other => {
                 return Err(CliError::Usage(format!(
-                    "unknown action {other:?}; use allow, deny, ask, or route"
+                    "unknown action {other:?}; use allow, deny, or ask (route is a separate list)"
                 )))
             }
         };
@@ -359,7 +417,6 @@ impl args::RuleAddArgs {
             process_name: self.process.clone(),
             process_exe: self.process_exe.clone(),
             destination,
-            egress_id: self.egress.clone(),
             priority: 0.0,
         })
     }
@@ -420,14 +477,16 @@ impl args::ShortcutArgs {
             process_name: self.process,
             process_exe: self.process_exe,
             destination,
-            egress_id: None,
             priority: 0.0,
         })
     }
 }
 
 impl args::RouteShortcutArgs {
-    fn into_rule(self, egress_id: String) -> Result<core_types::Rule, CliError> {
+    fn into_pair(
+        self,
+        egress_id: String,
+    ) -> Result<(core_types::Rule, core_types::RouteRule), CliError> {
         if self.destination.is_none()
             && self.target.is_none()
             && self.process.is_none()
@@ -442,17 +501,30 @@ impl args::RouteShortcutArgs {
         let destination =
             args::resolve_destination(self.destination.as_deref(), self.target.as_ref())
                 .map_err(CliError::Usage)?;
-        Ok(core_types::Rule {
-            id: shortcut_rule_id(self.id),
-            enabled: true,
-            action: core_types::RuleAction::Route,
-            duration: parse_rule_duration(&self.duration)?,
-            process_name: self.process,
-            process_exe: self.process_exe,
-            destination,
-            egress_id: Some(egress_id),
-            priority: 0.0,
-        })
+        let duration = parse_rule_duration(&self.duration)?;
+        let id = shortcut_rule_id(self.id);
+        Ok((
+            core_types::Rule {
+                id: id.clone(),
+                enabled: true,
+                action: core_types::RuleAction::Allow,
+                duration,
+                process_name: self.process.clone(),
+                process_exe: self.process_exe.clone(),
+                destination: destination.clone(),
+                priority: 0.0,
+            },
+            core_types::RouteRule {
+                id,
+                enabled: true,
+                process_name: self.process,
+                process_exe: self.process_exe,
+                destination,
+                egress_id,
+                duration,
+                priority: 0.0,
+            },
+        ))
     }
 }
 
@@ -535,7 +607,18 @@ impl args::Command {
             }
             args::Command::Route(args) => {
                 let egress_id = resolve_egress(socket, &args.via)?;
-                add_shortcut_rule(socket, args.into_rule(egress_id)?)
+                let (allow, route) = args.into_pair(egress_id)?;
+                let first = send_request(socket, ControlRequest::AddRule(allow.clone()))?;
+                if matches!(first, control_api::ControlResponse::Ok) {
+                    match send_request(socket, ControlRequest::AddRouteRule(route.clone()))? {
+                        control_api::ControlResponse::Ok => {
+                            Ok(control_api::ControlResponse::RuleList(vec![allow]))
+                        }
+                        other => Ok(other),
+                    }
+                } else {
+                    Ok(first)
+                }
             }
             other => {
                 let request = build_request(other)?;

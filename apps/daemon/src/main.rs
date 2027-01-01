@@ -1445,14 +1445,14 @@ fn main() {
         );
 
         // Build egress resolver closure: (process_name, process_exe, domain) →
-        // (target, dns_servers).
+        // (target, dns_servers). DNS consults the routing list directly (no
+        // access rule) with a domain-only flow context; see
+        // `ControlService::lookup_dns_egress` and docs/dns-forwarder.md.
         let service_for_dns = Arc::clone(&service);
-        let db_for_dns = db_path.clone();
         let egress_resolver: EgressResolver = Arc::new(move |process_name, process_exe, domain| {
             let mut svc = service_for_dns.lock().ok()?;
-            // We use the existing RegisterFlow path to match rules without side effects.
             // Build a minimal FlowContext for policy matching. The exe comes
-            // from the resolver when /proc supplied it: a Route rule that pins
+            // from the resolver when /proc supplied it: a route rule that pins
             // an exe path cannot match without it, and dropping it sent the
             // query to system DNS instead of the egress's resolvers.
             let flow = core_types::FlowContext {
@@ -1472,18 +1472,7 @@ fn main() {
                 device_label: None,
                 tcp_syn: false,
             };
-            let decision = svc.lookup_rule_only(&flow);
-            match decision {
-                Some((core_types::RuleAction::Route, Some(egress_id))) => {
-                    // Resolve egress → target and DNS servers.
-                    let repo = state_store::SqliteRuleRepository::open(&db_for_dns).ok()?;
-                    let egress = repo.get_egress(&egress_id)?;
-                    // Pick first target.
-                    let target = egress.targets.into_iter().next()?;
-                    Some((target, egress.dns_servers))
-                }
-                _ => None,
-            }
+            svc.lookup_dns_egress(&flow)
         });
 
         // Build fwmark resolver: RouteTarget → fwmark for policy routing (Tun egress DNS).

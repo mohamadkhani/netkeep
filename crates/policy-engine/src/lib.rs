@@ -1,5 +1,6 @@
 use core_types::{
-    DestinationMatcher, FlowContext, ProcessPriority, Rule, RuleAction, RuleSetFormat, RuleSetMeta,
+    DestinationMatcher, FlowContext, ProcessPriority, RouteRule, Rule, RuleAction, RuleSetFormat,
+    RuleSetMeta,
 };
 use metrics::{counter, histogram};
 
@@ -7,10 +8,6 @@ use metrics::{counter, histogram};
 pub struct ResolvedRule {
     pub rule_id: String,
     pub action: RuleAction,
-    /// Populated when `action == Route`; references the egress the matched
-    /// rule is bound to. Control-service resolves the concrete `RouteTarget`
-    /// from this id at enforcement time.
-    pub egress_id: Option<String>,
     /// Set when the winning rule is an Access rule whose referenced rule set
     /// is missing or corrupt. `action` is then `Deny` (fail closed); the
     /// caller raises the `RuleSetUnavailable` alert and counts the drop under
@@ -280,23 +277,34 @@ fn match_set(set_id: &str, flow: &FlowContext, sets: &dyn SetIndex) -> DestMatch
 }
 
 fn process_matches(rule: &Rule, flow: &FlowContext) -> bool {
-    // Every identity field the rule pins must be present on the flow and
-    // equal. When attribution failed the flow has no process, so it cannot
-    // prove it is the app the rule was written for — and an unproven flow
-    // must never inherit someone else's permission. This holds for every
-    // action, including Allow and Route: the dialog is the only way to
-    // establish the pair.
-    //
-    // The exe path is the stronger key when both sides carry one, but a rule
-    // that pins only the exe must not fall through to a flow with no exe
-    // (that fallback matched every unnamed flow).
-    if let Some(rule_exe) = &rule.process_exe {
-        if flow.process_exe.as_ref() != Some(rule_exe) {
+    process_matches_fields(
+        rule.process_exe.as_deref(),
+        rule.process_name.as_deref(),
+        flow,
+    )
+}
+
+/// Every identity field the rule pins must be present on the flow and equal.
+/// When attribution failed the flow has no process, so it cannot prove it is
+/// the app the rule was written for — and an unproven flow must never inherit
+/// someone else's permission or exit. This holds for access and routing rules
+/// alike: the dialog is the only way to establish the pair.
+///
+/// The exe path is the stronger key when both sides carry one, but a rule
+/// that pins only the exe must not fall through to a flow with no exe (that
+/// fallback matched every unnamed flow).
+fn process_matches_fields(
+    rule_exe: Option<&str>,
+    rule_name: Option<&str>,
+    flow: &FlowContext,
+) -> bool {
+    if let Some(rule_exe) = rule_exe {
+        if flow.process_exe.as_deref() != Some(rule_exe) {
             return false;
         }
     }
-    if let Some(rule_name) = &rule.process_name {
-        if flow.process_name.as_ref() != Some(rule_name) {
+    if let Some(rule_name) = rule_name {
+        if flow.process_name.as_deref() != Some(rule_name) {
             return false;
         }
     }
@@ -357,7 +365,7 @@ pub fn seed_priority(rule: &Rule, creation_seq: i64, process_priority: ProcessPr
 fn action_rank(action: &RuleAction) -> u8 {
     match action {
         RuleAction::Deny => 3,
-        RuleAction::Allow | RuleAction::Route => 2,
+        RuleAction::Allow => 2,
         RuleAction::Ask => 1,
     }
 }
@@ -396,18 +404,9 @@ pub fn resolve_action(
         let (matched, action, set_err) = match destination_matches(r, flow, sets) {
             DestMatch::Yes => (true, r.action.clone(), None),
             DestMatch::No => (false, r.action.clone(), None),
-            DestMatch::SetUnavailable(err) => {
-                if r.action == RuleAction::Route {
-                    // Routing rules are not materialised as access actions
-                    // today; a set failure there means "skip and fall
-                    // through", never deny.
-                    (false, r.action.clone(), None)
-                } else {
-                    // Access rule: fail closed as Deny, whatever the rule's
-                    // own action was.
-                    (true, RuleAction::Deny, Some(err))
-                }
-            }
+            // Access rule: fail closed as Deny, whatever the rule's own
+            // action was.
+            DestMatch::SetUnavailable(err) => (true, RuleAction::Deny, Some(err)),
         };
         if !matched {
             continue;
@@ -436,7 +435,6 @@ pub fn resolve_action(
         ResolvedRule {
             rule_id: r.id.clone(),
             action,
-            egress_id: r.egress_id.clone(),
             set_unavailable,
         }
     });
@@ -449,7 +447,6 @@ pub fn resolve_action(
                 RuleAction::Allow => "allow",
                 RuleAction::Deny => "deny",
                 RuleAction::Ask => "ask",
-                RuleAction::Route => "route",
             };
             counter!("netkeep.policy.resolved", "action" => action_str).increment(1);
         }
@@ -459,6 +456,104 @@ pub fn resolve_action(
     }
 
     result
+}
+
+// ---------------------------------------------------------------------------
+// Routing resolution (PR B)
+// ---------------------------------------------------------------------------
+
+/// Outcome of consulting the routing list for an allowed flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteOutcome {
+    /// A routing rule matched.
+    Matched { rule_id: String, egress_id: String },
+    /// No routing rule matched; `egress_id` is the pinned default exit
+    /// (`None` = system route).
+    Default { egress_id: Option<String> },
+}
+
+impl RouteOutcome {
+    /// True when the default exit applies.
+    pub fn is_default(&self) -> bool {
+        matches!(self, RouteOutcome::Default { .. })
+    }
+
+    /// The egress the flow is sent to, when one is pinned. `None` means the
+    /// system route.
+    pub fn egress_id(&self) -> Option<&str> {
+        match self {
+            RouteOutcome::Matched { egress_id, .. } => Some(egress_id),
+            RouteOutcome::Default { egress_id } => egress_id.as_deref(),
+        }
+    }
+}
+
+/// True when `rule` is enabled, every process field it pins matches, and its
+/// destination matches. A `RuleSet` that cannot be evaluated is not a match:
+/// the routing list skips the rule and falls through to the next rule or the
+/// default exit (access already resolved to Allow).
+fn route_rule_matches(rule: &RouteRule, flow: &FlowContext, sets: &dyn SetIndex) -> bool {
+    if !rule.enabled {
+        return false;
+    }
+    if !process_matches_fields(
+        rule.process_exe.as_deref(),
+        rule.process_name.as_deref(),
+        flow,
+    ) {
+        return false;
+    }
+    let probe = Rule {
+        id: rule.id.clone(),
+        enabled: true,
+        action: RuleAction::Allow,
+        duration: rule.duration,
+        process_name: None,
+        process_exe: None,
+        destination: rule.destination.clone(),
+        priority: 0.0,
+    };
+    destination_matches(&probe, flow, sets) == DestMatch::Yes
+}
+
+/// Resolve the exit for an allowed flow. First match wins: highest
+/// `priority`, then lexicographically greater `id` (no action rank — a route
+/// rule has one outcome). A routing rule whose `RuleSet` is missing or
+/// corrupt is skipped, never denying: access already resolved to Allow.
+pub fn resolve_route(
+    rules: &[RouteRule],
+    default_egress: Option<&str>,
+    flow: &FlowContext,
+    sets: &dyn SetIndex,
+) -> RouteOutcome {
+    let mut winner: Option<&RouteRule> = None;
+    for r in rules {
+        if !route_rule_matches(r, flow, sets) {
+            continue;
+        }
+        let better = match winner {
+            None => true,
+            Some(best) => {
+                r.priority
+                    .partial_cmp(&best.priority)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| r.id.cmp(&best.id))
+                    == std::cmp::Ordering::Greater
+            }
+        };
+        if better {
+            winner = Some(r);
+        }
+    }
+    match winner {
+        Some(rule) => RouteOutcome::Matched {
+            rule_id: rule.id.clone(),
+            egress_id: rule.egress_id.clone(),
+        },
+        None => RouteOutcome::Default {
+            egress_id: default_egress.map(str::to_string),
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -543,8 +638,25 @@ mod tests {
             process_name: process_name.map(str::to_string),
             process_exe: None,
             destination,
-            egress_id: None,
             priority,
+        }
+    }
+
+    fn mk_route(
+        id: &str,
+        process_name: Option<&str>,
+        destination: DestinationMatcher,
+        egress_id: &str,
+    ) -> RouteRule {
+        RouteRule {
+            id: id.to_string(),
+            enabled: true,
+            process_name: process_name.map(str::to_string),
+            process_exe: None,
+            destination,
+            egress_id: egress_id.to_string(),
+            duration: RuleDuration::Permanent,
+            priority: 5.0,
         }
     }
 
@@ -863,11 +975,6 @@ mod tests {
                 flow_unknown_proc(None, "1.1.1.1"),
             ),
             (
-                RuleAction::Route,
-                DestinationMatcher::DomainExact("example.com".to_string()),
-                flow_unknown_proc(Some("example.com"), "93.184.216.34"),
-            ),
-            (
                 RuleAction::Deny,
                 DestinationMatcher::IpExact("1.1.1.1".to_string()),
                 flow_unknown_proc(None, "1.1.1.1"),
@@ -1070,23 +1177,26 @@ mod tests {
             device_label: None,
             tcp_syn: false,
         };
-        let mut tun = mk_rule(
+        let tun = mk_route(
             "demo-digikala-tun",
-            RuleAction::Route,
             Some("socks-client"),
             DestinationMatcher::DomainExact("www.digikala.com".to_string()),
+            "eg-tun-wg0",
         );
-        tun.egress_id = Some("eg-tun-wg0".into());
-        let mut wifi = mk_rule(
+        let wifi = mk_route(
             "demo-digikala-wifi",
-            RuleAction::Route,
             Some("socks-client"),
             DestinationMatcher::DomainExact("www.digikala.com".to_string()),
+            "eg-wifi-wlp0",
         );
-        wifi.egress_id = Some("eg-wifi-wlp0".into());
-        let resolved = resolve_action(&[tun, wifi], &flow, &NoSets).expect("must resolve");
-        assert_eq!(resolved.rule_id, "demo-digikala-wifi");
-        assert_eq!(resolved.egress_id, Some("eg-wifi-wlp0".into()));
+        let outcome = resolve_route(&[tun, wifi], None, &flow, &NoSets);
+        assert_eq!(
+            outcome,
+            RouteOutcome::Matched {
+                rule_id: "demo-digikala-wifi".into(),
+                egress_id: "eg-wifi-wlp0".into(),
+            }
+        );
     }
 
     #[test]
@@ -1588,8 +1698,9 @@ mod tests {
         );
     }
 
-    /// A Routing rule whose set is missing/corrupt is skipped and evaluation
-    /// falls through to the next rule (never denies on its own).
+    /// A routing rule whose set is missing/corrupt is skipped and evaluation
+    /// falls through to the next rule or the default exit (never denies on its
+    /// own).
     #[test]
     fn missing_set_on_routing_rule_falls_through() {
         let sets = FakeSetIndex::default().with_broken(
@@ -1600,28 +1711,31 @@ mod tests {
         );
         let mut flow = flow_unknown_proc(None, "5.144.130.1");
         flow.process_name = Some("firefox".into());
-        let mut route = mk_rule(
+        let mut route = mk_route(
             "route-ir",
-            RuleAction::Route,
             Some("firefox"),
             DestinationMatcher::RuleSet {
                 set_id: "geoip:ir".into(),
             },
+            "eg-direct",
         );
-        route.egress_id = Some("eg-direct".into());
-        route.priority = 70.0; // above the fallback rule
-        let fallback = mk_rule_at(
-            "allow-all",
-            RuleAction::Allow,
-            Some("firefox"),
-            DestinationMatcher::Any,
-            1.0,
+        route.priority = 70.0;
+        let fallback = mk_route("route-vpn", None, DestinationMatcher::Any, "eg-vpn");
+        let outcome = resolve_route(&[route.clone(), fallback], Some("eg-default"), &flow, &sets);
+        assert_eq!(
+            outcome,
+            RouteOutcome::Matched {
+                rule_id: "route-vpn".into(),
+                egress_id: "eg-vpn".into(),
+            }
         );
-        let resolved = resolve_action(&[route, fallback], &flow, &sets)
-            .expect("fallback must decide when the routing set is unavailable");
-        assert_eq!(resolved.rule_id, "allow-all");
-        assert_eq!(resolved.action, RuleAction::Allow);
-        assert!(resolved.set_unavailable.is_none());
+        let outcome = resolve_route(&[route], Some("eg-default"), &flow, &sets);
+        assert_eq!(
+            outcome,
+            RouteOutcome::Default {
+                egress_id: Some("eg-default".into())
+            }
+        );
     }
 
     /// A geoip match never invents a domain on the flow: rules that look at

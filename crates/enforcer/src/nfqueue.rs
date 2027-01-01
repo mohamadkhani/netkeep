@@ -709,16 +709,18 @@ where
         // Only cache definitive decisions. Pending/Ask flows must NOT be cached:
         // sweep_pending will resolve them shortly and the next retransmit must
         // re-classify to pick up the newly installed rule.
+        // A failed-exit drop (missing egress, no available target) is never
+        // cached: the next packet retries, so bringing the egress back takes
+        // effect without waiting for a revision bump.
         let should_cache = matches!(
             &decision,
             FlowDecision::Immediate(RuleAction::Allow, _)
-                | FlowDecision::Immediate(RuleAction::Route, Some(_))
                 | FlowDecision::Immediate(RuleAction::Deny, _)
                 | FlowDecision::RuleSetUnavailable
         );
 
         let fwmark = match &decision {
-            FlowDecision::Immediate(RuleAction::Route, Some(target)) => {
+            FlowDecision::Immediate(RuleAction::Allow, Some(target)) => {
                 self.registrar.route_mark(target)
             }
             _ => None,
@@ -729,7 +731,7 @@ where
         // so retransmissions can retry installing the same target's route.
         if matches!(
             &decision,
-            FlowDecision::Immediate(RuleAction::Route, Some(_))
+            FlowDecision::Immediate(RuleAction::Allow, Some(_))
         ) && fwmark.is_none()
         {
             counter!("netkeep.packets.dropped", "reason" => "route_setup_failed").increment(1);
@@ -738,9 +740,9 @@ where
         }
 
         let verdict = match &decision {
-            FlowDecision::Immediate(RuleAction::Allow, _)
-            | FlowDecision::Immediate(RuleAction::Route, Some(_))
-            | FlowDecision::DeferSni => Verdict::Accept,
+            FlowDecision::Immediate(RuleAction::Allow, _) | FlowDecision::DeferSni => {
+                Verdict::Accept
+            }
             _ => Verdict::Drop,
         };
 
@@ -814,11 +816,11 @@ where
         gauge!("netkeep.proc.attr.cache.entries", "cache" => "domain").set(domain_entries as f64);
 
         match &decision {
-            FlowDecision::Immediate(RuleAction::Allow, _) => {
-                counter!("netkeep.packets.accepted", "reason" => "rule_allow").increment(1);
-            }
-            FlowDecision::Immediate(RuleAction::Route, Some(_)) => {
+            FlowDecision::Immediate(RuleAction::Allow, Some(_)) => {
                 counter!("netkeep.packets.accepted", "reason" => "rule_route").increment(1);
+            }
+            FlowDecision::Immediate(RuleAction::Allow, None) => {
+                counter!("netkeep.packets.accepted", "reason" => "rule_allow").increment(1);
             }
             FlowDecision::DeferSni => {
                 counter!("netkeep.packets.accepted", "reason" => "defer_sni").increment(1);
@@ -829,8 +831,12 @@ where
             FlowDecision::Pending { .. } => {
                 counter!("netkeep.packets.dropped", "reason" => "pending").increment(1);
             }
-            FlowDecision::Immediate(RuleAction::Route, None) => {
+            FlowDecision::NoAvailableTarget => {
                 counter!("netkeep.packets.dropped", "reason" => "no_target").increment(1);
+            }
+            FlowDecision::RouteEgressMissing => {
+                counter!("netkeep.packets.dropped", "reason" => "route_egress_missing")
+                    .increment(1);
             }
             FlowDecision::Immediate(RuleAction::Ask, _) => {
                 counter!("netkeep.packets.dropped", "reason" => "ask").increment(1);
@@ -848,11 +854,12 @@ where
 /// Short verdict label for diag lines.
 fn verdict_label(decision: &FlowDecision) -> &'static str {
     match decision {
-        FlowDecision::Immediate(RuleAction::Allow, _) => "allow",
+        FlowDecision::Immediate(RuleAction::Allow, Some(_)) => "route",
+        FlowDecision::Immediate(RuleAction::Allow, None) => "allow",
         FlowDecision::Immediate(RuleAction::Deny, _) => "deny",
-        FlowDecision::Immediate(RuleAction::Route, Some(_)) => "route",
-        FlowDecision::Immediate(RuleAction::Route, None) => "route-no-target",
         FlowDecision::Immediate(RuleAction::Ask, _) => "ask",
+        FlowDecision::RouteEgressMissing => "route-egress-missing",
+        FlowDecision::NoAvailableTarget => "route-no-target",
         FlowDecision::Pending { .. } => "pending",
         FlowDecision::DeferSni => "defer-sni",
         FlowDecision::RuleSetUnavailable => "rule-set-unavailable",
@@ -1041,7 +1048,7 @@ mod tests {
 
     impl FlowRegistrar for RouteRegistrar {
         fn register(&mut self, _flow: FlowContext, _now_secs: u64) -> FlowDecision {
-            FlowDecision::Immediate(RuleAction::Route, Some(self.target.clone()))
+            FlowDecision::Immediate(RuleAction::Allow, Some(self.target.clone()))
         }
 
         fn route_mark(&mut self, target: &RouteTarget) -> Option<u32> {
