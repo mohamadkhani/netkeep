@@ -153,6 +153,9 @@ pub fn detect_egresses() -> Vec<core_types::Egress> {
         color: "#6b7280".to_string(), // gray
         targets: vec![],
         dns_servers: vec![],
+        dns_target: None,
+        dns_egress_id: None,
+        fake_ip_ranges: Vec::new(),
         is_system_default: true,
         is_available: true,
         target_states: Vec::new(),
@@ -192,6 +195,9 @@ pub fn detect_egresses() -> Vec<core_types::Egress> {
                     color: "#22c55e".to_string(), // green
                     targets: vec![RouteTarget::Tun(name.clone())],
                     dns_servers: vec![],
+                    dns_target: None,
+                    dns_egress_id: None,
+                    fake_ip_ranges: Vec::new(),
                     is_system_default: false,
                     is_available: is_up,
                     target_states: Vec::new(),
@@ -216,6 +222,9 @@ pub fn detect_egresses() -> Vec<core_types::Egress> {
                     color: "#3b82f6".to_string(), // blue
                     targets: vec![RouteTarget::Device(name.clone())],
                     dns_servers: vec![],
+                    dns_target: None,
+                    dns_egress_id: None,
+                    fake_ip_ranges: Vec::new(),
                     is_system_default: false,
                     is_available: is_up,
                     target_states: Vec::new(),

@@ -184,15 +184,47 @@ impl TableDelegate for EgressDelegate {
             }
             // DNS
             4 => {
+                // The path matters as much as the servers: a public resolver
+                // asked over the ISP link is what answers with a block page.
+                // It is shown even with an empty server list, so a chosen
+                // egress (or a pinned target) is never invisible.
+                let path = match &egress.dns_egress_id {
+                    Some(id) => {
+                        let name = self
+                            .egresses
+                            .iter()
+                            .find(|e| e.id == *id)
+                            .map(|e| e.name.as_str())
+                            .unwrap_or(id);
+                        Some(format!("via {name}"))
+                    }
+                    None => egress.dns_target.as_ref().map(|target| {
+                        format!(
+                            "via {}",
+                            route_summary_with_proxy_lookup(target, &self.proxies)
+                        )
+                    }),
+                };
                 if egress.dns_servers.is_empty() {
-                    div()
-                        .text_color(colors::muted())
-                        .child("—")
-                        .into_any_element()
+                    match path {
+                        Some(path) => div()
+                            .text_color(colors::orange())
+                            .child(format!("no server, {path}"))
+                            .into_any_element(),
+                        None => div()
+                            .text_color(colors::muted())
+                            .child("—")
+                            .into_any_element(),
+                    }
                 } else {
+                    let servers = egress.dns_servers.join(", ");
+                    let text = match path {
+                        Some(path) => format!("{servers} {path}"),
+                        None => servers,
+                    };
                     div()
                         .text_color(colors::text())
-                        .child(egress.dns_servers.join(", "))
+                        .child(text)
                         .into_any_element()
                 }
             }
@@ -203,7 +235,8 @@ impl TableDelegate for EgressDelegate {
                 table_badge(label, color)
             }
             // Controls (test + edit + delete for non-system; the default
-            // route has only an edit action, for its fallback DNS list)
+            // route has only a DNS action: its resolver list, the path to
+            // reach it and the fake-IP ranges are machine-wide settings)
             6 => {
                 let eid = egress.id.clone();
                 if egress.is_system_default {
@@ -213,7 +246,7 @@ impl TableDelegate for EgressDelegate {
                         .flex()
                         .items_center()
                         .child(
-                            action_btn(format!("eg-edit-{eid}"), "Edit", colors::primary())
+                            action_btn(format!("eg-edit-{eid}"), "DNS", colors::primary())
                                 .on_click(move |_, _, cx| {
                                     let egress = egress_edit.clone();
                                     if let Some(st) = state_edit.upgrade() {

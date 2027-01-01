@@ -57,6 +57,13 @@ pub trait EgressRepository {
     fn get_egress(&self, id: &str) -> Option<Egress>;
     /// Return the system-default egress (empty targets, standard routing).
     fn get_default_egress(&self) -> Option<Egress>;
+    /// Clear every row's default-DNS egress reference to `egress_id`.
+    ///
+    /// Called when that egress is deleted: a dangling id would leave the
+    /// default DNS pointing at a path the user can no longer see, and the
+    /// settings form would show nothing selected while the daemon kept the
+    /// stale reference. Returns `true` when a row changed.
+    fn clear_dns_egress_reference(&mut self, egress_id: &str) -> bool;
     /// Move `target` to the front of the egress's target list, preserving the
     /// relative order of the others. Returns `false` when the egress or the
     /// target is unknown, so a stale tray menu cannot invent a target.
@@ -229,6 +236,17 @@ impl EgressRepository for InMemoryRuleRepository {
             .cloned()
     }
 
+    fn clear_dns_egress_reference(&mut self, egress_id: &str) -> bool {
+        let mut changed = false;
+        for egress in self.egresses.values_mut() {
+            if egress.dns_egress_id.as_deref() == Some(egress_id) {
+                egress.dns_egress_id = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn move_target_to_front(&mut self, egress_id: &str, target: &RouteTarget) -> bool {
         let Some(egress) = self.egresses.get_mut(egress_id) else {
             return false;
@@ -329,7 +347,10 @@ impl SqliteRuleRepository {
                  id TEXT PRIMARY KEY,
                  name TEXT NOT NULL,
                  color TEXT NOT NULL,
-                 is_system_default INTEGER NOT NULL DEFAULT 0
+                 is_system_default INTEGER NOT NULL DEFAULT 0,
+                 dns_target_kind INTEGER NULL,
+                 dns_target_value TEXT NULL,
+                 dns_egress_id TEXT NULL
              );
              CREATE TABLE IF NOT EXISTS egress_targets (
                  egress_id TEXT NOT NULL,
@@ -343,6 +364,12 @@ impl SqliteRuleRepository {
                  egress_id TEXT NOT NULL,
                  dns_server TEXT NOT NULL,
                  PRIMARY KEY (egress_id, dns_server),
+                 FOREIGN KEY (egress_id) REFERENCES egresses(id) ON DELETE CASCADE
+             );
+             CREATE TABLE IF NOT EXISTS egress_fake_ip_ranges (
+                 egress_id TEXT NOT NULL,
+                 cidr TEXT NOT NULL,
+                 PRIMARY KEY (egress_id, cidr),
                  FOREIGN KEY (egress_id) REFERENCES egresses(id) ON DELETE CASCADE
              );
              CREATE TABLE IF NOT EXISTS proxies (
@@ -377,6 +404,14 @@ impl SqliteRuleRepository {
         let _ = conn.execute_batch(
             "ALTER TABLE egress_targets ADD COLUMN position INTEGER NOT NULL DEFAULT 0;",
         );
+        // `dns_target` (how to reach an egress's resolvers) and the fake-IP
+        // ranges are later additions: old rows have no opinion, which is the
+        // same as "through the egress's own target" and "no ranges".
+        let _ = conn.execute_batch("ALTER TABLE egresses ADD COLUMN dns_target_kind INTEGER NULL;");
+        let _ = conn.execute_batch("ALTER TABLE egresses ADD COLUMN dns_target_value TEXT NULL;");
+        // The default DNS path as an egress reference (resolved at query
+        // time), which replaced the raw-target-only field as the UI's choice.
+        let _ = conn.execute_batch("ALTER TABLE egresses ADD COLUMN dns_egress_id TEXT NULL;");
         // One-time backfill: rules from pre-priority DBs carry the
         // column default 1.0; re-seed them from the hardcoded restriction
         // ladder. Guarded by PRAGMA user_version so it runs exactly once —
@@ -855,14 +890,26 @@ impl PendingRepository for SqliteRuleRepository {
 
 impl EgressRepository for SqliteRuleRepository {
     fn upsert_egress(&mut self, egress: &Egress) {
+        let (dns_target_kind, dns_target_value) = match &egress.dns_target {
+            Some(target) => {
+                let (kind, value) = route_target_to_parts(target);
+                (Some(kind), Some(value))
+            }
+            None => (None, None),
+        };
         let _ = self.conn.execute(
-            "INSERT OR REPLACE INTO egresses (id, name, color, is_system_default)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR REPLACE INTO egresses
+                 (id, name, color, is_system_default, dns_target_kind, dns_target_value,
+                  dns_egress_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 egress.id,
                 egress.name,
                 egress.color,
                 egress.is_system_default as i64,
+                dns_target_kind,
+                dns_target_value,
+                egress.dns_egress_id,
             ],
         );
         // Delete old targets and re-insert
@@ -872,6 +919,10 @@ impl EgressRepository for SqliteRuleRepository {
         );
         let _ = self.conn.execute(
             "DELETE FROM egress_dns_servers WHERE egress_id = ?1",
+            params![egress.id],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM egress_fake_ip_ranges WHERE egress_id = ?1",
             params![egress.id],
         );
         for (position, target) in egress.targets.iter().enumerate() {
@@ -889,17 +940,32 @@ impl EgressRepository for SqliteRuleRepository {
                 params![egress.id, dns],
             );
         }
+        for cidr in &egress.fake_ip_ranges {
+            let _ = self.conn.execute(
+                "INSERT OR IGNORE INTO egress_fake_ip_ranges (egress_id, cidr)
+                 VALUES (?1, ?2)",
+                params![egress.id, cidr],
+            );
+        }
     }
 
     fn list_egresses(&self) -> Vec<Egress> {
-        let mut stmt = match self
-            .conn
-            .prepare("SELECT id, name, color, is_system_default FROM egresses")
-        {
+        let mut stmt = match self.conn.prepare(
+            "SELECT id, name, color, is_system_default, dns_target_kind, dns_target_value,
+                    dns_egress_id
+             FROM egresses",
+        ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
         let mapped = match stmt.query_map([], |row| {
+            let dns_target = match (
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ) {
+                (Some(kind), Some(value)) => parts_to_route_target(kind, value),
+                _ => None,
+            };
             Ok(Egress {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -907,6 +973,9 @@ impl EgressRepository for SqliteRuleRepository {
                 is_system_default: row.get::<_, i64>(3)? != 0,
                 targets: Vec::new(),
                 dns_servers: Vec::new(),
+                dns_target,
+                dns_egress_id: row.get(6)?,
+                fake_ip_ranges: Vec::new(),
                 is_available: true,
                 target_states: Vec::new(),
             })
@@ -915,10 +984,11 @@ impl EgressRepository for SqliteRuleRepository {
             Err(_) => return Vec::new(),
         };
         let mut egresses: Vec<Egress> = mapped.filter_map(Result::ok).collect();
-        // Populate targets for each egress
+        // Populate targets, resolvers and fake-IP ranges for each egress
         for egress in &mut egresses {
             egress.targets = self.load_targets(&egress.id);
             egress.dns_servers = self.load_dns_servers(&egress.id);
+            egress.fake_ip_ranges = self.load_fake_ip_ranges(&egress.id);
         }
         egresses
     }
@@ -937,10 +1007,21 @@ impl EgressRepository for SqliteRuleRepository {
     fn get_egress(&self, id: &str) -> Option<Egress> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, name, color, is_system_default FROM egresses WHERE id = ?1")
+            .prepare(
+                "SELECT id, name, color, is_system_default, dns_target_kind, dns_target_value,
+                        dns_egress_id
+             FROM egresses WHERE id = ?1",
+            )
             .ok()?;
         let mut rows = stmt.query(params![id]).ok()?;
         let row = rows.next().ok()??;
+        let dns_target = match (
+            row.get::<_, Option<i64>>(4).ok()?,
+            row.get::<_, Option<String>>(5).ok()?,
+        ) {
+            (Some(kind), Some(value)) => parts_to_route_target(kind, value),
+            _ => None,
+        };
         Some(Egress {
             id: row.get(0).ok()?,
             name: row.get(1).ok()?,
@@ -948,28 +1029,33 @@ impl EgressRepository for SqliteRuleRepository {
             is_system_default: row.get::<_, i64>(3).ok()? != 0,
             targets: self.load_targets(id),
             dns_servers: self.load_dns_servers(id),
+            dns_target,
+            dns_egress_id: row.get::<_, Option<String>>(6).ok()?,
+            fake_ip_ranges: self.load_fake_ip_ranges(id),
             is_available: true,
             target_states: Vec::new(),
         })
     }
 
     fn get_default_egress(&self) -> Option<Egress> {
-        let mut stmt = self.conn
-            .prepare("SELECT id, name, color, is_system_default FROM egresses WHERE is_system_default = 1")
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM egresses WHERE is_system_default = 1")
             .ok()?;
         let mut rows = stmt.query([]).ok()?;
         let row = rows.next().ok()??;
         let id: String = row.get(0).ok()?;
-        Some(Egress {
-            id: id.clone(),
-            name: row.get(1).ok()?,
-            color: row.get(2).ok()?,
-            is_system_default: true,
-            targets: self.load_targets(&id),
-            dns_servers: self.load_dns_servers(&id),
-            is_available: true,
-            target_states: Vec::new(),
-        })
+        self.get_egress(&id)
+    }
+
+    fn clear_dns_egress_reference(&mut self, egress_id: &str) -> bool {
+        self.conn
+            .execute(
+                "UPDATE egresses SET dns_egress_id = NULL WHERE dns_egress_id = ?1",
+                params![egress_id],
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false)
     }
 
     fn move_target_to_front(&mut self, egress_id: &str, target: &RouteTarget) -> bool {
@@ -1043,6 +1129,21 @@ impl SqliteRuleRepository {
         let mut stmt = match self.conn.prepare(
             "SELECT dns_server FROM egress_dns_servers WHERE egress_id = ?1 ORDER BY dns_server",
         ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let mapped = match stmt.query_map(params![egress_id], |row| row.get::<_, String>(0)) {
+            Ok(m) => m,
+            Err(_) => return Vec::new(),
+        };
+        mapped.filter_map(Result::ok).collect()
+    }
+
+    fn load_fake_ip_ranges(&self, egress_id: &str) -> Vec<String> {
+        let mut stmt = match self
+            .conn
+            .prepare("SELECT cidr FROM egress_fake_ip_ranges WHERE egress_id = ?1 ORDER BY cidr")
+        {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
@@ -1389,6 +1490,9 @@ mod tests {
             color: color.to_string(),
             targets,
             dns_servers: vec![],
+            dns_target: None,
+            dns_egress_id: None,
+            fake_ip_ranges: Vec::new(),
             is_system_default: is_default,
             is_available: true,
             target_states: Vec::new(),
@@ -1489,6 +1593,41 @@ mod tests {
             loaded.dns_servers,
             vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()]
         );
+    }
+
+    #[test]
+    fn sqlite_egress_dns_path_and_fake_ip_ranges_roundtrip() {
+        let file = NamedTempFile::new().expect("temp file");
+        let path = file.path().to_string_lossy().to_string();
+        let mut repo = SqliteRuleRepository::open(&path).expect("sqlite open");
+        let mut eg = mk_egress("eg-default", "Default Route", "#6b7280", vec![], true);
+        eg.dns_servers = vec!["1.1.1.1".into()];
+        eg.dns_target = Some(RouteTarget::Proxy("px-vpn".into()));
+        eg.dns_egress_id = Some("eg-vpn".into());
+        eg.fake_ip_ranges = vec!["10.10.34.0/24".into(), "198.18.0.0/15".into()];
+        repo.upsert_egress(&eg);
+        drop(repo);
+
+        let repo = SqliteRuleRepository::open(&path).expect("sqlite reopen");
+        let loaded = repo.get_default_egress().expect("should exist");
+        assert_eq!(loaded.dns_target, Some(RouteTarget::Proxy("px-vpn".into())));
+        assert_eq!(loaded.dns_egress_id.as_deref(), Some("eg-vpn"));
+        assert_eq!(
+            loaded.fake_ip_ranges,
+            vec!["10.10.34.0/24".to_string(), "198.18.0.0/15".to_string()]
+        );
+        // Clearing the path and ranges must persist too: an egress with no
+        // stored opinion reads back as `None`/empty, not as the old values.
+        let mut cleared = loaded.clone();
+        cleared.dns_target = None;
+        cleared.dns_egress_id = None;
+        cleared.fake_ip_ranges = Vec::new();
+        let mut repo = repo;
+        repo.upsert_egress(&cleared);
+        let loaded = repo.get_default_egress().expect("should exist");
+        assert_eq!(loaded.dns_target, None);
+        assert_eq!(loaded.dns_egress_id, None);
+        assert!(loaded.fake_ip_ranges.is_empty());
     }
 
     #[test]
