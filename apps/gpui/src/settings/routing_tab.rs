@@ -94,12 +94,15 @@ pub fn route_rank(all_rules: &[RouteRule], rule_id: &str, fallback: usize) -> us
         .unwrap_or(fallback)
 }
 
-/// Neighbor ids for a reorder step in the full evaluation order:
-/// `(above_above, above, below, below_below)` around `rule_id`.
-/// Moving up places the rule between `above_above` and `above`; moving down
-/// between `below` and `below_below` (daemon `MoveRouteRule` semantics).
+/// Neighbor ids for a reorder step in the *visible* (filtered) view, same as
+/// the Access tab's rules table: `(above_above, above, below, below_below)`
+/// around `rule_id`. Moving up places the rule between `above_above` and
+/// `above`; moving down between `below` and `below_below` (daemon
+/// `MoveRouteRule` semantics). With a filter active this means a click moves
+/// the rule one visible row, so each click produces a visible change and the
+/// edge rows are no-ops exactly like Access.
 pub fn route_neighbors(
-    all_rules: &[RouteRule],
+    visible_rules: &[RouteRule],
     rule_id: &str,
 ) -> (
     Option<String>,
@@ -107,8 +110,8 @@ pub fn route_neighbors(
     Option<String>,
     Option<String>,
 ) {
-    let pos = all_rules.iter().position(|r| r.id == rule_id);
-    let id_at = |i: usize| all_rules.get(i).map(|r| r.id.clone());
+    let pos = visible_rules.iter().position(|r| r.id == rule_id);
+    let id_at = |i: usize| visible_rules.get(i).map(|r| r.id.clone());
     let above = pos.and_then(|p| p.checked_sub(1)).and_then(id_at);
     let above_above = pos.and_then(|p| p.checked_sub(2)).and_then(id_at);
     let below = pos.and_then(|p| id_at(p + 1));
@@ -367,11 +370,12 @@ impl TableDelegate for RoutingDelegate {
 
             // Controls: edit, enable/disable, up/down, delete
             5 => {
-                // Reorder neighbors come from the full evaluation order, not
-                // the filtered view: "move up" means one step up in the real
-                // list even while a filter hides the rule above it.
+                // Reorder neighbors come from the visible (filtered) view,
+                // matching the Access tab: a click moves the rule one visible
+                // row, so it is never a silent no-op because a filter hid the
+                // full-order neighbor.
                 let (above_above, above, below, below_below) =
-                    route_neighbors(&self.all_rules, &rule.id);
+                    route_neighbors(&self.rules, &rule.id);
 
                 let rule_toggle = rule.clone();
                 let sock_toggle = self.socket_path.clone();
@@ -642,7 +646,7 @@ mod tests {
     }
 
     #[test]
-    fn neighbors_come_from_the_full_evaluation_order() {
+    fn neighbors_follow_the_visible_rows_like_access() {
         let rules = vec![
             route("r1", Some("a"), DestinationMatcher::Any, "eg"),
             route("r2", Some("b"), DestinationMatcher::Any, "eg"),
@@ -664,6 +668,19 @@ mod tests {
             (Some("r1".into()), Some("r2".into()), None, None)
         );
         assert_eq!(route_neighbors(&rules, "gone"), (None, None, None, None));
+
+        // Filtered view hiding r2: r1's click-down neighbor is r3, not the
+        // hidden r2, so moving r1 down exchanges it with r3 (a visible step).
+        let filtered = vec![rules[0].clone(), rules[2].clone()];
+        assert_eq!(
+            route_neighbors(&filtered, "r1"),
+            (None, None, Some("r3".into()), None)
+        );
+        // r3 is the bottom of the filtered view — its click-down is a no-op.
+        assert_eq!(
+            route_neighbors(&filtered, "r3"),
+            (None, Some("r1".into()), None, None)
+        );
     }
 
     #[test]
