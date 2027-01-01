@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use core_types::{
     DestinationMatcher, Egress, FlowEvent, FlowState, PendingDecision, ProxyAuth, ProxyConfig,
-    ProxyProtocol, RouteTarget, Rule, RuleAction, RuleDuration, TransportProtocol,
+    ProxyProtocol, RouteTarget, Rule, RuleAction, RuleDuration, RuleSetFormat, RuleSetMeta,
+    TransportProtocol,
 };
 use rusqlite::{params, Connection};
 
@@ -90,15 +91,41 @@ pub trait ProxyRepository {
 }
 
 // ---------------------------------------------------------------------------
+// RuleSetRepository
+// ---------------------------------------------------------------------------
+
+/// Persistence for imported rule sets (`rule_sets` rows). The file bytes
+/// live at `RuleSetMeta::source_path`; the row records the digest and the
+/// entry count so the daemon can show status without reading the file.
+pub trait RuleSetRepository {
+    /// Insert or replace a set row. Returns `true` when a new row was added.
+    fn upsert_rule_set(&mut self, meta: &RuleSetMeta) -> bool;
+    fn get_rule_set(&self, id: &str) -> Option<RuleSetMeta>;
+    /// All sets, ordered by id.
+    fn list_rule_sets(&self) -> Vec<RuleSetMeta>;
+    fn delete_rule_set(&mut self, id: &str) -> bool;
+}
+
+// ---------------------------------------------------------------------------
 // Combined supertrait used by ControlService
 // ---------------------------------------------------------------------------
 
 pub trait Repository:
-    RuleRepository + FlowRepository + PendingRepository + EgressRepository + ProxyRepository
+    RuleRepository
+    + FlowRepository
+    + PendingRepository
+    + EgressRepository
+    + ProxyRepository
+    + RuleSetRepository
 {
 }
 impl<
-        T: RuleRepository + FlowRepository + PendingRepository + EgressRepository + ProxyRepository,
+        T: RuleRepository
+            + FlowRepository
+            + PendingRepository
+            + EgressRepository
+            + ProxyRepository
+            + RuleSetRepository,
     > Repository for T
 {
 }
@@ -114,6 +141,7 @@ pub struct InMemoryRuleRepository {
     pending: HashMap<String, PendingDecision>,
     egresses: HashMap<String, Egress>,
     proxies: HashMap<String, ProxyConfig>,
+    rule_sets: HashMap<String, RuleSetMeta>,
     /// Mirrors SQLite's rowid: monotonic across inserts, never decremented.
     creation_seq: i64,
 }
@@ -264,6 +292,28 @@ impl EgressRepository for InMemoryRuleRepository {
     }
 }
 
+impl RuleSetRepository for InMemoryRuleRepository {
+    fn upsert_rule_set(&mut self, meta: &RuleSetMeta) -> bool {
+        self.rule_sets
+            .insert(meta.id.clone(), meta.clone())
+            .is_none()
+    }
+
+    fn get_rule_set(&self, id: &str) -> Option<RuleSetMeta> {
+        self.rule_sets.get(id).cloned()
+    }
+
+    fn list_rule_sets(&self) -> Vec<RuleSetMeta> {
+        let mut out: Vec<RuleSetMeta> = self.rule_sets.values().cloned().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    fn delete_rule_set(&mut self, id: &str) -> bool {
+        self.rule_sets.remove(id).is_some()
+    }
+}
+
 impl ProxyRepository for InMemoryRuleRepository {
     fn upsert_proxy(&mut self, proxy: &ProxyConfig) {
         self.proxies.insert(proxy.id.clone(), proxy.clone());
@@ -356,6 +406,15 @@ impl SqliteRuleRepository {
                  auth_password TEXT NOT NULL DEFAULT '',
                  auth_method TEXT NOT NULL DEFAULT '',
                  enabled INTEGER NOT NULL DEFAULT 1
+             );
+             CREATE TABLE IF NOT EXISTS rule_sets (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 format INTEGER NOT NULL,
+                 source_path TEXT NOT NULL,
+                 digest TEXT NOT NULL,
+                 entry_count INTEGER NOT NULL DEFAULT 0,
+                 updated_at_secs INTEGER NOT NULL DEFAULT 0
              );",
         )
         .map_err(|e| e.to_string())?;
@@ -457,6 +516,7 @@ fn destination_to_parts(destination: &DestinationMatcher) -> (i64, &str) {
         DestinationMatcher::Cidr(v) => (2, v.as_str()),
         DestinationMatcher::DomainExact(v) => (3, v.as_str()),
         DestinationMatcher::DomainWildcard(v) => (4, v.as_str()),
+        DestinationMatcher::RuleSet { set_id } => (5, set_id.as_str()),
     }
 }
 
@@ -467,6 +527,22 @@ fn parts_to_destination(kind: i64, value: String) -> Option<DestinationMatcher> 
         2 => Some(DestinationMatcher::Cidr(value)),
         3 => Some(DestinationMatcher::DomainExact(value)),
         4 => Some(DestinationMatcher::DomainWildcard(value)),
+        5 => Some(DestinationMatcher::RuleSet { set_id: value }),
+        _ => None,
+    }
+}
+
+fn ruleset_format_to_i64(f: RuleSetFormat) -> i64 {
+    match f {
+        RuleSetFormat::Geoip => 1,
+        RuleSetFormat::Geosite => 2,
+    }
+}
+
+fn i64_to_ruleset_format(v: i64) -> Option<RuleSetFormat> {
+    match v {
+        1 => Some(RuleSetFormat::Geoip),
+        2 => Some(RuleSetFormat::Geosite),
         _ => None,
     }
 }
@@ -845,6 +921,9 @@ impl PendingRepository for SqliteRuleRepository {
                     flow,
                     created_at_secs: created,
                     deadline_at_secs: deadline,
+                    // Stored pendings predate rule sets; the dialog recomputes
+                    // membership on demand (`PendingSets`).
+                    matched_sets: Vec::new(),
                 })
             })
             .collect()
@@ -1181,6 +1260,103 @@ impl ProxyRepository for SqliteRuleRepository {
     }
 }
 
+// --- RuleSetRepository impl ---
+
+impl RuleSetRepository for SqliteRuleRepository {
+    fn upsert_rule_set(&mut self, meta: &RuleSetMeta) -> bool {
+        let existed = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM rule_sets WHERE id = ?1",
+                params![meta.id],
+                |_| Ok(()),
+            )
+            .is_ok();
+        let _ = self.conn.execute(
+            "INSERT INTO rule_sets (id, name, format, source_path, digest, entry_count, updated_at_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = excluded.name,
+                 format = excluded.format,
+                 source_path = excluded.source_path,
+                 digest = excluded.digest,
+                 entry_count = excluded.entry_count,
+                 updated_at_secs = excluded.updated_at_secs;",
+            params![
+                meta.id,
+                meta.name,
+                ruleset_format_to_i64(meta.format),
+                meta.source_path,
+                meta.digest,
+                meta.entry_count as i64,
+                meta.updated_at_secs as i64,
+            ],
+        );
+        !existed
+    }
+
+    fn get_rule_set(&self, id: &str) -> Option<RuleSetMeta> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, format, source_path, digest, entry_count, updated_at_secs
+                 FROM rule_sets WHERE id = ?1",
+            )
+            .ok()?;
+        let mut rows = stmt.query(params![id]).ok()?;
+        let row = rows.next().ok()??;
+        let format = i64_to_ruleset_format(row.get::<_, i64>(2).ok()?)?;
+        Some(RuleSetMeta {
+            id: row.get(0).ok()?,
+            name: row.get(1).ok()?,
+            format,
+            source_path: row.get(3).ok()?,
+            digest: row.get(4).ok()?,
+            entry_count: row.get::<_, i64>(5).ok()?.max(0) as u64,
+            updated_at_secs: row.get::<_, i64>(6).ok()?.max(0) as u64,
+        })
+    }
+
+    fn list_rule_sets(&self) -> Vec<RuleSetMeta> {
+        let mut stmt = match self.conn.prepare(
+            "SELECT id, name, format, source_path, digest, entry_count, updated_at_secs
+             FROM rule_sets ORDER BY id ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let mapped = match stmt.query_map([], |row| {
+            let format = i64_to_ruleset_format(row.get::<_, i64>(2)?).ok_or(
+                rusqlite::Error::InvalidColumnType(
+                    2,
+                    "format".to_string(),
+                    rusqlite::types::Type::Integer,
+                ),
+            )?;
+            Ok(RuleSetMeta {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                format,
+                source_path: row.get(3)?,
+                digest: row.get(4)?,
+                entry_count: row.get::<_, i64>(5)?.max(0) as u64,
+                updated_at_secs: row.get::<_, i64>(6)?.max(0) as u64,
+            })
+        }) {
+            Ok(m) => m,
+            Err(_) => return Vec::new(),
+        };
+        mapped.filter_map(Result::ok).collect()
+    }
+
+    fn delete_rule_set(&mut self, id: &str) -> bool {
+        self.conn
+            .execute("DELETE FROM rule_sets WHERE id = ?1", params![id])
+            .map(|count| count > 0)
+            .unwrap_or(false)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1245,6 +1421,7 @@ mod tests {
             },
             created_at_secs: 100,
             deadline_at_secs: 200,
+            matched_sets: Vec::new(),
         }
     }
 
@@ -1699,5 +1876,122 @@ mod tests {
             repo.get_egress("eg-vpn").expect("exists").targets,
             vec![RouteTarget::Tun("wg0".into())]
         );
+    }
+
+    // --- A1: RuleSet destination storage ---
+
+    #[test]
+    fn rule_set_destination_round_trips_through_sqlite() {
+        let file = NamedTempFile::new().expect("temp file");
+        let path = file.path().to_string_lossy().to_string();
+        let mut repo = SqliteRuleRepository::open(&path).expect("sqlite open");
+        let mut rule = mk_rule("rs-rule");
+        rule.destination = DestinationMatcher::RuleSet {
+            set_id: "geoip:ir".to_string(),
+        };
+        repo.upsert_rule(rule.clone());
+        assert_eq!(repo.get_rule("rs-rule"), Some(rule.clone()));
+        assert_eq!(repo.list_rules(), vec![rule]);
+
+        let reopened = SqliteRuleRepository::open(&path).expect("sqlite reopen");
+        assert_eq!(
+            reopened.get_rule("rs-rule").map(|r| r.destination),
+            Some(DestinationMatcher::RuleSet {
+                set_id: "geoip:ir".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn rule_set_destination_kind_is_five_and_unknown_kind_is_none() {
+        assert_eq!(
+            destination_to_parts(&DestinationMatcher::RuleSet {
+                set_id: "geosite:ads".to_string()
+            }),
+            (5, "geosite:ads")
+        );
+        assert_eq!(
+            parts_to_destination(5, "geosite:ads".to_string()),
+            Some(DestinationMatcher::RuleSet {
+                set_id: "geosite:ads".to_string()
+            })
+        );
+        assert_eq!(parts_to_destination(99, "x".to_string()), None);
+        assert_eq!(parts_to_destination(-1, "x".to_string()), None);
+    }
+
+    // --- A6: rule_sets table and repository ---
+
+    fn mk_set(id: &str, digest: &str, updated_at_secs: u64) -> RuleSetMeta {
+        RuleSetMeta {
+            id: id.to_string(),
+            name: id.to_string(),
+            format: RuleSetFormat::Geoip,
+            source_path: format!("/var/lib/netkeep/rule-sets/{id}.dat"),
+            digest: digest.to_string(),
+            entry_count: 1748,
+            updated_at_secs,
+        }
+    }
+
+    #[test]
+    fn rule_sets_round_trip_update_and_delete() {
+        let file = NamedTempFile::new().expect("temp file");
+        let path = file.path().to_string_lossy().to_string();
+        let mut repo = SqliteRuleRepository::open(&path).expect("sqlite open");
+
+        let first = mk_set("geoip:ir", "aaa", 100);
+        assert!(repo.upsert_rule_set(&first), "first insert adds a row");
+        assert_eq!(repo.get_rule_set("geoip:ir"), Some(first.clone()));
+        assert_eq!(repo.list_rule_sets(), vec![first.clone()]);
+
+        // Update replaces digest and updated_at_secs, not the row count.
+        let updated = mk_set("geoip:ir", "bbb", 200);
+        assert!(!repo.upsert_rule_set(&updated), "update is not a new row");
+        assert_eq!(repo.get_rule_set("geoip:ir"), Some(updated));
+
+        // A rule referencing the set stays after the set row is deleted.
+        let mut rule = mk_rule("uses-ir");
+        rule.destination = DestinationMatcher::RuleSet {
+            set_id: "geoip:ir".to_string(),
+        };
+        repo.upsert_rule(rule.clone());
+        assert!(repo.delete_rule_set("geoip:ir"));
+        assert!(repo.get_rule_set("geoip:ir").is_none());
+        assert_eq!(
+            repo.get_rule("uses-ir").map(|r| r.destination),
+            Some(DestinationMatcher::RuleSet {
+                set_id: "geoip:ir".to_string()
+            }),
+            "deleting the set must not delete rules that reference it"
+        );
+        assert!(!repo.delete_rule_set("geoip:ir"));
+    }
+
+    #[test]
+    fn rule_sets_list_is_ordered_by_id_and_persists() {
+        let file = NamedTempFile::new().expect("temp file");
+        let path = file.path().to_string_lossy().to_string();
+        let mut repo = SqliteRuleRepository::open(&path).expect("sqlite open");
+        repo.upsert_rule_set(&mk_set("geosite:ads", "d2", 2));
+        repo.upsert_rule_set(&mk_set("geoip:ir", "d1", 1));
+        let reopened = SqliteRuleRepository::open(&path).expect("reopen");
+        let ids: Vec<String> = reopened
+            .list_rule_sets()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, vec!["geoip:ir", "geosite:ads"]);
+    }
+
+    #[test]
+    fn in_memory_rule_sets_match_sqlite_semantics() {
+        let mut repo = InMemoryRuleRepository::default();
+        assert!(repo.upsert_rule_set(&mk_set("geoip:ir", "a", 1)));
+        assert!(!repo.upsert_rule_set(&mk_set("geoip:ir", "b", 2)));
+        assert_eq!(repo.get_rule_set("geoip:ir").unwrap().digest, "b");
+        assert_eq!(repo.list_rule_sets().len(), 1);
+        assert!(repo.delete_rule_set("geoip:ir"));
+        assert!(repo.get_rule_set("geoip:ir").is_none());
     }
 }
