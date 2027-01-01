@@ -11,18 +11,25 @@ use crate::colors;
 use crate::components::ds;
 use crate::daemon::{self, SOCKET_PATH};
 use crate::rdap::NetworkOwner;
-use crate::state::{AppState, DestScope, ProcessScope};
+use crate::state::{AppState, DestScope, ExitChoice, ProcessScope};
 
 pub struct ActionFooterProps {
     pub pending_id: String,
     pub flow: FlowContext,
     pub make_permanent: bool,
     pub egresses: Vec<Egress>,
-    pub selected_egress_index: usize,
+    pub exit_choice: ExitChoice,
     pub process_scope: ProcessScope,
     pub dest_scope: DestScope,
     pub network_owner: Option<NetworkOwner>,
     pub state: WeakEntity<AppState>,
+    /// Matched loaded sets (display-only, from the pending decision).
+    pub matched_sets: Vec<core_types::SetMatch>,
+    /// Exit picker when there are more than `EXIT_NAMED_CHIPS_UP_TO` named
+    /// exits; `None` renders the wrapped chip row.
+    pub exit_picker: Option<gpui::Entity<crate::components::option_picker::OptionPicker>>,
+    /// Whole-set picker when more than `SET_CHIPS_UP_TO` sets match.
+    pub set_picker: Option<gpui::Entity<crate::components::option_picker::OptionPicker>>,
 }
 
 pub fn action_footer(props: ActionFooterProps) -> gpui::AnyElement {
@@ -31,29 +38,17 @@ pub fn action_footer(props: ActionFooterProps) -> gpui::AnyElement {
         flow,
         make_permanent,
         egresses,
-        selected_egress_index,
+        exit_choice,
         process_scope,
         dest_scope,
         network_owner,
         state: state_weak,
+        matched_sets,
+        exit_picker,
+        set_picker,
     } = props;
 
-    let selected_egress = egresses
-        .get(selected_egress_index)
-        .cloned()
-        .unwrap_or_else(|| Egress {
-            id: "eg-default".to_string(),
-            name: "Default Route".to_string(),
-            color: "#6b7280".to_string(),
-            targets: vec![],
-            dns_servers: vec![],
-            is_system_default: true,
-            is_available: true,
-            target_states: Vec::new(),
-        });
-
-    // Compute rule validity: all processes + any destination is too broad
-    let is_too_broad = process_scope == ProcessScope::All && dest_scope == DestScope::Any;
+    let is_too_broad = is_too_broad(&process_scope, &dest_scope);
 
     // Compute the DestinationMatcher for the current scope selection
     let dest_matcher = build_dest_matcher(&flow, &dest_scope);
@@ -94,6 +89,8 @@ pub fn action_footer(props: ActionFooterProps) -> gpui::AnyElement {
             &process_scope,
             &dest_scope,
             network_owner.as_ref(),
+            matched_sets.clone(),
+            set_picker,
             state_weak.clone(),
         ))
         // Divider
@@ -128,12 +125,13 @@ pub fn action_footer(props: ActionFooterProps) -> gpui::AnyElement {
                         .text_size(px(11.))
                         .text_color(colors::muted())
                         .w(px(72.))
-                        .child("Route via"),
+                        .child("Exit"),
                 )
-                .child(egress_selector(
+                .child(exit_selector(
                     state_weak.clone(),
                     &egresses,
-                    selected_egress_index,
+                    &exit_choice,
+                    exit_picker,
                 )),
         )
         // Allow + Deny buttons
@@ -151,7 +149,7 @@ pub fn action_footer(props: ActionFooterProps) -> gpui::AnyElement {
                         disabled: is_too_broad,
                         state: state_weak.clone(),
                     },
-                    selected_egress,
+                    exit_choice.clone(),
                 ))
                 .child(deny_button(ActionButton {
                     pid: pid_deny,
@@ -196,6 +194,8 @@ fn rule_scope_section(
     process_scope: &ProcessScope,
     dest_scope: &DestScope,
     network_owner: Option<&NetworkOwner>,
+    matched_sets: Vec<core_types::SetMatch>,
+    set_picker: Option<gpui::Entity<crate::components::option_picker::OptionPicker>>,
     state_weak: WeakEntity<AppState>,
 ) -> gpui::AnyElement {
     let process_name = flow.process_name.clone();
@@ -247,6 +247,21 @@ fn rule_scope_section(
         state_weak.clone(),
     ));
 
+    // Matched loaded sets ("In set: ..."): display only, from the pending.
+    if !matched_sets.is_empty() {
+        let text = matched_sets
+            .iter()
+            .map(|m| format!("{} · {}", m.set_id, m.entry_count))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        col = col.child(
+            div()
+                .text_size(px(11.))
+                .text_color(colors::muted())
+                .child(format!("In set: {text}")),
+        );
+    }
+
     // Destination scope row
     col = col.child(dest_scope_row(
         flow,
@@ -257,12 +272,92 @@ fn rule_scope_section(
         state_weak.clone(),
     ));
 
+    // Whole-set chips: only loaded sets the flow belongs to. Picking one
+    // replaces the per-destination scope with the whole set.
+    if !matched_sets.is_empty() {
+        let selected_set = match dest_scope {
+            DestScope::RuleSet(id) => Some(id.clone()),
+            _ => None,
+        };
+        let options: Vec<(String, String)> = matched_sets
+            .iter()
+            .map(|m| {
+                let kind = match m.set_type {
+                    core_types::RuleSetFormat::Geoip => "networks",
+                    core_types::RuleSetFormat::Geosite => "domains",
+                };
+                (
+                    m.set_id.clone(),
+                    format!("{} · {} {kind}", m.set_id, m.entry_count),
+                )
+            })
+            .collect();
+        let sw = state_weak.clone();
+        if let Some(picker) = set_picker {
+            col = col.child(ds::label_row("Whole set", picker.into_any_element()));
+        } else {
+            let mut row = h_flex().gap(px(4.)).flex_wrap();
+            for (ix, (set_id, label)) in options.into_iter().enumerate() {
+                let is_sel = selected_set.as_deref() == Some(set_id.as_str());
+                let sw_c = sw.clone();
+                row = row.child(ds::chip(
+                    format!("set-chip-{ix}"),
+                    label,
+                    is_sel,
+                    move |_, _, cx| {
+                        if let Some(s) = sw_c.upgrade() {
+                            let id = set_id.clone();
+                            s.update(cx, |st, cx| {
+                                st.dest_scope = DestScope::RuleSet(id);
+                                cx.notify();
+                            });
+                        }
+                    },
+                ));
+            }
+            col = col.child(ds::label_row("Whole set", row.into_any_element()));
+        }
+        if let Some(DestScope::RuleSet(set_id)) = Some(dest_scope) {
+            let count = matched_sets
+                .iter()
+                .find(|m| &m.set_id == set_id)
+                .map(|m| m.entry_count)
+                .unwrap_or(0);
+            let kind = matched_sets
+                .iter()
+                .find(|m| &m.set_id == set_id)
+                .map(|m| match m.set_type {
+                    core_types::RuleSetFormat::Geoip => "networks",
+                    core_types::RuleSetFormat::Geosite => "domains",
+                })
+                .unwrap_or("entries");
+            col =
+                col.child(
+                    div()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(4.))
+                        .bg(gpui::hsla(0.11, 0.80, 0.20, 0.40))
+                        .border_1()
+                        .border_color(gpui::hsla(0.11, 0.80, 0.50, 0.50))
+                        .child(div().text_size(px(10.)).text_color(colors::orange()).child(
+                            format!(
+                                "Allow allows every connection to any of {count} {kind} \
+                                 in {set_id}. Deny blocks every connection to any of them."
+                            ),
+                        )),
+                );
+        }
+    }
+
     // Rule summary line
     col = col.child(rule_summary_line(
         process_name.as_deref(),
         process_scope,
         dest_scope,
         flow,
+        &matched_sets,
     ));
 
     col.into_any_element()
@@ -317,6 +412,7 @@ fn process_scope_row(
     ds::label_row("Process", chips.into_any_element())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dest_scope_row(
     flow: &FlowContext,
     dest_scope: &DestScope,
@@ -380,6 +476,7 @@ fn dest_scope_row(
     } else {
         let active_octets = match dest_scope {
             DestScope::IpCidr(n) => *n,
+            DestScope::RuleSet(_) => 0,
             // No octet is part of the rule when the whole registry block is
             // selected; the octet chips are an alternative, not a summary.
             DestScope::NetworkPrefix(_) => 0,
@@ -435,6 +532,7 @@ fn rule_summary_line(
     process_scope: &ProcessScope,
     dest_scope: &DestScope,
     flow: &FlowContext,
+    matched_sets: &[core_types::SetMatch],
 ) -> gpui::AnyElement {
     let proc_label = match process_scope {
         // A rule created from an unattributed flow carries no process, so it
@@ -454,6 +552,22 @@ fn rule_summary_line(
             format!("*.{}", domain_apex(&domain))
         }
         DestScope::Any => "any destination".to_string(),
+        DestScope::RuleSet(set_id) => {
+            let count = matched_sets
+                .iter()
+                .find(|m| &m.set_id == set_id)
+                .map(|m| m.entry_count)
+                .unwrap_or(0);
+            let kind = matched_sets
+                .iter()
+                .find(|m| &m.set_id == set_id)
+                .map(|m| match m.set_type {
+                    core_types::RuleSetFormat::Geoip => "networks",
+                    core_types::RuleSetFormat::Geosite => "domains",
+                })
+                .unwrap_or("entries");
+            format!("{set_id} (whole set, {count} {kind})")
+        }
         DestScope::NetworkPrefix(prefix) => prefix.clone(),
         DestScope::IpCidr(n) => {
             let parts: Vec<&str> = flow.destination_ip.splitn(4, '.').collect();
@@ -568,111 +682,105 @@ fn pill_segment(
 }
 
 // ---------------------------------------------------------------------------
-// Egress selector
+// Exit selector — Automatic + named exits, chips up to the threshold
 // ---------------------------------------------------------------------------
 
-fn egress_selector(
+pub fn exit_picker_items(egresses: &[Egress]) -> Vec<crate::components::option_picker::PickerItem> {
+    let mut items = vec![crate::components::option_picker::PickerItem::new(
+        "automatic",
+        "Automatic (follow routing rules)",
+    )];
+    for eg in egresses.iter().filter(|e| !e.is_system_default) {
+        let label = if eg.is_available {
+            eg.name.clone()
+        } else {
+            format!("{} (offline)", eg.name)
+        };
+        items.push(
+            crate::components::option_picker::PickerItem::new(eg.id.clone(), label)
+                .disabled(!eg.is_available),
+        );
+    }
+    items
+}
+
+fn exit_selector(
     state_weak: WeakEntity<AppState>,
     egresses: &[Egress],
-    selected_index: usize,
+    exit_choice: &ExitChoice,
+    picker: Option<gpui::Entity<crate::components::option_picker::OptionPicker>>,
 ) -> gpui::AnyElement {
-    let max_visible = 6;
-    let total = egresses.len();
-    let visible_count = total.min(max_visible);
-    let overflow = total.saturating_sub(max_visible);
-
-    h_flex()
-        .flex_1()
-        .flex_wrap()
-        .gap(px(4.))
-        .max_h(px(48.))
-        .overflow_hidden()
-        .children(
-            egresses
+    let named: Vec<&Egress> = egresses.iter().filter(|e| !e.is_system_default).collect();
+    let use_dropdown =
+        named.len() > crate::components::option_picker::EXIT_NAMED_CHIPS_UP_TO && picker.is_some();
+    if use_dropdown {
+        let current = match exit_choice {
+            ExitChoice::Automatic => "Automatic (follow routing rules)".to_string(),
+            ExitChoice::Pinned(id) => named
                 .iter()
-                .enumerate()
-                .take(visible_count)
-                .map(|(i, eg)| {
-                    let is_selected = i == selected_index;
-                    let is_available = eg.is_available;
-                    let state_w = state_weak.clone();
-                    let label = if is_available {
-                        gpui::SharedString::from(eg.name.clone())
-                    } else {
-                        gpui::SharedString::from(format!("{} (offline)", eg.name))
-                    };
-                    let color_str = eg.color.clone();
-
-                    div()
-                        .id(gpui::ElementId::Name(format!("egress-{i}").into()))
-                        .px(px(8.))
-                        .py(px(2.))
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(if !is_available {
-                            colors::border()
-                        } else if is_selected {
-                            colors::hex_to_hsla(&color_str)
-                        } else {
-                            colors::border()
-                        })
-                        .when(is_selected && is_available, |el| {
-                            el.bg(colors::hex_to_hsla(&color_str))
-                        })
-                        .when(!is_selected || !is_available, |el| el.bg(colors::surface()))
-                        .on_click(move |_, _, cx| {
-                            if !is_available {
-                                return;
-                            }
-                            if let Some(state) = state_w.upgrade() {
-                                state.update(cx, |s, cx| {
-                                    s.selected_egress_index = i;
-                                    cx.notify();
-                                });
-                            }
-                        })
-                        .child(
-                            div()
-                                .text_color(if !is_available {
-                                    gpui::hsla(0., 0., 0.40, 1.)
-                                } else if is_selected {
-                                    colors::on_primary()
-                                } else {
-                                    colors::muted()
-                                })
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_size(px(10.))
-                                .child(label),
-                        )
-                }),
-        )
-        .when(overflow > 0, |el| {
-            el.child(
-                div()
-                    .px(px(8.))
-                    .py(px(2.))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(colors::border())
-                    .bg(colors::surface())
-                    .child(
-                        div()
-                            .text_color(colors::muted())
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_size(px(10.))
-                            .child(format!("+{overflow} more")),
-                    ),
-            )
-        })
-        .into_any_element()
+                .find(|e| &e.id == id)
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| id.clone()),
+        };
+        return picker
+            .map(|p| {
+                gpui::IntoElement::into_any_element(
+                    div().flex_1().child(format!("Exit: {current} ▾")).child(p),
+                )
+            })
+            .unwrap_or_else(|| div().into_any_element());
+    }
+    let sw_auto = state_weak.clone();
+    let is_auto = matches!(exit_choice, ExitChoice::Automatic);
+    let mut row = h_flex().flex_1().flex_wrap().gap(px(4.)).child(ds::chip(
+        "exit-auto",
+        "Automatic (follow routing rules)",
+        is_auto,
+        move |_, _, cx| {
+            if let Some(s) = sw_auto.upgrade() {
+                s.update(cx, |st, cx| {
+                    st.exit_choice = ExitChoice::Automatic;
+                    cx.notify();
+                });
+            }
+        },
+    ));
+    for (i, eg) in named.iter().enumerate() {
+        let is_sel = matches!(exit_choice, ExitChoice::Pinned(id) if id == &eg.id);
+        let label = if eg.is_available {
+            eg.name.clone()
+        } else {
+            format!("{} (offline)", eg.name)
+        };
+        let sw = state_weak.clone();
+        let eid = eg.id.clone();
+        let available = eg.is_available;
+        row = row.child(ds::chip(
+            format!("exit-{i}"),
+            label,
+            is_sel,
+            move |_, _, cx| {
+                if !available {
+                    return;
+                }
+                if let Some(s) = sw.upgrade() {
+                    let eid = eid.clone();
+                    s.update(cx, |st, cx| {
+                        st.exit_choice = ExitChoice::Pinned(eid);
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+    }
+    row.into_any_element()
 }
 
 // ---------------------------------------------------------------------------
 // Allow / Deny buttons
 // ---------------------------------------------------------------------------
 
-fn build_dest_matcher(flow: &FlowContext, dest_scope: &DestScope) -> DestinationMatcher {
+pub fn build_dest_matcher(flow: &FlowContext, dest_scope: &DestScope) -> DestinationMatcher {
     match dest_scope {
         DestScope::DomainExact => {
             if let Some(d) = &flow.destination_domain {
@@ -686,6 +794,9 @@ fn build_dest_matcher(flow: &FlowContext, dest_scope: &DestScope) -> Destination
             DestinationMatcher::DomainWildcard(domain_apex(&domain))
         }
         DestScope::Any => DestinationMatcher::Any,
+        DestScope::RuleSet(set_id) => DestinationMatcher::RuleSet {
+            set_id: set_id.clone(),
+        },
         DestScope::NetworkPrefix(prefix) => DestinationMatcher::Cidr(prefix.clone()),
         DestScope::IpCidr(n) => {
             let parts: Vec<&str> = flow.destination_ip.splitn(4, '.').collect();
@@ -707,6 +818,14 @@ fn build_dest_matcher(flow: &FlowContext, dest_scope: &DestScope) -> Destination
     }
 }
 
+/// A rule scope that is too broad to offer: any app + any destination, or
+/// any app + a whole rule set (the ladder requires a process constraint for
+/// `RuleSet`).
+pub fn is_too_broad(process_scope: &ProcessScope, dest_scope: &DestScope) -> bool {
+    process_scope == &ProcessScope::All
+        && matches!(dest_scope, DestScope::Any | DestScope::RuleSet(_))
+}
+
 /// Shared arguments for the ALLOW and DENY action buttons.
 struct ActionButton {
     pid: String,
@@ -718,7 +837,7 @@ struct ActionButton {
     state: WeakEntity<AppState>,
 }
 
-fn allow_button(button: ActionButton, selected_egress: Egress) -> gpui::AnyElement {
+fn allow_button(button: ActionButton, exit_choice: ExitChoice) -> gpui::AnyElement {
     let ActionButton {
         pid,
         make_permanent,
@@ -728,12 +847,11 @@ fn allow_button(button: ActionButton, selected_egress: Egress) -> gpui::AnyEleme
         disabled,
         state,
     } = button;
-    let is_default = selected_egress.is_system_default;
-    let pinned_egress = if is_default {
-        None
-    } else {
-        Some(selected_egress.id.clone())
+    let pinned_egress = match exit_choice {
+        ExitChoice::Automatic => None,
+        ExitChoice::Pinned(id) => Some(id),
     };
+    let is_automatic = pinned_egress.is_none();
 
     div()
         .id("allow-btn")
@@ -837,7 +955,11 @@ fn allow_button(button: ActionButton, selected_egress: Egress) -> gpui::AnyEleme
                     colors::green()
                 })
                 .text_size(px(18.))
-                .child(if is_default { "\u{1F6E1}" } else { "\u{1F5A7}" }),
+                .child(if is_automatic {
+                    "\u{1F6E1}"
+                } else {
+                    "\u{1F5A7}"
+                }),
         )
         .child(
             div()
@@ -848,7 +970,11 @@ fn allow_button(button: ActionButton, selected_egress: Egress) -> gpui::AnyEleme
                 })
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_size(px(11.))
-                .child(if is_default { "ALLOW" } else { "ALLOW + ROUTE" }),
+                .child(if is_automatic {
+                    "ALLOW"
+                } else {
+                    "ALLOW + PIN EXIT"
+                }),
         )
         .into_any_element()
 }
@@ -1014,5 +1140,28 @@ mod tests {
             build_dest_matcher(&flow(), &DestScope::IpCidr(4)),
             DestinationMatcher::IpExact("140.82.121.4".into())
         );
+    }
+
+    #[test]
+    fn build_dest_matcher_returns_rule_set_for_a_set_chip() {
+        assert_eq!(
+            build_dest_matcher(&flow(), &DestScope::RuleSet("geoip:ir".into())),
+            DestinationMatcher::RuleSet {
+                set_id: "geoip:ir".into()
+            }
+        );
+    }
+
+    #[test]
+    fn is_too_broad_blocks_processless_whole_set_allow() {
+        assert!(is_too_broad(
+            &ProcessScope::All,
+            &DestScope::RuleSet("geoip:ir".into())
+        ));
+        assert!(!is_too_broad(
+            &ProcessScope::Specific,
+            &DestScope::RuleSet("geoip:ir".into())
+        ));
+        assert!(is_too_broad(&ProcessScope::All, &DestScope::Any));
     }
 }

@@ -30,12 +30,25 @@ pub async fn fetch_and_apply(
         let p = socket_path.to_string();
         async move { daemon::send_request(&p, &ControlRequest::ListRuleSets) }
     });
-    let (rules_r, egress_r, proxies_r, rule_sets_r) = (
+    let route_rules_task = cx.background_executor().spawn({
+        let p = socket_path.to_string();
+        async move { daemon::send_request(&p, &ControlRequest::ListRouteRules) }
+    });
+    let (rules_r, egress_r, proxies_r, rule_sets_r, route_rules_r) = (
         rules_task.await,
         egress_task.await,
         proxies_task.await,
         rule_sets_task.await,
+        route_rules_task.await,
     );
+    // Routing list is optional for older daemons: still parse as empty.
+    let (route_rules, default_egress_id) = match route_rules_r {
+        Ok(ControlResponse::RouteRuleList {
+            rules,
+            default_egress_id,
+        }) => (rules, default_egress_id),
+        _ => (Vec::new(), None),
+    };
     // Rule-set list is optional for older daemons: a missing response just
     // leaves the list empty.
     let rule_sets: Vec<RuleSetStatusRecord> = match rule_sets_r {
@@ -59,6 +72,8 @@ pub async fn fetch_and_apply(
                 s.egresses = merged;
                 s.proxies = proxies;
                 s.rule_sets = rule_sets;
+                s.route_rules = route_rules;
+                s.default_egress_id = default_egress_id;
                 s.load_generation = s.load_generation.saturating_add(1);
                 s.status = None;
                 cx.notify();

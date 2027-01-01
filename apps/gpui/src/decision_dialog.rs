@@ -15,7 +15,7 @@ use crate::daemon;
 use crate::fonts;
 use crate::preferences::Preferences;
 use crate::rdap;
-use crate::state::{AppState, DestScope, ProcessScope};
+use crate::state::{AppState, DestScope, ExitChoice, ProcessScope};
 
 use core_types::{Egress, PendingDecision};
 
@@ -73,7 +73,7 @@ pub fn show_decision_dialog(item: PendingDecision, mut egresses: Vec<Egress>) {
                 make_permanent: false,
                 pending_count: 0,
                 egresses,
-                selected_egress_index: 0,
+                exit_choice: ExitChoice::Automatic,
                 process_scope,
                 dest_scope,
                 network_owner: None,
@@ -131,7 +131,7 @@ pub fn show_decision_dialog(item: PendingDecision, mut egresses: Vec<Egress>) {
                     ..Default::default()
                 },
                 |window, cx| {
-                    let view = cx.new(|cx| DecisionApp::new(state, cx));
+                    let view = cx.new(|cx| DecisionApp::new(state, window, cx));
                     // Focus the scrim so Esc dispatches to its key handler.
                     window.focus(&view.read(cx).focus_handle(cx), cx);
                     let root = cx.new(|cx| Root::new(view, window, cx));

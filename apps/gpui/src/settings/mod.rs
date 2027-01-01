@@ -80,6 +80,8 @@ fn apply_status(label: &str, f: &mut rules_filter::RulesFilter) {
 #[derive(Clone, Copy, PartialEq)]
 pub enum SettingsTab {
     Rules,
+    Routing,
+    Explain,
     Egress,
     Targets,
     Proxies,
@@ -96,6 +98,12 @@ pub struct SettingsState {
     /// Imported rule sets with load status (Settings → Rule sets tab and
     /// the rule form's SET destination picker).
     pub rule_sets: Vec<control_api::RuleSetStatusRecord>,
+    /// Routing list and the pinned default exit (Settings → Routing tab).
+    pub route_rules: Vec<core_types::RouteRule>,
+    pub default_egress_id: Option<String>,
+    /// Last Explain result for the Explain tab.
+    pub explain_result: Option<control_api::ExplainResult>,
+    pub explain_error: Option<String>,
     pub status: Option<String>,
     /// Incremented after each successful load so DNS input widgets rebuild.
     pub load_generation: u64,
@@ -128,6 +136,10 @@ impl SettingsState {
             egresses: Vec::new(),
             proxies: Vec::new(),
             rule_sets: Vec::new(),
+            route_rules: Vec::new(),
+            default_egress_id: None,
+            explain_result: None,
+            explain_error: None,
             status: None,
             load_generation: 0,
             socket_path,
@@ -2705,11 +2717,13 @@ impl Render for SettingsApp {
 
         let selected_index = match active_tab {
             SettingsTab::Rules => 0,
-            SettingsTab::Egress => 1,
-            SettingsTab::Targets => 2,
-            SettingsTab::Proxies => 3,
-            SettingsTab::RuleSets => 4,
-            SettingsTab::General => 5,
+            SettingsTab::Routing => 1,
+            SettingsTab::Explain => 2,
+            SettingsTab::Egress => 3,
+            SettingsTab::Targets => 4,
+            SettingsTab::Proxies => 5,
+            SettingsTab::RuleSets => 6,
+            SettingsTab::General => 7,
         };
 
         let tab_bar = TabBar::new("settings-tabs")
@@ -2717,10 +2731,12 @@ impl Render for SettingsApp {
             .on_click(cx.listener(|this, index: &usize, _, cx| {
                 let tab = match index {
                     0 => SettingsTab::Rules,
-                    1 => SettingsTab::Egress,
-                    2 => SettingsTab::Targets,
-                    3 => SettingsTab::Proxies,
-                    4 => SettingsTab::RuleSets,
+                    1 => SettingsTab::Routing,
+                    2 => SettingsTab::Explain,
+                    3 => SettingsTab::Egress,
+                    4 => SettingsTab::Targets,
+                    5 => SettingsTab::Proxies,
+                    6 => SettingsTab::RuleSets,
                     _ => SettingsTab::General,
                 };
                 cx.update_entity(&this.state, |s, cx| {
@@ -2728,7 +2744,9 @@ impl Render for SettingsApp {
                     cx.notify();
                 });
             }))
-            .child(Tab::new().label("Rules"))
+            .child(Tab::new().label("Access"))
+            .child(Tab::new().label("Routing"))
+            .child(Tab::new().label("Explain"))
             .child(Tab::new().label("Egress"))
             .child(Tab::new().label("Targets"))
             .child(Tab::new().label("Proxies"))
@@ -2830,6 +2848,24 @@ impl Render for SettingsApp {
                     .child(toolbar)
                     .child(inner)
                     .into_any_element()
+            }
+            SettingsTab::Routing => {
+                let (rules, default_id, egresses) = {
+                    let st = self.state.read(cx);
+                    (
+                        st.route_rules.clone(),
+                        st.default_egress_id.clone(),
+                        st.egresses.clone(),
+                    )
+                };
+                routing_panel(&rules, default_id.as_deref(), &egresses)
+            }
+            SettingsTab::Explain => {
+                let (res, err) = {
+                    let st = self.state.read(cx);
+                    (st.explain_result.clone(), st.explain_error.clone())
+                };
+                explain_panel(res.as_ref(), err.as_deref())
             }
             SettingsTab::Egress => gpui_component::table::DataTable::new(&self.egress_table)
                 .stripe(true)
@@ -2976,7 +3012,11 @@ impl Render for SettingsApp {
                     .child("+ ADD PROXY")
                     .into_any_element(),
             ),
-            SettingsTab::Targets | SettingsTab::RuleSets | SettingsTab::General => None,
+            SettingsTab::Routing
+            | SettingsTab::Explain
+            | SettingsTab::Targets
+            | SettingsTab::RuleSets
+            | SettingsTab::General => None,
         };
 
         let status_el: Option<gpui::AnyElement> = status.map(|msg| {
@@ -3073,4 +3113,96 @@ impl Render for SettingsApp {
             .children(gpui_component::Root::render_dialog_layer(window, cx))
             .into_any_element()
     }
+}
+
+/// Routing tab: ordered routing rules + pinned default exit, plus the
+/// one-line "if allowed" summary.
+fn routing_panel(
+    rules: &[core_types::RouteRule],
+    default_id: Option<&str>,
+    egresses: &[Egress],
+) -> gpui::AnyElement {
+    let egress_name = |id: &str| {
+        egresses
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| id.to_string())
+    };
+    let mut col = v_flex().id("routing-panel").flex_1().gap(px(6.)).p(px(12.));
+    if rules.is_empty() {
+        col = col.child(
+            Label::new("No routing rules. The default exit applies to every allowed connection.")
+                .text_size(px(11.))
+                .text_color(colors::muted()),
+        );
+    }
+    for (i, r) in rules.iter().enumerate() {
+        let dest = crate::components::dest_text(&r.destination);
+        let app = r.process_name.as_deref().unwrap_or("any app");
+        col = col.child(
+            h_flex()
+                .gap(px(8.))
+                .text_size(px(12.))
+                .child(Label::new(format!("{}", i + 1)).text_color(colors::muted()))
+                .child(Label::new(r.id.clone()))
+                .child(Label::new(app.to_string()))
+                .child(Label::new(format!("→ {dest}")))
+                .child(
+                    Label::new(format!("Exit: {}", egress_name(&r.egress_id)))
+                        .text_color(colors::primary()),
+                ),
+        );
+    }
+    let default_label = match default_id {
+        Some(id) => format!(
+            "DEFAULT EXIT · any app · everything else → {}",
+            egress_name(id)
+        ),
+        None => "DEFAULT EXIT · any app · everything else → System route".to_string(),
+    };
+    col.child(
+        div()
+            .pt(px(6.))
+            .border_t_2()
+            .border_color(colors::primary_container())
+            .child(Label::new(default_label).text_size(px(12.))),
+    )
+    .into_any_element()
+}
+
+/// Explain tab: shows the last explanation the daemon returned.
+fn explain_panel(
+    result: Option<&control_api::ExplainResult>,
+    error: Option<&str>,
+) -> gpui::AnyElement {
+    let mut col = v_flex().id("explain-panel").flex_1().gap(px(8.)).p(px(12.));
+    col = col.child(
+        Label::new("Explain a connection from the CLI: `netkeep-cli explain --process <app> <destination>`")
+            .text_size(px(11.))
+            .text_color(colors::muted()),
+    );
+    if let Some(err) = error {
+        col = col.child(Label::new(err.to_string()).text_color(colors::error()));
+    }
+    if let Some(r) = result {
+        col = col.child(Label::new(format!(
+            "Access: {:?} ({})",
+            r.access.action,
+            r.access.rule_id.as_deref().unwrap_or("default")
+        )));
+        if let Some(routing) = &r.routing {
+            col = col.child(Label::new(format!(
+                "Routing: {} → {}",
+                routing.rule_id.as_deref().unwrap_or("default"),
+                routing
+                    .egress_name
+                    .as_deref()
+                    .or(routing.egress_id.as_deref())
+                    .unwrap_or("system route")
+            )));
+        }
+        col = col.child(Label::new(r.summary.clone()).text_color(colors::text()));
+    }
+    col.into_any_element()
 }
