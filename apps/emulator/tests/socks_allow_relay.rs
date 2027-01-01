@@ -129,6 +129,7 @@ fn socks_pending_keeps_connection_open_until_allow_then_relays() {
                         created_at_secs: 1,
                         deadline_at_secs: 99_999_999_999,
                         protocol: core_types::TransportProtocol::Tcp,
+                        matched_sets: Vec::new(),
                     }
                 } else if line.contains("\"AwaitPendingDecision\"") {
                     await_count += 1;

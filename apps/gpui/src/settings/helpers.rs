@@ -1,6 +1,6 @@
 //! Shared helper functions for the settings window.
 
-use control_api::{ControlRequest, ControlResponse};
+use control_api::{ControlRequest, ControlResponse, RuleSetStatusRecord};
 use core_types::{ProxyConfig, RouteTarget};
 use gpui::{AppContext as _, AsyncApp, WeakEntity};
 
@@ -26,7 +26,22 @@ pub async fn fetch_and_apply(
         let p = socket_path.to_string();
         async move { daemon::send_request(&p, &ControlRequest::ListProxies) }
     });
-    let (rules_r, egress_r, proxies_r) = (rules_task.await, egress_task.await, proxies_task.await);
+    let rule_sets_task = cx.background_executor().spawn({
+        let p = socket_path.to_string();
+        async move { daemon::send_request(&p, &ControlRequest::ListRuleSets) }
+    });
+    let (rules_r, egress_r, proxies_r, rule_sets_r) = (
+        rules_task.await,
+        egress_task.await,
+        proxies_task.await,
+        rule_sets_task.await,
+    );
+    // Rule-set list is optional for older daemons: a missing response just
+    // leaves the list empty.
+    let rule_sets: Vec<RuleSetStatusRecord> = match rule_sets_r {
+        Ok(ControlResponse::RuleSetList(rows)) => rows,
+        _ => Vec::new(),
+    };
 
     let Some(entity) = state.upgrade() else {
         return;
@@ -43,6 +58,7 @@ pub async fn fetch_and_apply(
                 s.rules = rules;
                 s.egresses = merged;
                 s.proxies = proxies;
+                s.rule_sets = rule_sets;
                 s.load_generation = s.load_generation.saturating_add(1);
                 s.status = None;
                 cx.notify();

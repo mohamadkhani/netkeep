@@ -95,6 +95,7 @@ pub fn dest_text(dest: &DestinationMatcher) -> String {
         DestinationMatcher::Cidr(cidr) => cidr.clone(),
         DestinationMatcher::DomainExact(d) => d.clone(),
         DestinationMatcher::DomainWildcard(apex) => format!("*.{apex}"),
+        DestinationMatcher::RuleSet { set_id } => set_id.clone(),
     }
 }
 
@@ -107,6 +108,7 @@ pub fn dest_kind_label(dest: &DestinationMatcher) -> &'static str {
         DestinationMatcher::Cidr(_) => "CIDR",
         DestinationMatcher::DomainExact(_) => "DOMAIN",
         DestinationMatcher::DomainWildcard(_) => "WILDCARD",
+        DestinationMatcher::RuleSet { .. } => "SET",
     }
 }
 
