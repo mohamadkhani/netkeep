@@ -5,10 +5,12 @@ mod daemon;
 mod decision_dialog;
 mod first_run;
 mod fonts;
+mod https;
 mod log_viewer;
 mod monitor;
 mod preferences;
 mod rdap;
+mod rule_set_catalog;
 mod settings;
 mod state;
 #[cfg(target_os = "linux")]

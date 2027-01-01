@@ -145,6 +145,7 @@ Every unit is testable in isolation. All OS/system effects behind traits. No rul
 - [x] process-less RuleSet rule rejected; unknown prefix rejected
 - [x] pending carries `matched_sets` (display only); verdict unchanged with and without loaded sets; DNS-only name yields no geosite match; `dns_only_domain_defers_syn_even_with_a_geosite_rule`
 - [x] `SetCache` lookup semantics (Missing / WrongKind)
+- [x] Settings catalog (`apps/gpui/src/rule_set_catalog.rs`, `rule_sets_tab.rs`): `.sha256sum` line parsing, digest mismatch rejected, wrong-format file rejected, set list with range/domain counts, cache reuse / staleness / tamper re-download / explicit refresh, UTC date and byte formatting, rule-usage count; live fetch is `#[ignore]` (`rule_set_catalog_fetches_from_v2fly -- --ignored`)
 
 Measured parse/load (2027-01-01, `cargo run --release -p rule-set --example bench`,
 v2fly `geoip.dat` 22.3 MB and `dlc.dat` 2.4 MB from the `release` branches via
@@ -182,3 +183,17 @@ only `IpRanges`/`Domains` lookups run.
 - [ ] Coverage threshold:
   - policy and decision crates: ≥ 95%
   - rest of workspace: ≥ 85%
+
+
+## Routing split (PR B) tests
+
+- `legacy_route_rows_migrate_to_allow_and_route_rule_once` — user_version 3 migration.
+- `resolve_route_first_match_disabled_and_default`, `domain_set_route_rule_does_not_match_dns_only_name_on_syn` — routing resolver.
+- `allow_plus_matching_route_rule_routes`, `allow_with_no_route_rule_uses_the_default_exit`, `deny_never_consults_routing_rules`, `ask_never_consults_routing_and_does_not_defer_to_route`, `missing_route_egress_egress_fails_closed`, `route_egress_with_all_targets_down_fails_closed` — `FlowRegistrar::register` entry point.
+- `routing_rule_change_bumps_the_routing_revision`, `routing_revision_change_resolves_next_syn_again`, `failed_exit_drops_are_not_cached` — cache invalidation and drop counters.
+- `dns_egress_uses_routing_list_and_only_domain_sets_match`, `domain_set_route_rule_steers_dns_and_ip_set_cannot` — DNS egress resolver.
+- `explain_matches_register_for_access_routing_and_egress`, `explain_ask_previews_routing_and_lists_checked_rules`, `explain_action_reports_each_rule_in_order_and_marks_the_winner`, `explain_route_skips_missing_set_and_marks_the_winner`, `policy_line_names_route_rule_and_egress` — explainability.
+- `summary_reads_rules_then_default_exit`, `summary_caps_long_rule_lists`, `missing_set_is_reported_on_the_row`, `rank_uses_full_list_not_filtered_row_index`, `neighbors_follow_the_visible_rows_like_access`, `search_matches_app_destination_id_and_exit_name`, `facets_by_exit_status_and_duration`, `no_terms_keep_every_rule`, `counts_rules_that_use_a_set_case_insensitively`, `rule_set_catalog` tests, `build_explain_flow` tests (`ip_destination_becomes_ip_flow_with_no_domain`, `domain_destination_is_in_band_sni`, `empty_app_is_unresolved_process`) — Settings Routing tab (with its filter), Rule sets tab and Explain view helpers.
+- `legacy_add_rule_with_route_translates_to_allow_plus_route_rule`, `route_rule_requests_validate_and_round_trip` — control-api wire compatibility.
+- `build_dest_matcher_returns_rule_set_for_a_set_chip`, `is_too_broad_blocks_processless_whole_set_allow` — decision dialog purity.
+- e2e (`#[ignore]`, needs a live daemon): `allow_plus_route_rule_steers_traffic`, `route_rule_alone_never_allows`.

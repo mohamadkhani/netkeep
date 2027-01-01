@@ -716,6 +716,15 @@ action_btn("tog-btn", "Disable", colors::muted())
     .on_click(move |_, _, cx| { ... })
 ```
 
+`action_btn` stops left mouse-down propagation so a press on a row button never
+reaches the `DataTable` row underneath. Without that, two quick clicks on a
+row's action button (within gpui's 400 ms double-click window and 5 px
+distance) arrive as `click_count == 2`, and gpui-component's
+`TableState::on_row_left_click` turns that into `TableEvent::DoubleClickedRow`,
+which opens the row's edit dialog instead of running the clicked action. Do
+not remove the `on_mouse_down` guard; put any new clickable control inside a
+`DataTable` row on top of the same guard.
+
 ### `proto_btn(label, text_color, border_color, on_click)`
 
 Protocol selector button for proxy form dialogs (SOCKS5 / HTTP / SS):

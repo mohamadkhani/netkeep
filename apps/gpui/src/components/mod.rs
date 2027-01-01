@@ -3,6 +3,7 @@ pub mod ds;
 pub mod flow_info;
 pub mod header;
 pub mod modal;
+pub mod option_picker;
 pub mod status_bar;
 
 pub use action_footer::{action_footer, ActionFooterProps};

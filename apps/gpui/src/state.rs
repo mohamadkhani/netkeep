@@ -23,6 +23,19 @@ pub enum DestScope {
     /// A whole registry network block, e.g. `140.82.112.0/20`, offered by the
     /// opt-in RDAP lookup. Stored as one CIDR rule.
     NetworkPrefix(String),
+    /// The whole loaded rule set the flow belongs to (e.g. `geoip:ir`).
+    /// Stored as `DestinationMatcher::RuleSet { set_id }` on the access rule
+    /// (and on the routing rule when an exit is pinned).
+    RuleSet(String),
+}
+
+/// The dialog's exit selector. "Automatic" follows the routing list and never
+/// writes a routing rule; "Pinned" installs a routing rule for the dialog's
+/// scope at the chosen egress.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExitChoice {
+    Automatic,
+    Pinned(String),
 }
 
 pub struct AppState {
@@ -31,7 +44,7 @@ pub struct AppState {
     pub make_permanent: bool,
     pub pending_count: usize,
     pub egresses: Vec<Egress>,
-    pub selected_egress_index: usize,
+    pub exit_choice: ExitChoice,
     pub process_scope: ProcessScope,
     pub dest_scope: DestScope,
     /// Registry owner for an IP-only destination, filled asynchronously when

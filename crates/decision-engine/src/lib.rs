@@ -297,7 +297,6 @@ impl DecisionEngine {
                 RuleAction::Allow => "allow",
                 RuleAction::Deny => "deny",
                 RuleAction::Ask => "ask",
-                RuleAction::Route => "route",
             };
             counter!("netkeep.pending.resolved", "action" => action_str).increment(1);
             gauge!("netkeep.pending.decisions").set(self.pending.len() as f64);

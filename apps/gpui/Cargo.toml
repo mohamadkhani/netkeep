@@ -22,6 +22,8 @@ anyhow = "1.0"
 async-channel = "2"
 core-types = { path = "../../crates/core-types" }
 control-api = { path = "../../crates/control-api" }
+# Parse upstream geoip/geosite files to list their sets in the Rule sets tab.
+rule-set = { path = "../../crates/rule-set" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # RDAP lookup is a single HTTPS GET. Using rustls directly keeps the dialog

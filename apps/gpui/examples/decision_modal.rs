@@ -38,10 +38,14 @@ mod daemon;
 mod decision_dialog;
 #[path = "../src/fonts.rs"]
 mod fonts;
+#[path = "../src/https.rs"]
+mod https;
 #[path = "../src/preferences.rs"]
 mod preferences;
 #[path = "../src/rdap.rs"]
 mod rdap;
+#[path = "../src/rule_set_catalog.rs"]
+mod rule_set_catalog;
 #[path = "../src/state.rs"]
 mod state;
 

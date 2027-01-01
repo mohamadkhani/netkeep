@@ -148,8 +148,9 @@ pub fn relay_bidirectional(client: TcpStream, upstream: TcpStream) -> Result<(),
 /// routing options (`SO_MARK` / `SO_BINDTODEVICE`) and always opens a normal
 /// upstream TCP connection.
 ///
-/// Route decisions are still registered with daemon (RuleAction::Route), but
-/// actual privileged enforcement belongs to daemon/enforcer path.
+/// Route decisions are still registered with the daemon (an Allow that
+/// carries the resolved route target), but actual privileged enforcement
+/// belongs to the daemon/enforcer path.
 fn connect_upstream(
     host: &str,
     port: u16,
@@ -232,18 +233,7 @@ pub fn handle_client(mut stream: TcpStream, socket_path: &str) -> Result<(), Str
     match response {
         ControlResponse::ImmediateVerdict {
             action: RuleAction::Allow,
-            ..
-        } => {
-            let upstream = connect_upstream(&host, port, None, socket_path).inspect_err(|_| {
-                let _ = fail_reply(&mut stream);
-            })?;
-            success_reply(&mut stream)?;
-            relay_bidirectional(stream, upstream)
-        }
-        ControlResponse::ImmediateVerdict {
-            action: RuleAction::Route,
             route_target,
-            ..
         } => {
             let upstream = connect_upstream(&host, port, route_target.as_ref(), socket_path)
                 .inspect_err(|_| {
@@ -306,28 +296,11 @@ fn wait_for_pending_and_continue(
             }
             ControlResponse::PendingResolved {
                 action: RuleAction::Allow,
-                ..
+                route_target,
             }
             | ControlResponse::ImmediateVerdict {
                 action: RuleAction::Allow,
-                ..
-            } => {
-                let upstream =
-                    connect_upstream(&host, port, None, socket_path).inspect_err(|_| {
-                        let _ = fail_reply(&mut stream);
-                    })?;
-                success_reply(&mut stream)?;
-                return relay_bidirectional(stream, upstream);
-            }
-            ControlResponse::PendingResolved {
-                action: RuleAction::Route,
                 route_target,
-                ..
-            }
-            | ControlResponse::ImmediateVerdict {
-                action: RuleAction::Route,
-                route_target,
-                ..
             } => {
                 let upstream = connect_upstream(&host, port, route_target.as_ref(), socket_path)
                     .inspect_err(|_| {

@@ -108,7 +108,7 @@ mod tests {
         use control_api::{ControlRequest, ControlResponse};
         use core_types::{
             DestinationMatcher, DomainSource, Egress, FlowContext, FlowDirection, ProxyAuth,
-            ProxyConfig, ProxyProtocol, RouteTarget, Rule, RuleAction, RuleDuration,
+            ProxyConfig, ProxyProtocol, RouteRule, RouteTarget, Rule, RuleAction, RuleDuration,
             TransportProtocol,
         };
         use enforcer::{FlowDecision, FlowRegistrar};
@@ -151,12 +151,24 @@ mod tests {
             service.handle(ControlRequest::AddRule(Rule {
                 id: "rule".into(),
                 enabled: true,
-                action: RuleAction::Route,
+                action: RuleAction::Allow,
                 duration: RuleDuration::Permanent,
                 process_name: Some("curl".into()),
                 process_exe: None,
                 destination: DestinationMatcher::Any,
-                egress_id: Some("egress".into()),
+                priority: 500.0,
+            })),
+            ControlResponse::Ok
+        );
+        assert_eq!(
+            service.handle(ControlRequest::AddRouteRule(RouteRule {
+                id: "route".into(),
+                enabled: true,
+                duration: RuleDuration::Permanent,
+                process_name: Some("curl".into()),
+                process_exe: None,
+                destination: DestinationMatcher::Any,
+                egress_id: "egress".into(),
                 priority: 500.0,
             })),
             ControlResponse::Ok
@@ -204,7 +216,7 @@ mod tests {
             assert_ne!(service.routing_revision(), previous_revision);
             assert_eq!(
                 service.register(flow.clone(), 1000),
-                FlowDecision::Immediate(RuleAction::Route, Some(target.clone()))
+                FlowDecision::Immediate(RuleAction::Allow, Some(target.clone()))
             );
             assert_eq!(service.route_mark(&target), Some(expected_mark));
         }

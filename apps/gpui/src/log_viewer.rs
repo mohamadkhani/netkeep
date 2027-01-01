@@ -59,7 +59,6 @@ pub enum ActionFilter {
     Allow,
     Deny,
     Ask,
-    Route,
 }
 
 impl ActionFilter {
@@ -68,7 +67,6 @@ impl ActionFilter {
             core_types::RuleAction::Allow => ActionFilter::Allow,
             core_types::RuleAction::Deny => ActionFilter::Deny,
             core_types::RuleAction::Ask => ActionFilter::Ask,
-            core_types::RuleAction::Route => ActionFilter::Route,
         }
     }
 }
@@ -92,6 +90,8 @@ struct LogRow {
     egress_id: Option<String>,
     /// Display name for `egress_id`, preferred over the id when present.
     egress_name: Option<String>,
+    /// Routing rule id that chose the exit (`default` for the default exit).
+    route_rule_id: Option<String>,
     /// Extra text for rows that carry a message rather than a destination
     /// (egress failures). Rendered after the destination, muted.
     detail: Option<String>,
@@ -122,6 +122,7 @@ impl LogRow {
             pending_id,
             egress_id: None,
             egress_name: None,
+            route_rule_id: None,
             detail: None,
             occurrences: 1,
             last_occurrence: Instant::now(),
@@ -267,13 +268,7 @@ impl LogViewer {
             cx.new(|cx| InputState::new(window, cx).placeholder("Search process, destination…"));
         let filter_action_select = cx.new(|cx| {
             SelectState::new(
-                vec![
-                    "Any".into(),
-                    "Allow".into(),
-                    "Deny".into(),
-                    "Ask".into(),
-                    "Route".into(),
-                ],
+                vec!["Any".into(), "Allow".into(), "Deny".into(), "Ask".into()],
                 None,
                 window,
                 cx,
@@ -300,7 +295,6 @@ impl LogViewer {
                         "Allow" => Some(ActionFilter::Allow),
                         "Deny" => Some(ActionFilter::Deny),
                         "Ask" => Some(ActionFilter::Ask),
-                        "Route" => Some(ActionFilter::Route),
                         _ => None,
                     };
                     cx.notify();
@@ -459,6 +453,7 @@ impl LogViewer {
                 action,
                 egress_id,
                 egress_name,
+                route_rule_id,
             } => {
                 let mut r = LogRow::new(
                     process_name.clone(),
@@ -473,6 +468,7 @@ impl LogViewer {
                 r.action = Some(action.clone());
                 r.egress_id = egress_id.clone();
                 r.egress_name = egress_name.clone();
+                r.route_rule_id = route_rule_id.clone();
                 r
             }
         };
@@ -490,6 +486,9 @@ impl LogViewer {
             if row.egress_id.is_some() {
                 existing.egress_id = row.egress_id.clone();
                 existing.egress_name = row.egress_name.clone();
+            }
+            if row.route_rule_id.is_some() {
+                existing.route_rule_id = row.route_rule_id.clone();
             }
             self.rows.push_front(existing);
             if self.follow_bottom {
@@ -816,7 +815,6 @@ struct GroupSummary {
     allow: usize,
     deny: usize,
     ask: usize,
-    route: usize,
     /// Egress display name → request count, sorted by count descending.
     egresses: Vec<(String, usize)>,
 }
@@ -832,7 +830,6 @@ impl GroupSummary {
                 Some(core_types::RuleAction::Allow) => summary.allow += n,
                 Some(core_types::RuleAction::Deny) => summary.deny += n,
                 Some(core_types::RuleAction::Ask) => summary.ask += n,
-                Some(core_types::RuleAction::Route) => summary.route += n,
                 None => {}
             }
             if let Some(egress) = row.egress_name.as_deref().or(row.egress_id.as_deref()) {
@@ -870,10 +867,6 @@ fn process_group_header(
     if summary.ask > 0 {
         summary_chips =
             summary_chips.child(badge(format!("ASK {}", summary.ask), colors::orange()));
-    }
-    if summary.route > 0 {
-        summary_chips =
-            summary_chips.child(badge(format!("ROUTE {}", summary.route), colors::primary()));
     }
     // Where the routed traffic went. Cap the list so busy processes don't
     // swamp the header; the folded rows hold the full detail.
@@ -954,7 +947,6 @@ fn render_row(row: &LogRow, group_by_domain: bool, viewer: Entity<LogViewer>) ->
         core_types::RuleAction::Allow => ("ALLOW", colors::green()),
         core_types::RuleAction::Deny => ("DENY", colors::error()),
         core_types::RuleAction::Ask => ("ASK", colors::orange()),
-        core_types::RuleAction::Route => ("ROUTE", colors::primary()),
     });
     let event_color = match row.event_type {
         "policy-match" => colors::primary(),

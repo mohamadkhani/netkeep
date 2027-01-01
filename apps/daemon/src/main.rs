@@ -34,7 +34,8 @@ use hickory_resolver::config::{NameServerConfig, Protocol, ResolverConfig, Resol
 use hickory_resolver::Resolver;
 use rusqlite::{params, Connection};
 use state_store::{
-    EgressRepository, PendingRepository, ProxyRepository, RuleRepository, SqliteRuleRepository,
+    EgressRepository, PendingRepository, ProxyRepository, RouteRepository, RuleRepository,
+    SqliteRuleRepository,
 };
 use tokio::sync::broadcast;
 
@@ -1072,8 +1073,24 @@ fn handle_client(
     if bytes == 0 {
         return Err("empty request".to_string());
     }
-    let request: ControlRequest =
-        serde_json::from_str(line.trim_end()).map_err(|e| e.to_string())?;
+    let requests = match control_api::decode_request(line.trim_end()) {
+        Ok(requests) => requests,
+        Err(err) => {
+            // Reply with the reason instead of closing silently: the client
+            // would otherwise try to parse an empty line and report only
+            // `EOF while parsing a value`.
+            let payload = serde_json::to_string(&ControlResponse::Error(err.clone()))
+                .map_err(|e| e.to_string())?;
+            (&stream)
+                .write_all(format!("{payload}\n").as_bytes())
+                .map_err(|e| e.to_string())?;
+            return Err(err);
+        }
+    };
+    let request = requests
+        .first()
+        .cloned()
+        .ok_or_else(|| "empty request".to_string())?;
 
     let is_subscribe = matches!(request, ControlRequest::SubscribeToPending);
     let deleted_egress = match &request {
@@ -1151,7 +1168,13 @@ fn handle_client(
         let mut svc = service
             .lock()
             .map_err(|_| "service lock poisoned".to_string())?;
-        svc.handle(request)
+        let mut response = svc.handle(request);
+        for extra in requests.iter().skip(1) {
+            if matches!(response, ControlResponse::Ok) {
+                response = svc.handle(extra.clone());
+            }
+        }
+        response
     };
 
     if matches!(&response, ControlResponse::Ok) {
@@ -1275,6 +1298,7 @@ fn main() {
 
     // Bug 2: delete all UntilRestart rules on every startup.
     repo.purge_session_rules();
+    repo.purge_session_route_rules();
 
     // Ensure the system default egress exists; do not auto-seed per-interface egresses.
     // Interface availability is checked at routing time by first_available_target().
@@ -1501,14 +1525,14 @@ fn main() {
         );
 
         // Build egress resolver closure: (process_name, process_exe, domain) →
-        // (target, dns_servers).
+        // (target, dns_servers). DNS consults the routing list directly (no
+        // access rule) with a domain-only flow context; see
+        // `ControlService::lookup_dns_egress` and docs/dns-forwarder.md.
         let service_for_dns = Arc::clone(&service);
-        let db_for_dns = db_path.clone();
         let egress_resolver: EgressResolver = Arc::new(move |process_name, process_exe, domain| {
             let mut svc = service_for_dns.lock().ok()?;
-            // We use the existing RegisterFlow path to match rules without side effects.
             // Build a minimal FlowContext for policy matching. The exe comes
-            // from the resolver when /proc supplied it: a Route rule that pins
+            // from the resolver when /proc supplied it: a route rule that pins
             // an exe path cannot match without it, and dropping it sent the
             // query to system DNS instead of the egress's resolvers.
             let flow = core_types::FlowContext {
@@ -1528,23 +1552,7 @@ fn main() {
                 device_label: None,
                 tcp_syn: false,
             };
-            let decision = svc.lookup_rule_only(&flow);
-            match decision {
-                Some((core_types::RuleAction::Route, Some(egress_id))) => {
-                    // Resolve egress → target and DNS servers.
-                    let repo = state_store::SqliteRuleRepository::open(&db_for_dns).ok()?;
-                    let egress = repo.get_egress(&egress_id)?;
-                    // An explicit DNS target wins over the egress's own first
-                    // target: it is the user's statement about how to reach
-                    // those resolvers.
-                    let target = egress
-                        .dns_target
-                        .clone()
-                        .or_else(|| egress.targets.into_iter().next())?;
-                    Some((target, egress.dns_servers))
-                }
-                _ => None,
-            }
+            svc.lookup_dns_egress(&flow)
         });
 
         // Build fwmark resolver: RouteTarget → fwmark for policy routing (Tun egress DNS).

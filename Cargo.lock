@@ -1415,6 +1415,7 @@ name = "core-types"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4434,6 +4435,7 @@ dependencies = [
  "gpui-component-assets",
  "gpui_platform",
  "ksni",
+ "rule-set",
  "rustls",
  "rustls-native-certs",
  "serde",

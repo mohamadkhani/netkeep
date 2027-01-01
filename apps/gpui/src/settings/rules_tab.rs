@@ -44,7 +44,6 @@ impl RulesDelegate {
                 Column::new("destination", "Destination").width(px(180.)),
                 Column::new("action", "Action").width(px(80.)),
                 Column::new("duration", "Duration").width(px(80.)),
-                Column::new("route", "Route").width(px(90.)),
                 Column::new("priority", "Priority")
                     .width(px(56.))
                     .resizable(false),
@@ -159,35 +158,13 @@ impl TableDelegate for RulesDelegate {
                     RuleAction::Allow => ("ALLOW", colors::green()),
                     RuleAction::Deny => ("DENY", colors::error()),
                     RuleAction::Ask => ("ASK", colors::orange()),
-                    RuleAction::Route => ("ROUTE", colors::primary()),
                 };
                 badge(label, if dimmed { colors::muted() } else { color })
-            }
-            // Route column
-            5 => {
-                let route = rule.egress_id.as_deref().unwrap_or("");
-                let display_name = if route.is_empty() {
-                    "—".to_string()
-                } else {
-                    self.egresses
-                        .iter()
-                        .find(|e| e.id == route)
-                        .map(|e| e.name.clone())
-                        .unwrap_or_else(|| route.to_string())
-                };
-                Label::new(display_name)
-                    .text_size(px(12.))
-                    .text_color(if route_is_empty(rule) || dimmed {
-                        colors::muted()
-                    } else {
-                        colors::text()
-                    })
-                    .into_any_element()
             }
             // Priority column — restriction-level color strip.
             // The strip answers "how restrictive is this rule," independent of
             // where the user dragged it. No number is shown by design.
-            6 => h_flex()
+            5 => h_flex()
                 .h_full()
                 .items_center()
                 .child(h_flex().w(px(4.)).h(px(16.)).rounded(px(2.)).bg(if dimmed {
@@ -198,7 +175,7 @@ impl TableDelegate for RulesDelegate {
                 .into_any_element(),
 
             // Controls column — toggle + delete + reorder
-            7 => {
+            6 => {
                 let id_toggle = rule.id.clone();
                 let id_del = rule.id.clone();
                 let rule_toggle = rule.clone();
@@ -386,8 +363,4 @@ impl TableDelegate for RulesDelegate {
             _ => h_flex().into_any_element(),
         }
     }
-}
-
-fn route_is_empty(rule: &Rule) -> bool {
-    rule.egress_id.is_none()
 }

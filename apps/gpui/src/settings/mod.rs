@@ -7,6 +7,9 @@ mod egress_form;
 mod egress_tab;
 mod helpers;
 mod proxies_tab;
+mod routing_filter;
+mod routing_tab;
+mod rule_sets_tab;
 mod rules_filter;
 mod rules_tab;
 mod rules_toolbar;
@@ -37,10 +40,12 @@ use gpui_component::{h_flex, v_flex};
 
 use crate::colors;
 use crate::components::{action_btn, field_label, modal_header, proto_btn, table_badge};
+use crate::daemon;
 use crate::preferences::Preferences;
 
 use egress_tab::EgressDelegate;
 use proxies_tab::ProxiesDelegate;
+use routing_tab::RoutingDelegate;
 use rules_tab::RulesDelegate;
 use targets_tab::TargetsDelegate;
 
@@ -55,7 +60,6 @@ fn apply_action(label: &str, f: &mut rules_filter::RulesFilter) {
         "Allow" => Some(ActionFilter::Allow),
         "Deny" => Some(ActionFilter::Deny),
         "Ask" => Some(ActionFilter::Ask),
-        "Route" => Some(ActionFilter::Route),
         _ => None,
     };
 }
@@ -77,11 +81,62 @@ fn apply_status(label: &str, f: &mut rules_filter::RulesFilter) {
     };
 }
 
+/// Facet selects for the Routing tab toolbar.
+#[derive(Clone)]
+struct RoutingFacetSelects {
+    exit: Entity<SelectState<Vec<String>>>,
+    duration: Entity<SelectState<Vec<String>>>,
+    status: Entity<SelectState<Vec<String>>>,
+}
+
+fn apply_routing_duration(label: &str, f: &mut routing_filter::RoutingFilter) {
+    use routing_filter::RoutingDurationFilter;
+    f.duration = match label {
+        "Forever" => Some(RoutingDurationFilter::Permanent),
+        "Session" => Some(RoutingDurationFilter::UntilRestart),
+        _ => None,
+    };
+}
+
+fn apply_routing_status(label: &str, f: &mut routing_filter::RoutingFilter) {
+    f.status = match label {
+        "Enabled" => Some(true),
+        "Disabled" => Some(false),
+        _ => None,
+    };
+}
+
+fn apply_routing_exit(label: &str, f: &mut routing_filter::RoutingFilter, egresses: &[Egress]) {
+    // "Any" = index 0; otherwise the label is the egress name, resolved to id.
+    f.exit = match label {
+        "Any" => None,
+        other => egresses
+            .iter()
+            .find(|e| e.name == other)
+            .map(|e| e.id.clone()),
+    };
+}
+
+/// Exit select items: "All exits" first, then one entry per named egress in
+/// stable order, then "(missing)" when a rule names an egress that is gone.
+fn routing_exit_items(egresses: &[Egress]) -> Vec<String> {
+    let mut items = vec!["All exits".to_string()];
+    items.extend(
+        egresses
+            .iter()
+            .filter(|e| !e.is_system_default)
+            .map(|e| e.name.clone()),
+    );
+    items
+}
+
 // ── Tab enum ───────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum SettingsTab {
     Rules,
+    Routing,
+    Explain,
     Egress,
     Targets,
     Proxies,
@@ -98,6 +153,12 @@ pub struct SettingsState {
     /// Imported rule sets with load status (Settings → Rule sets tab and
     /// the rule form's SET destination picker).
     pub rule_sets: Vec<control_api::RuleSetStatusRecord>,
+    /// Routing list and the pinned default exit (Settings → Routing tab).
+    pub route_rules: Vec<core_types::RouteRule>,
+    pub default_egress_id: Option<String>,
+    /// Last Explain result for the Explain tab.
+    pub explain_result: Option<control_api::ExplainResult>,
+    pub explain_error: Option<String>,
     pub status: Option<String>,
     /// Incremented after each successful load so DNS input widgets rebuild.
     pub load_generation: u64,
@@ -109,15 +170,31 @@ pub struct SettingsState {
     pub proxy_edit_request: Option<ProxyConfig>,
     /// Set by double-clicking a rule row; drained by SettingsApp observer.
     pub rule_edit_request: Option<Rule>,
+    /// Set by the Edit button in the routing table; drained by observer.
+    pub routing_edit_request: Option<core_types::RouteRule>,
+    /// Set by Remove on a rule set row; drained by observer to open the dialog.
+    pub ruleset_remove_request: Option<String>,
 
     /// Rules table filter state — survives tab switches, resets on restart.
     pub rules_filter: rules_filter::RulesFilter,
+    /// Routing table filter state — survives tab switches, resets on restart.
+    pub routing_filter: routing_filter::RoutingFilter,
     /// Set by Test button in proxy table rows; drained by SettingsApp observer.
     pub proxy_test_request: Option<ProxyConfig>,
     /// Set by Test button in egress table rows; drained by SettingsApp observer.
     pub egress_test_request: Option<Egress>,
     /// Set by Test button in the Targets tab; drained by SettingsApp observer.
     pub target_test_request: Option<core_types::RouteTarget>,
+    /// v2fly catalog cache per file (Rule sets tab). `None` = not downloaded
+    /// yet; `Some(Err)` = last download failed.
+    pub catalog_geoip: Option<Result<crate::rule_set_catalog::Catalog, String>>,
+    pub catalog_geosite: Option<Result<crate::rule_set_catalog::Catalog, String>>,
+    pub catalog_loading_geoip: bool,
+    pub catalog_loading_geosite: bool,
+    /// Per-file filter text over the catalog list (lives on the state so the
+    /// list re-renders on every keystroke).
+    pub catalog_filter_geoip: String,
+    pub catalog_filter_geosite: String,
     /// GUI-only preferences (not daemon policy), loaded once at window open.
     pub preferences: Preferences,
 }
@@ -127,9 +204,14 @@ impl SettingsState {
         Self {
             rules: Vec::new(),
             rules_filter: rules_filter::RulesFilter::default(),
+            routing_filter: routing_filter::RoutingFilter::default(),
             egresses: Vec::new(),
             proxies: Vec::new(),
             rule_sets: Vec::new(),
+            route_rules: Vec::new(),
+            default_egress_id: None,
+            explain_result: None,
+            explain_error: None,
             status: None,
             load_generation: 0,
             socket_path,
@@ -137,6 +219,14 @@ impl SettingsState {
             egress_edit_request: None,
             proxy_edit_request: None,
             rule_edit_request: None,
+            routing_edit_request: None,
+            ruleset_remove_request: None,
+            catalog_geoip: None,
+            catalog_geosite: None,
+            catalog_loading_geoip: false,
+            catalog_loading_geosite: false,
+            catalog_filter_geoip: String::new(),
+            catalog_filter_geosite: String::new(),
             proxy_test_request: None,
             egress_test_request: None,
             target_test_request: None,
@@ -160,13 +250,23 @@ pub struct SettingsApp {
     state: Entity<SettingsState>,
     rules_search_input: Entity<InputState>,
     rules_facets: rules_toolbar::FacetSelects,
+    routing_search_input: Entity<InputState>,
+    routing_facets: RoutingFacetSelects,
+    /// Items the exit facet select was last built from (names can change).
+    routing_exit_items_snapshot: Vec<String>,
     /// Egress (id, name) snapshot the Route select was last built from;
     /// items are only rebuilt when this changes.
-    route_items_key: Vec<(String, String)>,
     rules_table: Entity<TableState<RulesDelegate>>,
     egress_table: Entity<TableState<EgressDelegate>>,
     targets_table: Entity<TableState<TargetsDelegate>>,
     proxy_table: Entity<TableState<ProxiesDelegate>>,
+    routing_table: Entity<TableState<RoutingDelegate>>,
+    /// Explain tab inputs.
+    explain_app_input: Entity<InputState>,
+    explain_dest_input: Entity<InputState>,
+    /// Rule sets tab: filter over the downloaded geoip / geosite set lists.
+    catalog_geoip_filter: Entity<InputState>,
+    catalog_geosite_filter: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -202,7 +302,7 @@ impl SettingsApp {
         let rules_facets = rules_toolbar::FacetSelects {
             action: cx.new(|cx| {
                 SelectState::new(
-                    facet_items(&["Any", "Allow", "Deny", "Ask", "Route"]),
+                    facet_items(&["Any", "Allow", "Deny", "Ask"]),
                     None,
                     window,
                     cx,
@@ -224,7 +324,6 @@ impl SettingsApp {
                     cx,
                 )
             }),
-            route: cx.new(|cx| SelectState::new(vec!["Any".into()], None, window, cx)),
         };
         // Confirm → apply to filter state. Confirm carries the selected
         // label; we map label → filter value. Route labels are dynamic
@@ -251,22 +350,85 @@ impl SettingsApp {
                 },
             ));
         }
+        // Routing tab: search input + exit / duration / status facets.
+        let routing_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search app, destination, exit, ID…")
+        });
         subscriptions.push(cx.subscribe_in(
-            &rules_facets.route,
+            &routing_search_input,
+            window,
+            |this, _, event: &gpui_component::input::InputEvent, _, cx| {
+                if let gpui_component::input::InputEvent::Change = event {
+                    let text = this.routing_search_input.read(cx).value().to_string();
+                    cx.update_entity(&this.state, |s, cx| {
+                        s.routing_filter.search = text;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+        let routing_facets = RoutingFacetSelects {
+            exit: cx.new(|cx| {
+                SelectState::new(
+                    routing_exit_items(&state.read(cx).egresses),
+                    None,
+                    window,
+                    cx,
+                )
+            }),
+            duration: cx.new(|cx| {
+                SelectState::new(
+                    facet_items(&["Any", "Forever", "Session"]),
+                    None,
+                    window,
+                    cx,
+                )
+            }),
+            status: cx.new(|cx| {
+                SelectState::new(
+                    facet_items(&["Any", "Enabled", "Disabled"]),
+                    None,
+                    window,
+                    cx,
+                )
+            }),
+        };
+        for (select, apply) in [
+            (
+                &routing_facets.duration,
+                (|label: &str, f: &mut routing_filter::RoutingFilter, _: &[Egress]| {
+                    apply_routing_duration(label, f)
+                }) as fn(&str, &mut routing_filter::RoutingFilter, &[Egress]),
+            ),
+            (
+                &routing_facets.status,
+                (|label: &str, f: &mut routing_filter::RoutingFilter, _: &[Egress]| {
+                    apply_routing_status(label, f)
+                }) as fn(&str, &mut routing_filter::RoutingFilter, &[Egress]),
+            ),
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                select,
+                window,
+                move |this, _, event: &SelectEvent<Vec<String>>, _, cx| {
+                    if let SelectEvent::Confirm(Some(label)) = event {
+                        let label = label.clone();
+                        cx.update_entity(&this.state, |s, cx| {
+                            apply(&label, &mut s.routing_filter, &s.egresses);
+                            cx.notify();
+                        });
+                    }
+                },
+            ));
+        }
+        subscriptions.push(cx.subscribe_in(
+            &routing_facets.exit,
             window,
             |this, _, event: &SelectEvent<Vec<String>>, _, cx| {
                 if let SelectEvent::Confirm(Some(label)) = event {
                     let label = label.clone();
                     cx.update_entity(&this.state, |s, cx| {
-                        s.rules_filter.route = match label.as_str() {
-                            "Any" => None,
-                            "Unrouted" => Some(rules_filter::RouteFilter::Unrouted),
-                            name => s
-                                .egresses
-                                .iter()
-                                .find(|e| e.name == name)
-                                .map(|e| rules_filter::RouteFilter::Egress(e.id.clone())),
-                        };
+                        apply_routing_exit(&label, &mut s.routing_filter, &s.egresses);
                         cx.notify();
                     });
                 }
@@ -306,6 +468,38 @@ impl SettingsApp {
             )
         });
 
+        let routing_table = cx.new(|cx| {
+            TableState::new(
+                RoutingDelegate::new(
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                    weak.clone(),
+                    socket_path.clone(),
+                ),
+                window,
+                cx,
+            )
+        });
+        let explain_app_input = cx.new(|cx| InputState::new(window, cx).placeholder("any app"));
+        let explain_dest_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("e.g. accounts.google.com or 142.250.80.100")
+        });
+        // Pressing Enter in either Explain field runs the query, matching
+        // the CLI's `netkeep-cli explain`.
+        for input in [&explain_app_input, &explain_dest_input] {
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                |this, _, event: &gpui_component::input::InputEvent, window, cx| {
+                    if matches!(event, gpui_component::input::InputEvent::PressEnter { .. }) {
+                        this.run_explain(window, cx);
+                    }
+                },
+            ));
+        }
+
         // Subscribe to table events (double-click opens dialog)
         subscriptions.push(cx.subscribe_in(&rules_table, window, Self::on_rules_table_event));
         subscriptions.push(cx.subscribe_in(&egress_table, window, Self::on_egress_table_event));
@@ -314,7 +508,7 @@ impl SettingsApp {
         // Observe state changes: refresh tables, handle edit requests, re-render.
         // Note: do NOT call cx.notify() when clearing request fields — that would re-trigger this observer.
         cx.observe_in(&state, window, |this, _, window, cx| {
-            this.sync_tables(cx);
+            this.sync_tables(window, cx);
             cx.notify();
 
             // Drain rule edit request → open pre-filled rule form.
@@ -324,6 +518,16 @@ impl SettingsApp {
                     s.rule_edit_request = None;
                 });
                 this.open_rule_form_dialog(Some(rule), window, cx);
+                return;
+            }
+
+            // Drain routing edit request → open pre-filled routing form.
+            let routing_edit = this.state.read(cx).routing_edit_request.clone();
+            if let Some(rule) = routing_edit {
+                cx.update_entity(&this.state, |s, _cx| {
+                    s.routing_edit_request = None;
+                });
+                this.open_routing_form_dialog(Some(rule), window, cx);
                 return;
             }
 
@@ -382,6 +586,16 @@ impl SettingsApp {
                 }
             }
 
+            // Drain rule-set remove request → open the confirmation dialog.
+            let remove_set = this.state.read(cx).ruleset_remove_request.clone();
+            if let Some(set_id) = remove_set {
+                cx.update_entity(&this.state, |s, _cx| {
+                    s.ruleset_remove_request = None;
+                });
+                this.open_ruleset_remove_dialog(set_id, window, cx);
+                return;
+            }
+
             // Drain target test request from the Targets tab.
             let target_test = this.state.read(cx).target_test_request.clone();
             if let Some(target) = target_test {
@@ -396,6 +610,37 @@ impl SettingsApp {
         })
         .detach();
 
+        let catalog_geoip_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter sets…"));
+        let catalog_geosite_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter sets…"));
+        for (input, key) in [
+            (&catalog_geoip_filter, true),
+            (&catalog_geosite_filter, false),
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                move |this, _, event: &gpui_component::input::InputEvent, _, cx| {
+                    if let gpui_component::input::InputEvent::Change = event {
+                        let text = if key {
+                            this.catalog_geoip_filter.read(cx).value().to_string()
+                        } else {
+                            this.catalog_geosite_filter.read(cx).value().to_string()
+                        };
+                        cx.update_entity(&this.state, |s, cx| {
+                            if key {
+                                s.catalog_filter_geoip = text;
+                            } else {
+                                s.catalog_filter_geosite = text;
+                            }
+                            cx.notify();
+                        });
+                    }
+                },
+            ));
+        }
+
         // Initial fetch
         let weak_refresh = weak.clone();
         let socket_for_refresh = socket_path.clone();
@@ -404,27 +649,72 @@ impl SettingsApp {
         })
         .detach();
 
+        let routing_exit_items_snapshot = routing_exit_items(&state.read(cx).egresses);
         Self {
             state,
             rules_search_input,
             rules_facets,
-            route_items_key: Vec::new(),
+            routing_search_input,
+            routing_facets,
+            routing_exit_items_snapshot,
             rules_table,
             egress_table,
             targets_table,
             proxy_table,
+            routing_table,
+            explain_app_input,
+            explain_dest_input,
+            catalog_geoip_filter,
+            catalog_geosite_filter,
             _subscriptions: subscriptions,
         }
     }
 
     /// Sync table delegate data from the shared state entity.
-    fn sync_tables(&mut self, cx: &mut Context<Self>) {
-        let state = self.state.read(cx);
-        let rules = state.rules_filter.apply(&state.rules);
-        let egresses = state.egresses.clone();
-        let proxies = state.proxies.clone();
-        let weak = self.state.downgrade();
-        let socket = state.socket_path.clone();
+    fn sync_tables(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (rules, egresses, proxies, route_rules, all_route_rules, rule_sets, weak, socket) = {
+            let state = self.state.read(cx);
+            let filtered_routes = state
+                .routing_filter
+                .apply(&state.route_rules, &state.egresses);
+            (
+                state.rules_filter.apply(&state.rules),
+                state.egresses.clone(),
+                state.proxies.clone(),
+                filtered_routes,
+                state.route_rules.clone(),
+                state.rule_sets.clone(),
+                self.state.downgrade(),
+                state.socket_path.clone(),
+            )
+        };
+        // Keep the exit facet items in step with the egress list (names can
+        // change after an edit or refresh). A selected exit that no longer
+        // exists resets the filter so the table never hides every row by a
+        // stale choice.
+        let exit_items = routing_exit_items(&egresses);
+        if exit_items != self.routing_exit_items_snapshot {
+            let prev_selected = self.routing_facets.exit.read(cx).selected_value().cloned();
+            let still_valid = prev_selected
+                .as_ref()
+                .is_some_and(|v| exit_items.contains(v));
+            self.routing_facets.exit.update(cx, |select, cx| {
+                select.set_items(exit_items.clone(), window, cx);
+                match (&prev_selected, still_valid) {
+                    (Some(v), true) => select.set_selected_value(v, window, cx),
+                    _ => select.set_selected_index(None, window, cx),
+                }
+            });
+            if !still_valid && prev_selected.is_some() {
+                cx.update_entity(&self.state, |s, cx| {
+                    let mut f = s.routing_filter.clone();
+                    f.exit = None;
+                    s.routing_filter = f;
+                    cx.notify();
+                });
+            }
+            self.routing_exit_items_snapshot = exit_items;
+        }
 
         self.rules_table.update(cx, |table, _| {
             table.delegate_mut().rules = rules;
@@ -439,9 +729,18 @@ impl SettingsApp {
             table.delegate_mut().socket_path = socket.clone();
         });
         self.targets_table.update(cx, |table, _| {
-            table.delegate_mut().egresses = egresses;
+            table.delegate_mut().egresses = egresses.clone();
             table.delegate_mut().proxies = proxies.clone();
             table.delegate_mut().state_weak = weak.clone();
+        });
+        self.routing_table.update(cx, |table, _| {
+            table.delegate_mut().rules = route_rules;
+            table.delegate_mut().all_rules = all_route_rules;
+            table.delegate_mut().egresses = egresses.clone();
+            table.delegate_mut().rule_sets = rule_sets;
+            table.delegate_mut().proxies = proxies.clone();
+            table.delegate_mut().state_weak = weak.clone();
+            table.delegate_mut().socket_path = socket.clone();
         });
         self.proxy_table.update(cx, |table, _| {
             table.delegate_mut().proxies = proxies;
@@ -505,10 +804,6 @@ impl SettingsApp {
             Some(DestinationMatcher::RuleSet { set_id }) => ("ruleset", set_id.clone()),
             Some(DestinationMatcher::Any) | None => ("any", String::new()),
         };
-        let init_route = existing
-            .as_ref()
-            .and_then(|r| r.egress_id.clone())
-            .unwrap_or_default();
         // For an existing process+Any rule, infer the tier from its stored
         // priority (base 7 = High, base 2 = Low). New rules default to High.
         let init_proc_priority = existing
@@ -536,14 +831,6 @@ impl SettingsApp {
             s.set_value(init_dest_value.clone(), window, cx);
             s
         });
-        // Available egresses for the route-target selector (id, display name).
-        let available_egresses: Vec<(String, String)> = self
-            .state
-            .read(cx)
-            .egresses
-            .iter()
-            .map(|e| (e.id.clone(), e.name.clone()))
-            .collect();
         // Imported sets available for a RuleSet destination (id + loaded).
         let set_options_c: Vec<(String, bool)> = self
             .state
@@ -554,7 +841,6 @@ impl SettingsApp {
             .collect();
 
         // Interior-mutable route selection — replaces the old free-text InputState.
-        let selected_route: Arc<Mutex<String>> = Arc::new(Mutex::new(init_route.clone()));
 
         // Interior-mutable shared state for radio-group selections inside Fn closure.
         let selected_action: Arc<Mutex<RuleAction>> = Arc::new(Mutex::new(init_action));
@@ -582,33 +868,11 @@ impl SettingsApp {
             let cur_pprio = *pprio_c.lock().unwrap();
 
             // Action button colors
-            let (ac_allow, ac_deny, ac_ask, ac_route) = match cur_action {
-                RuleAction::Allow => (
-                    colors::green(),
-                    colors::muted(),
-                    colors::muted(),
-                    colors::muted(),
-                ),
-                RuleAction::Deny => (
-                    colors::muted(),
-                    colors::error(),
-                    colors::muted(),
-                    colors::muted(),
-                ),
-                RuleAction::Ask => (
-                    colors::muted(),
-                    colors::muted(),
-                    colors::orange(),
-                    colors::muted(),
-                ),
-                RuleAction::Route => (
-                    colors::muted(),
-                    colors::muted(),
-                    colors::muted(),
-                    colors::primary(),
-                ),
+            let (ac_allow, ac_deny, ac_ask) = match cur_action {
+                RuleAction::Allow => (colors::green(), colors::muted(), colors::muted()),
+                RuleAction::Deny => (colors::muted(), colors::error(), colors::muted()),
+                RuleAction::Ask => (colors::muted(), colors::muted(), colors::orange()),
             };
-            let is_route_action = matches!(cur_action, RuleAction::Route);
             // Duration button colors
             let (dc_perm, dc_sess) = match cur_duration {
                 RuleDuration::Permanent => (colors::primary(), colors::muted()),
@@ -648,7 +912,6 @@ impl SettingsApp {
             // Clones for on_ok
             let proc_i = proc_c.clone();
             let dest_i = dest_c.clone();
-            let route_ok = selected_route.clone();
             let action_ok = action_c.clone();
             let dur_ok = dur_c.clone();
             let dtype_ok = dtype_c.clone();
@@ -681,16 +944,6 @@ impl SettingsApp {
                         "any" => DestinationMatcher::Any,
                         _ => DestinationMatcher::IpExact(dest_val),
                     };
-                    let route_raw = route_ok.lock().unwrap().clone();
-                    let (action, egress_id) = if action == RuleAction::Route {
-                        if route_raw.is_empty() {
-                            (RuleAction::Allow, None)
-                        } else {
-                            (RuleAction::Route, Some(route_raw))
-                        }
-                    } else {
-                        (action, None)
-                    };
                     let id = eid
                         .clone()
                         .unwrap_or_else(|| format!("ui-{}", crate::daemon::unix_now()));
@@ -706,7 +959,6 @@ impl SettingsApp {
                         process_name,
                         process_exe: None,
                         destination,
-                        egress_id,
                         priority: 0.0,
                     };
                     let to_send = rule.clone();
@@ -774,7 +1026,6 @@ impl SettingsApp {
             let act_allow = selected_action.clone();
             let act_deny = selected_action.clone();
             let act_ask = selected_action.clone();
-            let act_route = selected_action.clone();
             let dur_perm = selected_duration.clone();
             let dur_sess = selected_duration.clone();
             let dt_ip = selected_dest_type.clone();
@@ -883,67 +1134,9 @@ impl SettingsApp {
                                     }))
                                     .child(proto_btn("ASK", ac_ask, ac_ask, move |_, _, _| {
                                         *act_ask.lock().unwrap() = RuleAction::Ask;
-                                    }))
-                                    .child(proto_btn(
-                                        "ROUTE",
-                                        ac_route,
-                                        ac_route,
-                                        move |_, _, _| {
-                                            *act_route.lock().unwrap() = RuleAction::Route;
-                                        },
-                                    )),
+                                    })),
                             ),
                         )
-                        // Route target egress selector — shown only when action is ROUTE
-                        .when(is_route_action, |el| {
-                            let cur_route = selected_route.lock().unwrap().clone();
-                            let route_arc = selected_route.clone();
-                            let egress_btns: Vec<gpui::AnyElement> = available_egresses
-                                .iter()
-                                .map(|(eid, ename)| {
-                                    let is_sel = cur_route == *eid;
-                                    let color = if is_sel {
-                                        colors::primary()
-                                    } else {
-                                        colors::muted()
-                                    };
-                                    let eid_c = eid.clone();
-                                    let rt = route_arc.clone();
-                                    div()
-                                        .id(gpui::ElementId::Name(format!("eg-sel-{eid_c}").into()))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .px(px(10.))
-                                        .py(px(5.))
-                                        .rounded(px(4.))
-                                        .border_1()
-                                        .border_color(color)
-                                        .text_color(color)
-                                        .text_size(px(10.))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, _| {
-                                            *rt.lock().unwrap() = eid_c.clone();
-                                        })
-                                        .child(ename.clone())
-                                        .into_any_element()
-                                })
-                                .collect();
-                            if egress_btns.is_empty() {
-                                el.child(
-                                    div().text_color(colors::muted()).text_size(px(11.)).child(
-                                        "No egresses configured — add one in the Egress tab.",
-                                    ),
-                                )
-                            } else {
-                                el.child(
-                                    v_flex().gap(px(4.)).child(field_label("ROUTE VIA")).child(
-                                        div().flex().flex_wrap().gap(px(6.)).children(egress_btns),
-                                    ),
-                                )
-                            }
-                        })
                         // Destination type
                         .child(
                             v_flex()
@@ -1012,8 +1205,9 @@ impl SettingsApp {
                             if set_options.is_empty() {
                                 el.child(
                                     Label::new(
-                                        "No rule sets imported. Run `netkeep-cli ruleset \
-                                         update --kind geoip|geosite --name <id> --file <path>`.",
+                                        "No rule sets imported. Open Settings → Rule sets, \
+                                         download geoip.dat or dlc.dat (geosite), and \
+                                         import the set you need.",
                                     )
                                     .text_size(px(11.))
                                     .text_color(colors::muted()),
@@ -3049,65 +3243,844 @@ impl SettingsApp {
         });
     }
 
-    // ── Render ─────────────────────────────────────────────────────────────
-}
+    // ── Rule sets tab ──────────────────────────────────────────────────────
 
-/// Read-only list of imported rule sets for the Settings → Rule sets tab.
-fn rule_sets_list(rows: &[control_api::RuleSetStatusRecord]) -> gpui::AnyElement {
-    if rows.is_empty() {
-        return Label::new("No rule sets imported yet.")
-            .text_size(px(12.))
-            .text_color(colors::muted())
-            .into_any_element();
+    /// Confirmation dialog before removing a set: names the rules that use it
+    /// so the user knows what starts failing closed.
+    fn open_ruleset_remove_dialog(
+        &mut self,
+        set_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (access_uses, routing_uses) =
+            rule_sets_tab::rules_using_set(self.state.read(cx), &set_id);
+        let socket_path = self.state.read(cx).socket_path.clone();
+        let state_weak = self.state.downgrade();
+        let id_for_ui = set_id.clone();
+        window.open_dialog(cx, move |dialog, _, _cx| {
+            let id_send = set_id.clone();
+            let sock = socket_path.clone();
+            let weak = state_weak.clone();
+            dialog
+                .p(px(0.))
+                .close_button(false)
+                .title(modal_header("🗑", "REMOVE RULE SET"))
+                .w(px(520.))
+                .button_props(
+                    gpui_component::dialog::DialogButtonProps::default()
+                        .ok_text("Remove")
+                        .cancel_text("Cancel"),
+                )
+                .footer(
+                    h_flex()
+                        .px(px(16.))
+                        .py(px(8.))
+                        .gap(px(8.))
+                        .justify_end()
+                        .child(
+                            action_btn("ruleset-remove-cancel", "Cancel", colors::muted())
+                                .on_click(|_, win, cx| {
+                                    win.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            action_btn(
+                                format!("ruleset-remove-confirm-{id_for_ui}"),
+                                "Remove",
+                                colors::error(),
+                            )
+                            .on_click(move |_, win, cx| {
+                                win.close_dialog(cx);
+                                let id_send = id_send.clone();
+                                let sock = sock.clone();
+                                let sock_after = sock.clone();
+                                let weak = weak.clone();
+                                cx.spawn(async move |cx| {
+                                    let res = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            daemon::send_request(
+                                                &sock,
+                                                &ControlRequest::DeleteRuleSet { name: id_send },
+                                            )
+                                        })
+                                        .await;
+                                    weak.update(cx, |s, cx| {
+                                        if let Ok(ControlResponse::Error(msg)) = &res {
+                                            s.status =
+                                                Some(format!("remove rule set failed: {msg}"));
+                                        }
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                    fetch_and_apply(weak, &sock_after, cx).await;
+                                })
+                                .detach();
+                            }),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .px(px(16.))
+                        .py(px(14.))
+                        .gap(px(8.))
+                        .child(Label::new(format!("Remove {id_for_ui}?")).text_size(px(13.)))
+                        .when(access_uses + routing_uses > 0, |el| {
+                            el.child(
+                                Label::new(format!(
+                                    "It is used by {access_uses} access rule(s) and \
+                                     {routing_uses} routing rule(s). After removal those \
+                                     rules match nothing: access rules fail closed (Deny) \
+                                     and routing rules fall through to the next rule or the \
+                                     default exit."
+                                ))
+                                .text_size(px(11.))
+                                .text_color(colors::error()),
+                            )
+                        })
+                        .child(
+                            Label::new(
+                                "The file the daemon copied under its data directory is \
+                                 removed as well.",
+                            )
+                            .text_size(px(11.))
+                            .text_color(colors::muted()),
+                        ),
+                )
+        });
     }
-    let mut list = v_flex().gap(px(4.));
-    for row in rows {
-        let digest: String = row.meta.digest.chars().take(12).collect();
-        let status_color = match row.status.as_str() {
-            "loaded" => colors::primary(),
-            _ => colors::error(),
+
+    // ── Explain tab ────────────────────────────────────────────────────────
+
+    /// Send `ControlRequest::Explain` for the values in the Explain tab's
+    /// inputs and store the answer on the state entity.
+    fn run_explain(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let app = self.explain_app_input.read(cx).value().to_string();
+        let destination = self.explain_dest_input.read(cx).value().to_string();
+        let flow = match helpers::build_explain_flow(&app, &destination) {
+            Ok(flow) => flow,
+            Err(msg) => {
+                cx.update_entity(&self.state, |s, cx| {
+                    s.explain_error = Some(msg);
+                    s.explain_result = None;
+                    cx.notify();
+                });
+                return;
+            }
         };
-        let detail = row
-            .detail
-            .clone()
-            .map(|d| format!(" — {d}"))
-            .unwrap_or_default();
-        list = list.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(Label::new(row.meta.id.clone()).text_size(px(12.)))
-                .child(
-                    Label::new(format!(
-                        "{} · {} entries",
-                        row.meta.format.as_str(),
-                        row.meta.entry_count
-                    ))
-                    .text_size(px(11.))
-                    .text_color(colors::muted()),
+        let socket = self.state.read(cx).socket_path.clone();
+        let weak = self.state.downgrade();
+        cx.update_entity(&self.state, |s, cx| {
+            s.explain_error = None;
+            cx.notify();
+        });
+        cx.spawn(async move |_this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(
+                    async move { daemon::send_request(&socket, &ControlRequest::Explain { flow }) },
                 )
-                .child(
-                    Label::new(format!("digest {digest}"))
-                        .text_size(px(11.))
-                        .text_color(colors::muted()),
-                )
-                .child(
-                    Label::new(format!(
-                        "updated {} · {}{detail}",
-                        row.meta.updated_at_secs, row.status
-                    ))
-                    .text_size(px(11.))
-                    .text_color(status_color),
-                ),
-        );
+                .await;
+            if let Some(st) = weak.upgrade() {
+                cx.update_entity(&st, |s: &mut SettingsState, cx| {
+                    match res {
+                        Ok(ControlResponse::Explain(result)) => {
+                            s.explain_result = Some(result);
+                            s.explain_error = None;
+                        }
+                        Ok(ControlResponse::Error(msg)) => {
+                            s.explain_result = None;
+                            s.explain_error = Some(msg);
+                        }
+                        Ok(other) => {
+                            s.explain_result = None;
+                            s.explain_error = Some(format!("unexpected response: {other:?}"));
+                        }
+                        Err(e) => {
+                            s.explain_result = None;
+                            s.explain_error = Some(e.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
-    list.into_any_element()
+
+    // ── Routing rule dialog ────────────────────────────────────────────────
+
+    /// Open the add/edit routing-rule dialog. Condition (app + destination)
+    /// on the left, exit on the right — the same builder as Access rules,
+    /// minus Allow/Deny/Ask and plus the exit selector.
+    fn open_routing_form_dialog(
+        &mut self,
+        existing: Option<core_types::RouteRule>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state_weak = self.state.downgrade();
+        let socket_path = self.state.read(cx).socket_path.clone();
+        let is_edit = existing.is_some();
+        let existing_id = existing.as_ref().map(|r| r.id.clone());
+
+        let init_process = existing
+            .as_ref()
+            .and_then(|r| r.process_name.clone())
+            .unwrap_or_default();
+        let init_egress = existing
+            .as_ref()
+            .map(|r| r.egress_id.clone())
+            .unwrap_or_default();
+        let init_duration = existing
+            .as_ref()
+            .map(|r| r.duration)
+            .unwrap_or(RuleDuration::Permanent);
+        let init_enabled = existing.as_ref().map(|r| r.enabled).unwrap_or(true);
+        let (init_dest_type, init_dest_value) = match existing.as_ref().map(|r| &r.destination) {
+            Some(DestinationMatcher::IpExact(v)) => ("ip", v.clone()),
+            Some(DestinationMatcher::Cidr(v)) => ("cidr", v.clone()),
+            Some(DestinationMatcher::DomainExact(v)) => ("domain", v.clone()),
+            Some(DestinationMatcher::DomainWildcard(v)) => ("wildcard", v.clone()),
+            Some(DestinationMatcher::RuleSet { set_id }) => ("ruleset", set_id.clone()),
+            Some(DestinationMatcher::Any) | None => ("any", String::new()),
+        };
+
+        // Egress choices: the system route is not a valid route-rule exit
+        // (a route rule names an egress id), so only named egresses are
+        // offered. A disabled/offline egress stays pickable: the packet path
+        // fails closed on it, and the user may be fixing it right now.
+        let egress_options: Vec<(String, String)> = self
+            .state
+            .read(cx)
+            .egresses
+            .iter()
+            .filter(|e| !e.is_system_default)
+            .map(|e| {
+                (
+                    e.id.clone(),
+                    routing_tab::egress_option_label(e, &self.state.read(cx).proxies),
+                )
+            })
+            .collect();
+        let set_options: Vec<(String, bool)> = self
+            .state
+            .read(cx)
+            .rule_sets
+            .iter()
+            .map(|r| (r.meta.id.clone(), r.status == "loaded"))
+            .collect();
+        let rule_sets_meta: Vec<(String, u64)> = self
+            .state
+            .read(cx)
+            .rule_sets
+            .iter()
+            .map(|r| (r.meta.id.clone(), r.meta.entry_count))
+            .collect();
+
+        let process_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx);
+            s.set_value(init_process.clone(), window, cx);
+            s
+        });
+        let dest_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx);
+            s.set_value(init_dest_value.clone(), window, cx);
+            s
+        });
+
+        let selected_dest_type: Arc<Mutex<String>> =
+            Arc::new(Mutex::new(init_dest_type.to_string()));
+        let selected_duration: Arc<Mutex<RuleDuration>> = Arc::new(Mutex::new(init_duration));
+        let selected_egress: Arc<Mutex<String>> = Arc::new(Mutex::new(init_egress));
+        let selected_enabled: Arc<Mutex<bool>> = Arc::new(Mutex::new(init_enabled));
+        let form_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let proc_c = process_input.clone();
+        let dest_c = dest_input.clone();
+        let dtype_c = selected_dest_type.clone();
+        let dur_c = selected_duration.clone();
+        let egress_c = selected_egress.clone();
+        let enabled_c = selected_enabled.clone();
+        let error_c = form_error.clone();
+
+        let hdr_icon = if is_edit { "✏" } else { "⊕" };
+        let hdr_title = if is_edit {
+            "EDIT ROUTING RULE"
+        } else {
+            "ADD ROUTING RULE"
+        };
+        let ok_label = if is_edit { "Save" } else { "Add Rule" };
+
+        window.open_dialog(cx, move |dialog, window, _cx| {
+            let body_max_height = (window.viewport_size().height - px(220.)).max(px(240.));
+            let cur_dtype = dtype_c.lock().unwrap().clone();
+            let cur_duration = *dur_c.lock().unwrap();
+            let cur_egress = egress_c.lock().unwrap().clone();
+            let cur_enabled = *enabled_c.lock().unwrap();
+            let current_error = error_c.lock().unwrap().clone();
+
+            let dtype_color = |t: &str| {
+                if cur_dtype == t {
+                    colors::primary()
+                } else {
+                    colors::muted()
+                }
+            };
+            let (dt_any, dt_dom, dt_wild, dt_cidr, dt_set, dt_ip) = (
+                dtype_color("any"),
+                dtype_color("domain"),
+                dtype_color("wildcard"),
+                dtype_color("cidr"),
+                dtype_color("ruleset"),
+                dtype_color("ip"),
+            );
+            let (dc_perm, dc_sess) = match cur_duration {
+                RuleDuration::Permanent => (colors::primary(), colors::muted()),
+                RuleDuration::UntilRestart => (colors::muted(), colors::orange()),
+            };
+            let (ec_on, ec_off) = if cur_enabled {
+                (colors::primary(), colors::muted())
+            } else {
+                (colors::muted(), colors::orange())
+            };
+
+            let set_options = set_options.clone();
+            let set_meta = rule_sets_meta.clone();
+            let egress_options_v = egress_options.clone();
+
+            let proc_i = proc_c.clone();
+            let dest_i = dest_c.clone();
+            let dtype_ok = dtype_c.clone();
+            let dur_ok = dur_c.clone();
+            let egress_ok = egress_c.clone();
+            let enabled_ok = enabled_c.clone();
+            let error_ok = error_c.clone();
+            let state_w = state_weak.clone();
+            let sock = socket_path.clone();
+            let eid = existing_id.clone();
+
+            let do_save: Rc<dyn Fn(&mut gpui::App) -> bool> = Rc::new(move |cx| {
+                let process_raw = proc_i.read(cx).value().trim().to_string();
+                let process_name = (!process_raw.is_empty()).then_some(process_raw);
+                let dest_val = dest_i.read(cx).value().trim().to_string();
+                let dest_type = dtype_ok.lock().unwrap().clone();
+                let destination = match dest_type.as_str() {
+                    "cidr" => DestinationMatcher::Cidr(dest_val),
+                    "domain" => DestinationMatcher::DomainExact(dest_val),
+                    "wildcard" => DestinationMatcher::DomainWildcard(
+                        dest_val.strip_prefix("*.").unwrap_or(&dest_val).to_string(),
+                    ),
+                    "ruleset" => DestinationMatcher::RuleSet {
+                        set_id: dest_val.clone(),
+                    },
+                    "any" => DestinationMatcher::Any,
+                    _ => DestinationMatcher::IpExact(dest_val),
+                };
+                let egress_id = egress_ok.lock().unwrap().clone();
+                if egress_id.trim().is_empty() {
+                    *error_ok.lock().unwrap() = Some("Pick an exit for this rule.".into());
+                    return false;
+                }
+                let id = eid
+                    .clone()
+                    .unwrap_or_else(|| format!("ui-{}", crate::daemon::unix_now()));
+                let rule = core_types::RouteRule {
+                    id,
+                    enabled: *enabled_ok.lock().unwrap(),
+                    process_name,
+                    process_exe: None,
+                    destination,
+                    egress_id,
+                    duration: *dur_ok.lock().unwrap(),
+                    // 0.0 = "new rule / keep stored position": the daemon
+                    // seeds a new rule from the ladder and keeps an edit's
+                    // existing priority (AddRouteRule handler).
+                    priority: 0.0,
+                };
+                let to_send = rule.clone();
+                let sock_c = sock.clone();
+                let state_wc = state_w.clone();
+                let editing = eid.is_some();
+                let err_c = error_ok.clone();
+                cx.spawn(async move |cx| {
+                    let sock_send = sock_c.clone();
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            daemon::send_request(&sock_send, &ControlRequest::AddRouteRule(to_send))
+                        })
+                        .await;
+                    if let Some(st) = state_wc.upgrade() {
+                        cx.update_entity(&st, |s: &mut SettingsState, cx| {
+                            match res {
+                                Ok(ControlResponse::Ok) => {
+                                    *err_c.lock().unwrap() = None;
+                                    if editing {
+                                        s.status = Some("Routing rule updated.".into());
+                                    } else {
+                                        s.status = Some("Routing rule added.".into());
+                                    }
+                                    // Re-fetch so the new row has the priority
+                                    // the daemon seeded (the local copy has 0.0).
+                                    s.load_generation = s.load_generation.saturating_add(1);
+                                    cx.notify();
+                                }
+                                Ok(ControlResponse::Error(msg)) => {
+                                    *err_c.lock().unwrap() = Some(msg.clone());
+                                    s.status = Some(format!("save routing rule failed: {msg}"));
+                                    cx.notify();
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    *err_c.lock().unwrap() = Some(msg.clone());
+                                    s.status = Some(format!("save routing rule failed: {msg}"));
+                                    cx.notify();
+                                }
+                                _ => {
+                                    let msg = "unexpected response from daemon".to_string();
+                                    *err_c.lock().unwrap() = Some(msg.clone());
+                                    s.status = Some(format!("save routing rule failed: {msg}"));
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    }
+                    // Refresh the list from the daemon (both success and
+                    // failure: the daemon is the source of truth).
+                    fetch_and_apply(state_wc, &sock_c, cx).await;
+                })
+                .detach();
+                true
+            });
+            let do_save_btn = do_save.clone();
+
+            let dt_any_c = dtype_c.clone();
+            let dt_dom_c = dtype_c.clone();
+            let dt_wild_c = dtype_c.clone();
+            let dt_cidr_c = dtype_c.clone();
+            let dt_set_c = dtype_c.clone();
+            let dt_ip_c = dtype_c.clone();
+            let dur_perm = dur_c.clone();
+            let dur_sess = dur_c.clone();
+            let en_on = enabled_c.clone();
+            let en_off = enabled_c.clone();
+
+            // Live sentence under the form: condition → exit.
+            let live_process = proc_c.read(_cx).value().trim().to_string();
+            let live_dest_val = dest_c.read(_cx).value().trim().to_string();
+            let live_dest = match cur_dtype.as_str() {
+                "cidr" => DestinationMatcher::Cidr(live_dest_val.clone()),
+                "domain" => DestinationMatcher::DomainExact(live_dest_val.clone()),
+                "wildcard" => DestinationMatcher::DomainWildcard(
+                    live_dest_val
+                        .strip_prefix("*.")
+                        .unwrap_or(&live_dest_val)
+                        .to_string(),
+                ),
+                "ruleset" => DestinationMatcher::RuleSet {
+                    set_id: live_dest_val.clone(),
+                },
+                "any" => DestinationMatcher::Any,
+                _ => DestinationMatcher::IpExact(live_dest_val.clone()),
+            };
+            let live_exit_name = egress_options_v
+                .iter()
+                .find(|(id, _)| id == &cur_egress)
+                .map(|(_, label)| label.clone());
+            let sentence = routing_tab::route_rule_sentence(
+                (!live_process.is_empty()).then_some(live_process.as_str()),
+                &live_dest,
+                live_exit_name.as_deref(),
+            );
+
+            // Rule-set picker: one chip per imported set, disabled unless the
+            // set loaded — a missing set would make the rule match nothing.
+            let set_chips: Vec<gpui::AnyElement> = set_options
+                .iter()
+                .map(|(id, loaded)| {
+                    let selected = live_dest_val == *id;
+                    let color = if selected {
+                        colors::primary()
+                    } else if *loaded {
+                        colors::muted()
+                    } else {
+                        colors::error()
+                    };
+                    let count = set_meta
+                        .iter()
+                        .find(|(sid, _)| sid == id)
+                        .map(|(_, n)| *n)
+                        .unwrap_or(0);
+                    let label = if *loaded {
+                        format!("{id} ({count})")
+                    } else {
+                        format!("{id} — missing, import first")
+                    };
+                    let id_c = id.clone();
+                    let dest_arc = dest_c.clone();
+                    let error_arc = error_c.clone();
+                    let usable = *loaded;
+                    div()
+                        .id(gpui::ElementId::Name(
+                            format!("route-set-sel-{id_c}").into(),
+                        ))
+                        .flex()
+                        .items_center()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(color)
+                        .text_color(color)
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .when(usable, |el| el.cursor_pointer())
+                        .on_click(move |_, window, cx| {
+                            if !usable {
+                                return;
+                            }
+                            *error_arc.lock().unwrap() = None;
+                            dest_arc.update(cx, |input, cx| {
+                                input.set_value(id_c.clone(), window, cx);
+                            });
+                        })
+                        .child(label)
+                        .into_any_element()
+                })
+                .collect();
+
+            // Exit picker: one chip per named egress (chips wrap; a long list
+            // scrolls inside the dialog body).
+            let exit_chips: Vec<gpui::AnyElement> = egress_options_v
+                .iter()
+                .map(|(id, label)| {
+                    let selected = cur_egress == *id;
+                    let color = if selected {
+                        colors::primary()
+                    } else {
+                        colors::muted()
+                    };
+                    let id_c = id.clone();
+                    let egress_arc = egress_c.clone();
+                    let error_arc = error_c.clone();
+                    div()
+                        .id(gpui::ElementId::Name(format!("route-exit-{id_c}").into()))
+                        .flex()
+                        .items_center()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(color)
+                        .text_color(color)
+                        .text_size(px(11.))
+                        .cursor_pointer()
+                        .on_click(move |_, window, _| {
+                            *egress_arc.lock().unwrap() = id_c.clone();
+                            *error_arc.lock().unwrap() = None;
+                            window.refresh();
+                        })
+                        .child(label.clone())
+                        .into_any_element()
+                })
+                .collect();
+
+            dialog
+                .p(px(0.))
+                .close_button(false)
+                .title(modal_header(hdr_icon, hdr_title))
+                .w(px(560.))
+                .button_props(
+                    gpui_component::dialog::DialogButtonProps::default()
+                        .ok_text(ok_label)
+                        .cancel_text("Cancel"),
+                )
+                .footer(
+                    h_flex()
+                        .px(px(16.))
+                        .py(px(8.))
+                        .gap(px(8.))
+                        .justify_end()
+                        .child(
+                            action_btn("route-dialog-cancel", "Cancel", colors::muted()).on_click(
+                                |_, win, cx| {
+                                    win.close_dialog(cx);
+                                },
+                            ),
+                        )
+                        .child(
+                            action_btn("route-dialog-ok", ok_label, colors::primary()).on_click(
+                                move |_, win, cx| {
+                                    if do_save_btn(cx) {
+                                        win.close_dialog(cx);
+                                    }
+                                },
+                            ),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .id("route-form-body")
+                        .max_h(body_max_height)
+                        .overflow_y_scrollbar()
+                        .px(px(16.))
+                        .py(px(14.))
+                        .gap(px(12.))
+                        .when(current_error.is_some(), |el| {
+                            el.child(
+                                Label::new(current_error.clone().unwrap_or_default())
+                                    .text_size(px(11.))
+                                    .text_color(colors::error()),
+                            )
+                        })
+                        // IF — condition
+                        .child(field_label("IF"))
+                        .child(
+                            v_flex()
+                                .gap(px(8.))
+                                .p(px(10.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(colors::border())
+                                .bg(colors::bg())
+                                .child(
+                                    h_flex()
+                                        .gap(px(8.))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .w(px(84.))
+                                                .text_size(px(11.))
+                                                .text_color(colors::muted())
+                                                .child("App"),
+                                        )
+                                        .child(div().flex_1().child(Input::new(&proc_c))),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(px(8.))
+                                        .items_start()
+                                        .child(
+                                            div()
+                                                .w(px(84.))
+                                                .pt(px(4.))
+                                                .text_size(px(11.))
+                                                .text_color(colors::muted())
+                                                .child("Destination"),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .gap(px(6.))
+                                                .child(
+                                                    h_flex()
+                                                        .gap(px(4.))
+                                                        .flex_wrap()
+                                                        .child(proto_btn(
+                                                            "ANY",
+                                                            dt_any,
+                                                            dt_any,
+                                                            move |_, _, _| {
+                                                                *dt_any_c.lock().unwrap() =
+                                                                    "any".into();
+                                                            },
+                                                        ))
+                                                        .child(proto_btn(
+                                                            "DOMAIN",
+                                                            dt_dom,
+                                                            dt_dom,
+                                                            move |_, _, _| {
+                                                                *dt_dom_c.lock().unwrap() =
+                                                                    "domain".into();
+                                                            },
+                                                        ))
+                                                        .child(proto_btn(
+                                                            "WILDCARD",
+                                                            dt_wild,
+                                                            dt_wild,
+                                                            move |_, _, _| {
+                                                                *dt_wild_c.lock().unwrap() =
+                                                                    "wildcard".into();
+                                                            },
+                                                        ))
+                                                        .child(proto_btn(
+                                                            "CIDR",
+                                                            dt_cidr,
+                                                            dt_cidr,
+                                                            move |_, _, _| {
+                                                                *dt_cidr_c.lock().unwrap() =
+                                                                    "cidr".into();
+                                                            },
+                                                        ))
+                                                        .child(proto_btn(
+                                                            "IP",
+                                                            dt_ip,
+                                                            dt_ip,
+                                                            move |_, _, _| {
+                                                                *dt_ip_c.lock().unwrap() =
+                                                                    "ip".into();
+                                                            },
+                                                        ))
+                                                        .child(proto_btn(
+                                                            "RULE SET",
+                                                            dt_set,
+                                                            dt_set,
+                                                            move |_, _, _| {
+                                                                *dt_set_c.lock().unwrap() =
+                                                                    "ruleset".into();
+                                                            },
+                                                        )),
+                                                )
+                                                .when(cur_dtype == "ruleset", |el| {
+                                                    if set_chips.is_empty() {
+                                                        el.child(
+                                                            Label::new(
+                                                                "No rule sets imported. Open \
+                                                             Settings → Rule sets, download \
+                                                             geoip.dat or dlc.dat (geosite), \
+                                                             and import the set you need.",
+                                                            )
+                                                            .text_size(px(11.))
+                                                            .text_color(colors::muted()),
+                                                        )
+                                                    } else {
+                                                        el.child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_wrap()
+                                                                .gap(px(6.))
+                                                                .children(set_chips),
+                                                        )
+                                                    }
+                                                })
+                                                .when(
+                                                    cur_dtype != "any" && cur_dtype != "ruleset",
+                                                    |el| el.child(Input::new(&dest_c)),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        // THEN — exit
+                        .child(field_label("THEN"))
+                        .child(
+                            v_flex()
+                                .gap(px(8.))
+                                .p(px(10.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(colors::border())
+                                .bg(colors::bg())
+                                .child(
+                                    h_flex()
+                                        .gap(px(8.))
+                                        .items_start()
+                                        .child(
+                                            div()
+                                                .w(px(84.))
+                                                .pt(px(4.))
+                                                .text_size(px(11.))
+                                                .text_color(colors::muted())
+                                                .child("Exit"),
+                                        )
+                                        .child(if exit_chips.is_empty() {
+                                            div()
+                                                .flex_1()
+                                                .text_size(px(11.))
+                                                .text_color(colors::muted())
+                                                .child(
+                                                    "No named egresses yet. Add one in the \
+                                                     Egress tab first.",
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .flex_1()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(4.))
+                                                .children(exit_chips)
+                                                .into_any_element()
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(px(8.))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .w(px(84.))
+                                                .text_size(px(11.))
+                                                .text_color(colors::muted())
+                                                .child("Duration"),
+                                        )
+                                        .child(proto_btn(
+                                            "PERMANENT",
+                                            dc_perm,
+                                            dc_perm,
+                                            move |_, _, _| {
+                                                *dur_perm.lock().unwrap() = RuleDuration::Permanent;
+                                            },
+                                        ))
+                                        .child(proto_btn(
+                                            "THIS SESSION",
+                                            dc_sess,
+                                            dc_sess,
+                                            move |_, _, _| {
+                                                *dur_sess.lock().unwrap() =
+                                                    RuleDuration::UntilRestart;
+                                            },
+                                        ))
+                                        .child(div().flex_1())
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(colors::muted())
+                                                .child("Enabled"),
+                                        )
+                                        .child(proto_btn("ON", ec_on, ec_on, move |_, _, _| {
+                                            *en_on.lock().unwrap() = true;
+                                        }))
+                                        .child(proto_btn("OFF", ec_off, ec_off, move |_, _, _| {
+                                            *en_off.lock().unwrap() = false;
+                                        })),
+                                ),
+                        )
+                        // Live sentence
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .p(px(10.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(colors::green_dim())
+                                .child(
+                                    Label::new(sentence)
+                                        .text_size(px(11.))
+                                        .text_color(colors::text()),
+                                ),
+                        )
+                        .child(
+                            Label::new(
+                                "Routing rules never allow or deny anything — access rules \
+                                 decide that. First matching rule wins; the default exit \
+                                 applies when none matches.",
+                            )
+                            .text_size(px(10.))
+                            .text_color(colors::muted()),
+                        ),
+                )
+                .on_ok(move |_, _, cx| do_save(cx))
+        });
+    }
+
+    // ── Render ─────────────────────────────────────────────────────────────
 }
 
 impl Render for SettingsApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_tables(cx);
+        self.sync_tables(window, cx);
 
         let (status, socket_path, active_tab, preferences) = {
             let state = self.state.read(cx);
@@ -3125,11 +4098,13 @@ impl Render for SettingsApp {
 
         let selected_index = match active_tab {
             SettingsTab::Rules => 0,
-            SettingsTab::Egress => 1,
-            SettingsTab::Targets => 2,
-            SettingsTab::Proxies => 3,
-            SettingsTab::RuleSets => 4,
-            SettingsTab::General => 5,
+            SettingsTab::Routing => 1,
+            SettingsTab::Explain => 2,
+            SettingsTab::Egress => 3,
+            SettingsTab::Targets => 4,
+            SettingsTab::Proxies => 5,
+            SettingsTab::RuleSets => 6,
+            SettingsTab::General => 7,
         };
 
         let tab_bar = TabBar::new("settings-tabs")
@@ -3137,18 +4112,31 @@ impl Render for SettingsApp {
             .on_click(cx.listener(|this, index: &usize, _, cx| {
                 let tab = match index {
                     0 => SettingsTab::Rules,
-                    1 => SettingsTab::Egress,
-                    2 => SettingsTab::Targets,
-                    3 => SettingsTab::Proxies,
-                    4 => SettingsTab::RuleSets,
+                    1 => SettingsTab::Routing,
+                    2 => SettingsTab::Explain,
+                    3 => SettingsTab::Egress,
+                    4 => SettingsTab::Targets,
+                    5 => SettingsTab::Proxies,
+                    6 => SettingsTab::RuleSets,
                     _ => SettingsTab::General,
                 };
                 cx.update_entity(&this.state, |s, cx| {
                     s.active_tab = tab;
                     cx.notify();
                 });
+                if tab == SettingsTab::RuleSets {
+                    let weak = this.state.downgrade();
+                    rule_sets_tab::load_catalog_cache(
+                        weak.clone(),
+                        core_types::RuleSetFormat::Geoip,
+                        cx,
+                    );
+                    rule_sets_tab::load_catalog_cache(weak, core_types::RuleSetFormat::Geosite, cx);
+                }
             }))
-            .child(Tab::new().label("Rules"))
+            .child(Tab::new().label("Access"))
+            .child(Tab::new().label("Routing"))
+            .child(Tab::new().label("Explain"))
             .child(Tab::new().label("Egress"))
             .child(Tab::new().label("Targets"))
             .child(Tab::new().label("Proxies"))
@@ -3158,37 +4146,12 @@ impl Render for SettingsApp {
         // Table content for the active tab
         let table_content = match active_tab {
             SettingsTab::Rules => {
-                let (filter, egresses_snapshot): (rules_filter::RulesFilter, Vec<Egress>) = {
-                    let s = self.state.read(cx);
-                    (s.rules_filter.clone(), s.egresses.clone())
-                };
-                let egress_names: Vec<String> =
-                    egresses_snapshot.iter().map(|e| e.name.clone()).collect();
+                let filter: rules_filter::RulesFilter = self.state.read(cx).rules_filter.clone();
                 let (shown, total) = {
                     let t = &self.state.read(cx).rules;
                     let s = self.state.read(cx).rules_filter.apply(t).len();
                     (s, t.len())
                 };
-                // Rebuild Route select items only when the egress list
-                // actually changes. Selection is NOT touched during render —
-                // the SelectState owns it; CLEAR resets it explicitly.
-                {
-                    let egress_key: Vec<(String, String)> = egresses_snapshot
-                        .iter()
-                        .map(|e| (e.id.clone(), e.name.clone()))
-                        .collect();
-                    if self.route_items_key != egress_key {
-                        let route_items: Vec<String> = std::iter::once("Any".to_string())
-                            .chain(std::iter::once("Unrouted".to_string()))
-                            .chain(egress_names)
-                            .collect();
-                        self.rules_facets.route.update(cx, |st, cx| {
-                            st.set_items(route_items, window, cx);
-                        });
-                        self.route_items_key = egress_key;
-                    }
-                }
-
                 // CLEAR resets filter state; the selects and search input
                 // are re-synced on the next render via the reconciliation
                 // above + explicit resets here.
@@ -3203,12 +4166,7 @@ impl Render for SettingsApp {
                     search_input.update(cx, |input, cx| {
                         input.set_value("", window, cx);
                     });
-                    for st in [
-                        &facets.action,
-                        &facets.duration,
-                        &facets.status,
-                        &facets.route,
-                    ] {
+                    for st in [&facets.action, &facets.duration, &facets.status] {
                         st.update(cx, |st, cx| {
                             st.set_selected_index(None, window, cx);
                         });
@@ -3216,14 +4174,58 @@ impl Render for SettingsApp {
                 });
 
                 let toolbar = rules_toolbar::RulesToolbar {
-                    filter: &filter,
                     search_input: &self.rules_search_input,
-                    facets: &self.rules_facets,
+                    facets: vec![
+                        rules_toolbar::ToolbarFacet {
+                            state: &self.rules_facets.action,
+                            id: "filter-action",
+                            placeholder: "Action",
+                            width: 104.,
+                        },
+                        rules_toolbar::ToolbarFacet {
+                            state: &self.rules_facets.duration,
+                            id: "filter-duration",
+                            placeholder: "Duration",
+                            width: 104.,
+                        },
+                        rules_toolbar::ToolbarFacet {
+                            state: &self.rules_facets.status,
+                            id: "filter-status",
+                            placeholder: "Status",
+                            width: 104.,
+                        },
+                    ],
                     shown,
                     total,
-                    on_clear,
+                    active: filter.is_active(),
+                    on_clear: on_clear.clone(),
                 }
                 .render();
+
+                // CLEAR in the empty state resets the same things as the
+                // toolbar's CLEAR (search text, facets, filter state).
+                let on_clear_empty = Rc::new(
+                    move |_this: &mut SettingsApp,
+                          window: &mut gpui::Window,
+                          cx: &mut Context<SettingsApp>| {
+                        let state_entity = _this.state.clone();
+                        let search_input = _this.rules_search_input.clone();
+                        let facets = _this.rules_facets.clone();
+                        state_entity.update(cx, |s, cx| {
+                            s.rules_filter.clear();
+                            cx.notify();
+                        });
+                        search_input.update(cx, |input, cx| {
+                            input.set_value("", window, cx);
+                        });
+                        for st in [&facets.action, &facets.duration, &facets.status] {
+                            st.update(cx, |st, cx| {
+                                st.set_selected_index(None, window, cx);
+                            });
+                        }
+                    },
+                );
+                let on_clear_empty = Rc::new(on_clear_empty);
 
                 let table = gpui_component::table::DataTable::new(&self.rules_table)
                     .stripe(true)
@@ -3258,14 +4260,8 @@ impl Render for SettingsApp {
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .cursor_pointer()
                                 .child("CLEAR FILTERS")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    cx.update_entity(&this.state, |s, cx| {
-                                        s.rules_filter.clear();
-                                        cx.notify();
-                                    });
-                                    this.rules_search_input.update(cx, |input, cx| {
-                                        input.set_value("", window, cx);
-                                    });
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_clear_empty(this, window, cx);
                                 })),
                         )
                         .into_any_element()
@@ -3281,6 +4277,280 @@ impl Render for SettingsApp {
                     .child(inner)
                     .into_any_element()
             }
+            SettingsTab::Routing => {
+                let (all_rules, rules, default_id, egresses, proxies, rule_sets, socket, filter) = {
+                    let st = self.state.read(cx);
+                    (
+                        st.route_rules.clone(),
+                        st.routing_filter.apply(&st.route_rules, &st.egresses),
+                        st.default_egress_id.clone(),
+                        st.egresses.clone(),
+                        st.proxies.clone(),
+                        st.rule_sets.clone(),
+                        st.socket_path.clone(),
+                        st.routing_filter.clone(),
+                    )
+                };
+                let summary =
+                    routing_tab::routing_summary_line(&all_rules, default_id.as_deref(), &egresses);
+                let missing_sets: Vec<String> = all_rules
+                    .iter()
+                    .filter_map(|r| routing_tab::rule_set_unavailable(r, &rule_sets))
+                    .collect();
+
+                // CLEAR resets the routing filter state, the search input and
+                // every facet select.
+                let state_entity = self.state.clone();
+                let search_input = self.routing_search_input.clone();
+                let facets = self.routing_facets.clone();
+                let on_clear = Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                    state_entity.update(cx, |s, cx| {
+                        s.routing_filter.clear();
+                        cx.notify();
+                    });
+                    search_input.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                    });
+                    for st in [&facets.exit, &facets.duration, &facets.status] {
+                        st.update(cx, |st, cx| {
+                            st.set_selected_index(None, window, cx);
+                        });
+                    }
+                });
+
+                let toolbar = rules_toolbar::RulesToolbar {
+                    search_input: &self.routing_search_input,
+                    facets: vec![
+                        rules_toolbar::ToolbarFacet {
+                            state: &self.routing_facets.exit,
+                            id: "route-filter-exit",
+                            placeholder: "Exit",
+                            width: 130.,
+                        },
+                        rules_toolbar::ToolbarFacet {
+                            state: &self.routing_facets.duration,
+                            id: "route-filter-duration",
+                            placeholder: "Duration",
+                            width: 104.,
+                        },
+                        rules_toolbar::ToolbarFacet {
+                            state: &self.routing_facets.status,
+                            id: "route-filter-status",
+                            placeholder: "Status",
+                            width: 104.,
+                        },
+                    ],
+                    shown: rules.len(),
+                    total: all_rules.len(),
+                    active: filter.is_active(),
+                    on_clear: on_clear.clone(),
+                }
+                .render();
+
+                let body: gpui::AnyElement = if all_rules.is_empty() {
+                    h_flex()
+                        .gap(px(8.))
+                        .p(px(10.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(colors::border())
+                        .child(
+                            Label::new(
+                                "No routing rules yet. Every allowed connection follows \
+                                 the default exit below. Add a rule to send an app or a \
+                                 destination somewhere else.",
+                            )
+                            .text_size(px(11.))
+                            .text_color(colors::muted()),
+                        )
+                        .into_any_element()
+                } else if rules.is_empty() {
+                    // Filters hide every row — keep the table out of the way
+                    // and offer the same reset as the toolbar.
+                    v_flex()
+                        .id("routing-empty")
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.))
+                        .py(px(40.))
+                        .child(
+                            Label::new("No routing rules match your filters")
+                                .text_size(px(12.))
+                                .text_color(colors::muted()),
+                        )
+                        .child(
+                            div()
+                                .id("routing-empty-clear")
+                                .flex()
+                                .items_center()
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(colors::primary())
+                                .text_color(colors::primary())
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .cursor_pointer()
+                                .child("CLEAR FILTERS")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.update_entity(&this.state, |s, cx| {
+                                        s.routing_filter.clear();
+                                        cx.notify();
+                                    });
+                                    this.routing_search_input.update(cx, |input, cx| {
+                                        input.set_value("", window, cx);
+                                    });
+                                    let facets = this.routing_facets.clone();
+                                    for st in [&facets.exit, &facets.duration, &facets.status] {
+                                        st.update(cx, |st, cx| {
+                                            st.set_selected_index(None, window, cx);
+                                        });
+                                    }
+                                })),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_h(px(120.))
+                        .child(
+                            gpui_component::table::DataTable::new(&self.routing_table)
+                                .stripe(true)
+                                .bordered(true),
+                        )
+                        .into_any_element()
+                };
+
+                let mut col = v_flex()
+                    .id("routing-tab")
+                    .flex_1()
+                    .min_h_0()
+                    .gap(px(8.))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                Label::new("ROUTING RULES")
+                                    .text_size(px(12.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(colors::text()),
+                            )
+                            .child(
+                                Label::new(format!(
+                                    "first match wins · {} {}",
+                                    all_rules.len(),
+                                    if all_rules.len() == 1 {
+                                        "rule"
+                                    } else {
+                                        "rules"
+                                    }
+                                ))
+                                .text_size(px(10.))
+                                .text_color(colors::muted()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                Label::new("i")
+                                    .text_size(px(11.))
+                                    .text_color(colors::primary()),
+                            )
+                            .child(
+                                Label::new(
+                                    "Routing rules pick the exit for connections that were \
+                                     already allowed. They never allow or deny anything.",
+                                )
+                                .text_size(px(11.))
+                                .text_color(colors::muted()),
+                            ),
+                    )
+                    .child(toolbar)
+                    .child(body);
+
+                for msg in missing_sets.iter().take(3) {
+                    col = col.child(
+                        h_flex().gap(px(6.)).items_center().child(
+                            Label::new(format!(
+                                "{msg}. That routing rule matches nothing and traffic \
+                                     falls through to the next rule or the default exit."
+                            ))
+                            .text_size(px(11.))
+                            .text_color(colors::error()),
+                        ),
+                    );
+                }
+
+                // Pinned default exit row: system route + each named egress.
+                col = col.child(routing_default_row(
+                    &egresses,
+                    &proxies,
+                    default_id.as_deref(),
+                    &socket,
+                    self.state.downgrade(),
+                ));
+
+                col = col.child(
+                    h_flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .p(px(8.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(colors::green_dim())
+                        .child(
+                            Label::new("IF ALLOWED")
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(colors::muted()),
+                        )
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Label::new(summary)
+                                    .text_size(px(11.))
+                                    .text_color(colors::text()),
+                            ),
+                        ),
+                );
+                col.into_any_element()
+            }
+            SettingsTab::Explain => {
+                let (res, err, egresses, rule_sets) = {
+                    let st = self.state.read(cx);
+                    (
+                        st.explain_result.clone(),
+                        st.explain_error.clone(),
+                        st.egresses.clone(),
+                        st.rule_sets.clone(),
+                    )
+                };
+                let app_input = self.explain_app_input.clone();
+                let dest_input = self.explain_dest_input.clone();
+                explain_panel(
+                    res.as_ref(),
+                    err.as_deref(),
+                    &app_input,
+                    &dest_input,
+                    &egresses,
+                    &rule_sets,
+                    cx.listener(|this, _, window, cx| this.run_explain(window, cx)),
+                    cx.listener(|this, _, window, cx| {
+                        // Example chips fill both fields and run.
+                        this.explain_app_input.update(cx, |input, cx| {
+                            input.set_value("firefox", window, cx);
+                        });
+                        this.explain_dest_input.update(cx, |input, cx| {
+                            input.set_value("accounts.google.com", window, cx);
+                        });
+                        this.run_explain(window, cx);
+                    }),
+                )
+            }
             SettingsTab::Egress => gpui_component::table::DataTable::new(&self.egress_table)
                 .stripe(true)
                 .bordered(true)
@@ -3294,23 +4564,67 @@ impl Render for SettingsApp {
                 .bordered(true)
                 .into_any_element(),
             SettingsTab::RuleSets => {
-                let rows = self.state.read(cx).rule_sets.clone();
+                let (rows, geoip_filter, geosite_filter) = {
+                    let st = self.state.read(cx);
+                    (
+                        st.rule_sets.clone(),
+                        st.catalog_filter_geoip.clone(),
+                        st.catalog_filter_geosite.clone(),
+                    )
+                };
+                let weak = self.state.downgrade();
+                let (geoip_catalog, geosite_catalog, loading_geoip, loading_geosite) = {
+                    let st = self.state.read(cx);
+                    (
+                        st.catalog_geoip.clone(),
+                        st.catalog_geosite.clone(),
+                        st.catalog_loading_geoip,
+                        st.catalog_loading_geosite,
+                    )
+                };
                 v_flex()
                     .id("settings-rule-sets")
                     .flex_1()
+                    .min_h_0()
                     .gap(px(8.))
                     .p(px(12.))
+                    .overflow_y_scrollbar()
+                    .child(rule_sets_tab::rule_sets_callout())
                     .child(
-                        Label::new(
-                            "netkeep does not download rule sets. Import a v2ray geoip.dat or \
-                             geosite.dat file with `netkeep-cli ruleset update --kind geoip|geosite \
-                             --name <id> --file <path>`; the daemon copies it here and records its \
-                             digest, date and entry count.",
-                        )
+                        Label::new(format!(
+                            "IMPORTED · {} {}",
+                            rows.len(),
+                            if rows.len() == 1 { "set" } else { "sets" }
+                        ))
                         .text_size(px(11.))
-                        .text_color(colors::muted()),
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(colors::text()),
                     )
-                    .child(rule_sets_list(&rows))
+                    .child(rule_sets_tab::imported_sets_section(&rows, weak.clone()))
+                    .child(
+                        Label::new("AVAILABLE FROM V2FLY")
+                            .text_size(px(11.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(colors::text()),
+                    )
+                    .child(rule_sets_tab::catalog_source_section(
+                        core_types::RuleSetFormat::Geoip,
+                        geoip_catalog.as_ref(),
+                        loading_geoip,
+                        &rows,
+                        &self.catalog_geoip_filter,
+                        &geoip_filter,
+                        weak.clone(),
+                    ))
+                    .child(rule_sets_tab::catalog_source_section(
+                        core_types::RuleSetFormat::Geosite,
+                        geosite_catalog.as_ref(),
+                        loading_geosite,
+                        &rows,
+                        &self.catalog_geosite_filter,
+                        &geosite_filter,
+                        weak,
+                    ))
                     .into_any_element()
             }
             SettingsTab::General => {
@@ -3426,7 +4740,30 @@ impl Render for SettingsApp {
                     .child("+ ADD PROXY")
                     .into_any_element(),
             ),
-            SettingsTab::Targets | SettingsTab::RuleSets | SettingsTab::General => None,
+            SettingsTab::Routing => Some(
+                div()
+                    .id(gpui::ElementId::Name("add-route-rule-btn".into()))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .bg(colors::primary())
+                    .text_color(colors::bg())
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_size(px(10.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_routing_form_dialog(None, window, cx);
+                    }))
+                    .child("+ ADD ROUTING RULE")
+                    .into_any_element(),
+            ),
+            SettingsTab::Explain
+            | SettingsTab::Targets
+            | SettingsTab::RuleSets
+            | SettingsTab::General => None,
         };
 
         let status_el: Option<gpui::AnyElement> = status.map(|msg| {
@@ -3523,4 +4860,677 @@ impl Render for SettingsApp {
             .children(gpui_component::Root::render_dialog_layer(window, cx))
             .into_any_element()
     }
+}
+
+/// Pinned default exit row under the routing table: the choice applied to
+/// every allowed connection no routing rule matched. `System route` (`None`)
+/// leaves the exit to the OS routing table.
+fn routing_default_row(
+    egresses: &[Egress],
+    proxies: &[ProxyConfig],
+    default_id: Option<&str>,
+    socket_path: &str,
+    state_weak: gpui::WeakEntity<SettingsState>,
+) -> gpui::AnyElement {
+    let mut choices: Vec<(Option<String>, String)> = vec![(None, "System route".to_string())];
+    choices.extend(egresses.iter().filter(|e| !e.is_system_default).map(|e| {
+        (
+            Some(e.id.clone()),
+            routing_tab::egress_option_label(e, proxies),
+        )
+    }));
+    let chips: Vec<gpui::AnyElement> = choices
+        .iter()
+        .map(|(id, label)| {
+            let selected = default_id == id.as_deref();
+            let color = if selected {
+                colors::primary()
+            } else {
+                colors::muted()
+            };
+            let id_c = id.clone();
+            let sock = socket_path.to_string();
+            let sw = state_weak.clone();
+            let chip_id = format!("default-exit-{}", id.as_deref().unwrap_or("system"));
+            div()
+                .id(gpui::ElementId::Name(chip_id.into()))
+                .flex()
+                .items_center()
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(color)
+                .text_color(color)
+                .text_size(px(11.))
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    let id_c = id_c.clone();
+                    let sock = sock.clone();
+                    let sw = sw.clone();
+                    cx.spawn(async move |cx| {
+                        let egress_for_req = id_c.clone();
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                daemon::send_request(
+                                    &sock,
+                                    &ControlRequest::SetDefaultRoute {
+                                        egress_id: egress_for_req,
+                                    },
+                                )
+                            })
+                            .await;
+                        if let Some(st) = sw.upgrade() {
+                            cx.update_entity(&st, |s: &mut SettingsState, cx| {
+                                match res {
+                                    Ok(ControlResponse::Ok) => {
+                                        s.default_egress_id = id_c.clone();
+                                        s.status = None;
+                                    }
+                                    Ok(ControlResponse::Error(msg)) => {
+                                        s.status =
+                                            Some(format!("Could not set default exit: {msg}"));
+                                    }
+                                    Err(e) => {
+                                        s.status = Some(format!("Could not set default exit: {e}"));
+                                    }
+                                    _ => {
+                                        s.status = Some("unexpected response from daemon".into());
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
+                })
+                .child(label.clone())
+                .into_any_element()
+        })
+        .collect();
+
+    let current = match default_id {
+        Some(id) => egresses
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| format!("{id} (missing)")),
+        None => "System route".to_string(),
+    };
+
+    v_flex()
+        .id("routing-default-row")
+        .gap(px(6.))
+        .p(px(8.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(colors::primary_container())
+        .child(
+            h_flex()
+                .gap(px(8.))
+                .items_center()
+                .child(
+                    Label::new("DEFAULT EXIT")
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(colors::primary()),
+                )
+                .child(
+                    Label::new("any app · everything else")
+                        .text_size(px(11.))
+                        .text_color(colors::muted()),
+                )
+                .child(div().flex_1())
+                .child(
+                    Label::new(format!("→ {current}"))
+                        .text_size(px(11.))
+                        .text_color(colors::text()),
+                ),
+        )
+        .child(h_flex().gap(px(4.)).flex_wrap().children(chips))
+        .into_any_element()
+}
+
+/// Explain tab: inputs (app + destination) and the daemon's answer, laid out
+/// as Access → Routing → one-line result. The answer comes from
+/// `ControlRequest::Explain`, the same code path live traffic uses.
+#[allow(clippy::too_many_arguments)]
+fn explain_panel(
+    result: Option<&control_api::ExplainResult>,
+    error: Option<&str>,
+    app_input: &Entity<InputState>,
+    dest_input: &Entity<InputState>,
+    egresses: &[Egress],
+    rule_sets: &[control_api::RuleSetStatusRecord],
+    on_run: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    on_example: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::AnyElement {
+    let mut col = v_flex()
+        .id("explain-panel")
+        .gap(px(10.))
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    Label::new("EXPLAIN A CONNECTION")
+                        .text_size(px(12.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(colors::text()),
+                )
+                .child(
+                    Label::new("asks the daemon — same code path as live traffic")
+                        .text_size(px(10.))
+                        .text_color(colors::muted()),
+                ),
+        )
+        .child(
+            v_flex()
+                .gap(px(8.))
+                .p(px(10.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(colors::border())
+                .bg(colors::surface())
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_end()
+                        .child(
+                            v_flex()
+                                .w(px(170.))
+                                .gap(px(4.))
+                                .child(field_label("APP"))
+                                .child(Input::new(app_input)),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap(px(4.))
+                                .child(field_label("DESTINATION — DOMAIN OR IP"))
+                                .child(Input::new(dest_input)),
+                        )
+                        .child(
+                            div()
+                                .id("explain-run-btn")
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(4.))
+                                .bg(colors::primary())
+                                .text_color(colors::on_primary())
+                                .text_size(px(11.))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .cursor_pointer()
+                                .on_click(on_run)
+                                .child("EXPLAIN"),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(
+                            Label::new("TRY")
+                                .text_size(px(10.))
+                                .text_color(colors::muted()),
+                        )
+                        .child(
+                            div()
+                                .id("explain-example")
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(colors::border())
+                                .text_size(px(11.))
+                                .text_color(colors::muted())
+                                .cursor_pointer()
+                                .on_click(on_example)
+                                .child("firefox → accounts.google.com"),
+                        ),
+                ),
+        );
+
+    if let Some(err) = error {
+        col = col.child(
+            div()
+                .p(px(10.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(colors::error())
+                .child(
+                    Label::new(err.to_string())
+                        .text_size(px(11.))
+                        .text_color(colors::error()),
+                ),
+        );
+    }
+
+    if let Some(r) = result {
+        // ── Stage 1: Access ──────────────────────────────────────────────
+        let (action_label, action_color) = match r.access.action {
+            RuleAction::Allow => ("ALLOW", colors::green()),
+            RuleAction::Deny => ("DENY", colors::error()),
+            RuleAction::Ask => ("ASK", colors::orange()),
+        };
+        let mut access_col = v_flex()
+            .gap(px(6.))
+            .p(px(10.))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(colors::border())
+            .bg(colors::surface())
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        Label::new("1 · ACCESS")
+                            .text_size(px(10.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(colors::muted()),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Label::new(action_label)
+                            .text_size(px(16.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(action_color),
+                    ),
+            )
+            .child(match &r.access.rule_id {
+                Some(id) => Label::new(format!("Matched access rule {id} → {}", action_label))
+                    .text_size(px(12.))
+                    .text_color(colors::text()),
+                None => Label::new(format!(
+                    "No access rule matched → default access: {}",
+                    match r.access.action {
+                        RuleAction::Allow => "Allow",
+                        RuleAction::Deny => "Deny",
+                        RuleAction::Ask => "Ask",
+                    }
+                ))
+                .text_size(px(12.))
+                .text_color(colors::text()),
+            });
+
+        if !r.access_checks.is_empty() {
+            access_col = access_col.child(
+                Label::new("RULES CHECKED IN ORDER")
+                    .text_size(px(9.))
+                    .text_color(colors::muted()),
+            );
+            for (ix, check) in r.access_checks.iter().enumerate() {
+                let action_text = match check.action {
+                    RuleAction::Allow => "ALLOW",
+                    RuleAction::Deny => "DENY",
+                    RuleAction::Ask => "ASK",
+                };
+                let why = if check.matched {
+                    if check.set_unavailable {
+                        "matched — rule set unavailable → DENY (fail closed)".to_string()
+                    } else {
+                        "matched".to_string()
+                    }
+                } else {
+                    check
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "matched below a higher-priority rule".to_string())
+                };
+                access_col =
+                    access_col.child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .when(check.matched, |el| el.bg(colors::surface_container_high()))
+                            .px(px(4.))
+                            .py(px(2.))
+                            .rounded(px(3.))
+                            .child(
+                                Label::new(format!("#{}", ix + 1))
+                                    .text_size(px(10.))
+                                    .text_color(colors::muted()),
+                            )
+                            .child(
+                                Label::new(check.rule_id.clone())
+                                    .text_size(px(10.))
+                                    .text_color(colors::muted()),
+                            )
+                            .child(Label::new(action_text).text_size(px(10.)).text_color(
+                                if check.matched {
+                                    action_color
+                                } else {
+                                    colors::muted()
+                                },
+                            ))
+                            .child(Label::new(why).text_size(px(10.)).text_color(
+                                if check.matched {
+                                    colors::primary()
+                                } else {
+                                    colors::muted()
+                                },
+                            )),
+                    );
+            }
+        }
+        if r.access.is_default {
+            access_col = access_col.child(
+                h_flex()
+                    .gap(px(8.))
+                    .px(px(4.))
+                    .py(px(2.))
+                    .child(
+                        Label::new("—")
+                            .text_size(px(10.))
+                            .text_color(colors::muted()),
+                    )
+                    .child(
+                        Label::new("default")
+                            .text_size(px(10.))
+                            .text_color(colors::muted()),
+                    )
+                    .child(
+                        Label::new(format!("no rule matched → {action_label}"))
+                            .text_size(px(10.))
+                            .text_color(colors::primary()),
+                    ),
+            );
+        }
+        col = col.child(access_col);
+
+        // ── Stage 2: Routing ─────────────────────────────────────────────
+        let denied = r.access.action == RuleAction::Deny;
+        let connector = if denied {
+            "NOT CONSULTED — CONNECTION DENIED"
+        } else if r.access.action == RuleAction::Ask {
+            "IF ALLOWED, ROUTING RETURNS"
+        } else {
+            "ALLOWED → ROUTING RETURNS"
+        };
+        col = col.child(
+            h_flex()
+                .gap(px(8.))
+                .items_center()
+                .child(div().flex_1().h(px(1.)).bg(colors::border()))
+                .child(
+                    Label::new(connector)
+                        .text_size(px(9.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(colors::muted()),
+                )
+                .child(div().flex_1().h(px(1.)).bg(colors::border())),
+        );
+
+        let mut routing_col = v_flex()
+            .gap(px(6.))
+            .p(px(10.))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(colors::border())
+            .bg(colors::surface())
+            .when(denied, |el| el.opacity(0.6))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        Label::new("2 · ROUTING")
+                            .text_size(px(10.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(colors::muted()),
+                    )
+                    .child(div().flex_1())
+                    .child(match &r.routing {
+                        Some(routing) => {
+                            let exit_name = routing
+                                .egress_name
+                                .clone()
+                                .or_else(|| routing.egress_id.clone())
+                                .unwrap_or_else(|| "System route".to_string());
+                            let (badge_text, badge_color) = if routing.egress_missing {
+                                ("MISSING", colors::error())
+                            } else if routing.no_available_target {
+                                ("NO TARGET", colors::error())
+                            } else if routing.egress_id.is_some() {
+                                ("UP", colors::green())
+                            } else {
+                                ("SYSTEM", colors::muted())
+                            };
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(
+                                    Label::new(exit_name)
+                                        .text_size(px(14.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(colors::primary()),
+                                )
+                                .child(table_badge(badge_text, badge_color))
+                                .into_any_element()
+                        }
+                        None => {
+                            if denied {
+                                Label::new("no exit")
+                                    .text_size(px(11.))
+                                    .text_color(colors::muted())
+                                    .into_any_element()
+                            } else {
+                                Label::new("not consulted")
+                                    .text_size(px(11.))
+                                    .text_color(colors::muted())
+                                    .into_any_element()
+                            }
+                        }
+                    }),
+            );
+
+        if denied {
+            routing_col = routing_col.child(
+                Label::new(
+                    "Access said Deny, so routing rules are never evaluated. This connection \
+                     is dropped.",
+                )
+                .text_size(px(11.))
+                .text_color(colors::muted()),
+            );
+        } else if let Some(routing) = &r.routing {
+            let exit_name = routing
+                .egress_name
+                .clone()
+                .or_else(|| routing.egress_id.clone())
+                .unwrap_or_else(|| "System route".to_string());
+            let matched_line = match &routing.rule_id {
+                Some(id) => format!("Matched routing rule {id} → {exit_name}"),
+                None => format!("No routing rule matched → default exit: {exit_name}"),
+            };
+            routing_col = routing_col.child(
+                Label::new(matched_line)
+                    .text_size(px(12.))
+                    .text_color(colors::text()),
+            );
+            if let Some(target) = &routing.target {
+                routing_col = routing_col.child(
+                    Label::new(format!(
+                        "This connection uses: {}",
+                        helpers::route_summary(target)
+                    ))
+                    .text_size(px(10.))
+                    .text_color(colors::muted()),
+                );
+            }
+            if routing.egress_missing {
+                routing_col = routing_col.child(
+                    Label::new("The exit no longer exists — the connection is dropped.")
+                        .text_size(px(11.))
+                        .text_color(colors::error()),
+                );
+            } else if routing.no_available_target {
+                routing_col = routing_col.child(
+                    Label::new(
+                        "The exit has no available target right now — the connection is dropped.",
+                    )
+                    .text_size(px(11.))
+                    .text_color(colors::error()),
+                );
+            }
+            // Skipped rules with a missing/corrupt set stand out.
+            for check in r.route_checks.iter().filter(|c| !c.matched) {
+                if let Some(reason) = &check.reason {
+                    if reason.starts_with("set ") {
+                        let egress_name = egresses
+                            .iter()
+                            .find(|e| e.id == check.egress_id)
+                            .map(|e| e.name.clone())
+                            .unwrap_or_else(|| check.egress_id.clone());
+                        routing_col = routing_col.child(
+                            Label::new(format!(
+                                "Rule {} (→ {egress_name}) was skipped: {reason}. It matches \
+                                 nothing until the set is imported or reloaded.",
+                                check.rule_id
+                            ))
+                            .text_size(px(10.))
+                            .text_color(colors::error()),
+                        );
+                    }
+                }
+            }
+            if !r.route_checks.is_empty() {
+                routing_col = routing_col.child(
+                    Label::new("RULES CHECKED IN ORDER")
+                        .text_size(px(9.))
+                        .text_color(colors::muted()),
+                );
+                for (ix, check) in r.route_checks.iter().enumerate() {
+                    let egress_name = egresses
+                        .iter()
+                        .find(|e| e.id == check.egress_id)
+                        .map(|e| e.name.clone())
+                        .unwrap_or_else(|| check.egress_id.clone());
+                    let why = if check.matched {
+                        "matched".to_string()
+                    } else {
+                        check
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "matched below a higher-priority rule".to_string())
+                    };
+                    routing_col = routing_col.child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .when(check.matched, |el| el.bg(colors::surface_container_high()))
+                            .px(px(4.))
+                            .py(px(2.))
+                            .rounded(px(3.))
+                            .child(
+                                Label::new(format!("#{}", ix + 1))
+                                    .text_size(px(10.))
+                                    .text_color(colors::muted()),
+                            )
+                            .child(
+                                Label::new(check.rule_id.clone())
+                                    .text_size(px(10.))
+                                    .text_color(colors::muted()),
+                            )
+                            .child(
+                                Label::new(format!("→ {egress_name}"))
+                                    .text_size(px(10.))
+                                    .text_color(if check.matched {
+                                        colors::primary()
+                                    } else {
+                                        colors::muted()
+                                    }),
+                            )
+                            .child(Label::new(why).text_size(px(10.)).text_color(
+                                if check.matched {
+                                    colors::primary()
+                                } else {
+                                    colors::muted()
+                                },
+                            )),
+                    );
+                }
+            }
+            if routing.rule_id.is_none() {
+                routing_col = routing_col.child(
+                    h_flex()
+                        .gap(px(8.))
+                        .px(px(4.))
+                        .py(px(2.))
+                        .child(
+                            Label::new("—")
+                                .text_size(px(10.))
+                                .text_color(colors::muted()),
+                        )
+                        .child(
+                            Label::new("default")
+                                .text_size(px(10.))
+                                .text_color(colors::muted()),
+                        )
+                        .child(
+                            Label::new(format!("no rule matched → {exit_name}"))
+                                .text_size(px(10.))
+                                .text_color(colors::primary()),
+                        ),
+                );
+            }
+        }
+        col = col.child(routing_col);
+
+        // Mention imported sets that are not loaded so the user can jump to
+        // the Rule sets tab; shown only when the answer did not already
+        // explain a skipped set rule.
+        let broken_sets: Vec<String> = rule_sets
+            .iter()
+            .filter(|row| row.status != "loaded")
+            .map(|row| format!("{} ({})", row.meta.id, row.status))
+            .collect();
+        if !broken_sets.is_empty() && !denied {
+            col = col.child(
+                Label::new(format!(
+                    "Unavailable rule sets: {}. Rules that name them match nothing.",
+                    broken_sets.join(", ")
+                ))
+                .text_size(px(10.))
+                .text_color(colors::muted()),
+            );
+        }
+
+        // ── Final result ─────────────────────────────────────────────────
+        let final_color = if denied {
+            colors::error()
+        } else if r.access.action == RuleAction::Ask {
+            colors::orange()
+        } else {
+            colors::green()
+        };
+        col = col.child(
+            h_flex()
+                .gap(px(8.))
+                .items_center()
+                .p(px(10.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(final_color)
+                .child(
+                    Label::new(r.summary.clone())
+                        .text_size(px(13.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(final_color),
+                ),
+        );
+    }
+
+    v_flex()
+        .id("explain-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scrollbar()
+        .child(col)
+        .into_any_element()
 }

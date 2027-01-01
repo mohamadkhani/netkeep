@@ -148,6 +148,28 @@ Examples:
   netkeep-cli route --process qbittorrent --via eg-lan")]
     Route(RouteShortcutArgs),
 
+    /// Routing-rule management (condition → exit, first match wins).
+    RouteRule {
+        #[command(subcommand)]
+        action: RouteRuleAction,
+    },
+
+    /// Explain how a flow would be decided (access → routing) without side effects.
+    Explain {
+        /// Process name of the flow.
+        #[arg(long)]
+        process: String,
+        /// Destination: domain, IP, CIDR or `geoip:<code>` / `geosite:<code>`.
+        destination: String,
+        /// Optional executable path.
+        #[arg(long)]
+        process_exe: Option<String>,
+        /// Optional domain carried by the flow (required for domain rules
+        /// when the destination is an IP).
+        #[arg(long)]
+        domain: Option<String>,
+    },
+
     /// Pending (unresolved flows) management
     Pending {
         #[command(subcommand)]
@@ -296,7 +318,8 @@ pub struct RuleAddArgs {
     pub target: Option<(TargetType, Option<String>)>,
 
     /// Action to take on matching traffic. One of: `allow`, `deny`, `ask`
-    /// (prompt on the dashboard), or `route` (send traffic via --egress).
+    /// (prompt on the dashboard). Exits are chosen by routing rules (`route`
+    /// or `route-rule`), never by an access rule.
     #[arg(long, default_value = "allow")]
     pub action: String,
 
@@ -312,10 +335,6 @@ pub struct RuleAddArgs {
     /// Restrict this rule to a process executable path.
     #[arg(long, short = 'e')]
     pub process_exe: Option<String>,
-
-    /// Restrict this rule to an egress (route target / proxy). Used with `--action route`.
-    #[arg(long)]
-    pub egress: Option<String>,
 }
 
 /// Arguments shared by the `allow` and `deny` shortcuts.
@@ -443,6 +462,53 @@ pub enum PendingAction {
         #[arg(long)]
         rule_egress: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+pub enum RouteRuleAction {
+    /// List routing rules and the pinned default exit.
+    List,
+    /// Add a routing rule: condition → egress.
+    Add {
+        /// Rule id (auto-generated if omitted).
+        #[arg(long)]
+        id: Option<String>,
+        /// Destination matcher (auto-detected like `rule add`).
+        destination: Option<String>,
+        /// Destination type override: ip | domain | cidr | wildcard | any | ruleset.
+        #[arg(long, value_parser = parse_target_flag)]
+        target: Option<(TargetType, Option<String>)>,
+        /// Egress id or name the flow exits through.
+        #[arg(short, long)]
+        via: String,
+        /// Restrict the rule to a process name.
+        #[arg(short, long)]
+        process: Option<String>,
+        /// Restrict the rule to a process executable path.
+        #[arg(long)]
+        process_exe: Option<String>,
+        /// How long the rule stays installed.
+        #[arg(long, default_value = "permanent")]
+        duration: String,
+    },
+    /// Delete a routing rule by id.
+    Delete {
+        #[arg(long)]
+        id: String,
+        #[arg(long, short = 'F', help = "Confirm the deletion")]
+        force: bool,
+    },
+    /// Move a routing rule before/after another rule.
+    Move {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        before: Option<String>,
+        #[arg(long)]
+        after: Option<String>,
+    },
+    /// Pin the default exit (an egress id/name, or `system` for system route).
+    Default { egress: String },
 }
 
 // ---------- RuleSet ----------

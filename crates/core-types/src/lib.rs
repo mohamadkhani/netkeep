@@ -1,15 +1,28 @@
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
+/// What an access rule decides. Routing is a separate list (`RouteRule`):
+/// routing never grants or denies access, and an access rule never picks an
+/// egress.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RuleAction {
     Allow,
     Deny,
     Ask,
-    /// Route traffic via the egress named by `Rule::egress_id`.
-    /// The concrete `RouteTarget` is resolved at enforcement time from the
-    /// egress's ordered target list — first available target wins.
-    Route,
+}
+
+impl RuleAction {
+    /// Access rules written before the access/routing split could carry
+    /// `Route`. Converting them at the wire boundary (`ControlRequest`) is the
+    /// deprecation window; storage migrates them eagerly instead.
+    pub fn from_legacy_wire(s: &str) -> Option<Self> {
+        match s {
+            "Allow" => Some(RuleAction::Allow),
+            "Deny" => Some(RuleAction::Deny),
+            "Ask" => Some(RuleAction::Ask),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -83,11 +96,6 @@ pub struct Rule {
     #[serde(default)]
     pub process_exe: Option<String>,
     pub destination: DestinationMatcher,
-    /// Set when `action == Route`. References an `Egress.id` stored in the
-    /// daemon's state-store. The first available target of that egress is
-    /// used at enforcement time; if the egress or all its targets are
-    /// unavailable the packet is denied (fail-close).
-    pub egress_id: Option<String>,
     /// Ordinal precedence; higher = evaluated first when multiple rules match.
     /// Seeded at creation from the built-in restriction ladder
     /// (`policy_engine::seed_priority`) and refined by user reordering via
@@ -99,6 +107,43 @@ pub struct Rule {
 
 fn default_priority() -> f64 {
     1.0
+}
+
+/// A routing rule: when its condition matches an *allowed* flow, the flow
+/// exits through `egress_id`. Routing rules never allow or deny traffic; they
+/// are consulted only after access resolved to `Allow`. First match wins
+/// (highest `priority`, then greater `id`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteRule {
+    pub id: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// Process name the rule pins. `None` means any app; when set, the flow
+    /// must prove the same name (an unattributed flow never matches).
+    #[serde(default)]
+    pub process_name: Option<String>,
+    /// Full executable path the rule pins (the stronger key when present).
+    #[serde(default)]
+    pub process_exe: Option<String>,
+    pub destination: DestinationMatcher,
+    /// References an `Egress.id`. The first available target of that egress
+    /// is used at enforcement time; if the egress or all its targets are
+    /// unavailable the packet is dropped (fail closed).
+    pub egress_id: String,
+    #[serde(default = "default_duration")]
+    pub duration: RuleDuration,
+    /// Ordinal precedence; higher = evaluated first. The ladder seeds it the
+    /// same way as access rules (`policy_engine::seed_priority`).
+    #[serde(default = "default_priority")]
+    pub priority: f64,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+fn default_duration() -> RuleDuration {
+    RuleDuration::UntilRestart
 }
 
 /// Phase-1 rule-set file formats. One `geoip.dat` / `geosite.dat` file holds
@@ -521,6 +566,11 @@ pub enum EgressAlertKind {
     /// Access rule the flow is denied (fail closed); the alert tells the user
     /// which set broke.
     RuleSetUnavailable,
+    /// A winning routing rule (or the default exit) names an egress that no
+    /// longer exists. The flow is dropped. Distinct from `NoAvailableTarget`
+    /// because the fix differs: recreate the egress or repoint the rule,
+    /// rather than bring an interface up.
+    RouteEgressUnavailable,
 }
 
 impl EgressAlertKind {
@@ -533,6 +583,7 @@ impl EgressAlertKind {
             EgressAlertKind::FakeDns => "fake DNS answer",
             EgressAlertKind::NoAvailableTarget => "egress has no available target",
             EgressAlertKind::RuleSetUnavailable => "rule set unavailable",
+            EgressAlertKind::RouteEgressUnavailable => "route egress missing",
         }
     }
 }
@@ -879,9 +930,37 @@ pub struct ProxyConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{IpRange, RouteTarget, TargetState};
+    use super::{IpRange, RouteRule, RouteTarget, RuleAction, RuleDuration, TargetState};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::str::FromStr;
+
+    #[test]
+    fn rule_action_wire_form_has_no_route() {
+        for (a, text) in [
+            (RuleAction::Allow, "\"Allow\""),
+            (RuleAction::Deny, "\"Deny\""),
+            (RuleAction::Ask, "\"Ask\""),
+        ] {
+            assert_eq!(serde_json::to_string(&a).unwrap(), text);
+        }
+        assert!(serde_json::from_str::<RuleAction>("\"Route\"").is_err());
+        // The legacy decoder maps only known access actions; "Route" returns None.
+        assert_eq!(
+            RuleAction::from_legacy_wire("Allow"),
+            Some(RuleAction::Allow)
+        );
+        assert_eq!(RuleAction::from_legacy_wire("Route"), None);
+    }
+
+    #[test]
+    fn route_rule_json_defaults_enabled_duration_and_priority() {
+        let json = r#"{"id":"r1","destination":"Any","egress_id":"eg-vpn"}"#;
+        let rule: RouteRule = serde_json::from_str(json).unwrap();
+        assert!(rule.enabled);
+        assert_eq!(rule.duration, RuleDuration::UntilRestart);
+        assert_eq!(rule.priority, 1.0);
+        assert_eq!(rule.egress_id, "eg-vpn");
+    }
 
     #[test]
     fn cidr_range_accepts_members_and_rejects_neighbours() {

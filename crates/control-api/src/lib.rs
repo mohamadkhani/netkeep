@@ -1,6 +1,6 @@
 use core_types::{
     Egress, EgressAlertKind, FlowContext, FlowEvent, PendingDecision, ProcessPriority, ProxyConfig,
-    RouteTarget, Rule, RuleAction, RuleSetMeta, SetMatch, TransportProtocol,
+    RouteRule, RouteTarget, Rule, RuleAction, RuleSetMeta, SetMatch, TransportProtocol,
 };
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +53,10 @@ pub enum ControlRequest {
         pending_id: String,
         action: RuleAction,
         rule: Rule,
+        /// Routing rule installed atomically with the Allow rule (the dialog's
+        /// pinned exit). `#[serde(default)]` so older clients still parse.
+        #[serde(default)]
+        route_rule: Option<RouteRule>,
     },
     Health,
     Unlock,
@@ -161,6 +165,25 @@ pub enum ControlRequest {
     PendingSets {
         pending_id: String,
     },
+    // Routing rules (PR B)
+    ListRouteRules,
+    AddRouteRule(RouteRule),
+    DeleteRouteRule {
+        id: String,
+    },
+    MoveRouteRule {
+        id: String,
+        before_id: Option<String>,
+        after_id: Option<String>,
+    },
+    /// Pin the default exit. `None` = system route.
+    SetDefaultRoute {
+        egress_id: Option<String>,
+    },
+    /// Explain a flow against the current rules without side effects.
+    Explain {
+        flow: FlowContext,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -231,6 +254,95 @@ pub enum ControlResponse {
         pending_id: String,
         matched_sets: Vec<SetMatch>,
     },
+    RouteRuleList {
+        rules: Vec<RouteRule>,
+        /// Pinned default exit (`None` = system route).
+        default_egress_id: Option<String>,
+    },
+    /// Pure explanation used by `netkeep-cli explain` and the Settings
+    /// Explain view.
+    Explain(ExplainResult),
+}
+
+/// One Access rule as Explain checked it, in evaluation order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccessRuleCheck {
+    pub rule_id: String,
+    pub action: RuleAction,
+    /// The rule that decides the flow (the first match in priority order).
+    pub matched: bool,
+    /// Why an earlier rule did not match; `None` for the deciding row and
+    /// for rules that also matched below the winner.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// True when the deciding rule matched only because its rule set is
+    /// unavailable — the action is then Deny (fail closed).
+    #[serde(default)]
+    pub set_unavailable: bool,
+}
+
+/// One Routing rule as Explain checked it, in evaluation order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteRuleCheck {
+    pub rule_id: String,
+    pub egress_id: String,
+    /// The rule that decides the exit (the first match in priority order).
+    pub matched: bool,
+    /// Why the rule was skipped; `None` for the deciding row and for rules
+    /// that also matched below the winner.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Result of `ControlRequest::Explain`. Access is resolved first; routing is
+/// consulted only when access resolves to Allow (or would, for Ask).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExplainResult {
+    pub access: AccessExplain,
+    #[serde(default)]
+    pub routing: Option<RoutingExplain>,
+    /// The egress the flow would exit through when access is Allow. `None`
+    /// when routing was not consulted (Deny) or no egress is pinned (system).
+    #[serde(default)]
+    pub egress_id: Option<String>,
+    /// Resolved target for the egress, when resolvable.
+    #[serde(default)]
+    pub target: Option<RouteTarget>,
+    /// Human sentence summarising the outcome.
+    pub summary: String,
+    /// Every Access rule in the order Explain checked it.
+    #[serde(default)]
+    pub access_checks: Vec<AccessRuleCheck>,
+    /// Every Routing rule in the order Explain checked it. Empty when
+    /// routing was not consulted (Access = Deny).
+    #[serde(default)]
+    pub route_checks: Vec<RouteRuleCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccessExplain {
+    /// Rule id that won, `None` for the default row.
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    pub action: RuleAction,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoutingExplain {
+    /// Routing rule id that won, `None` for the default exit.
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    #[serde(default)]
+    pub egress_id: Option<String>,
+    #[serde(default)]
+    pub egress_name: Option<String>,
+    #[serde(default)]
+    pub target: Option<RouteTarget>,
+    #[serde(default)]
+    pub egress_missing: bool,
+    #[serde(default)]
+    pub no_available_target: bool,
 }
 
 /// One row of `RuleSetList` / `RuleSetStatus`: the stored row plus the
@@ -271,12 +383,16 @@ pub enum PushNotification {
         destination_domain: Option<String>,
         rule_id: String,
         action: RuleAction,
-        /// Egress referenced by the matching rule, if any.
+        /// Egress the flow exits through when access is `Allow`.
         #[serde(default)]
         egress_id: Option<String>,
         /// Display name of that egress (falls back to the id when missing).
         #[serde(default)]
         egress_name: Option<String>,
+        /// Routing rule id that chose the exit (`"default"` for the default
+        /// exit), or `None` when routing was not consulted (`Deny`/`Ask`).
+        #[serde(default)]
+        route_rule_id: Option<String>,
     },
     /// A packet from a socket owned by the kernel itself (the `nfsd` threads
     /// behind an NFS mount, and similar). No user-space process exists, so
@@ -370,6 +486,107 @@ impl PushNotification {
             ),
         }
     }
+}
+
+/// Decode one JSON line from the control socket into one or more requests.
+///
+/// `RuleAction::Route` no longer exists. For a deprecation window, a legacy
+/// `AddRule` or `ResolvePendingWithRule` carrying `action: "Route"` plus
+/// `rule.egress_id` is translated into an Allow rule plus a routing rule with
+/// the same condition and egress. A legacy `ResolvePending { action: "Route" }`
+/// is rejected: there is no rule to attach an exit to.
+pub fn decode_request(line: &str) -> Result<Vec<ControlRequest>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(line).map_err(|e| format!("invalid request JSON: {e}"))?;
+    // Unit variants (`ListRules`, `Health`, ...) serialize as bare JSON
+    // strings under serde's externally tagged enum format, not as objects.
+    let Some(obj) = value.as_object() else {
+        let req: ControlRequest =
+            serde_json::from_value(value).map_err(|e| format!("invalid request JSON: {e}"))?;
+        return Ok(vec![req]);
+    };
+    let is_legacy_route = |rule: &serde_json::Value| {
+        rule.get("action").and_then(|a| a.as_str()) == Some("Route")
+            || rule.get("egress_id").is_some_and(|e| !e.is_null())
+    };
+    if let Some(rule) = obj.get("AddRule") {
+        if is_legacy_route(rule) {
+            return translate_legacy_add(rule);
+        }
+    }
+    if let Some(body) = obj.get("ResolvePendingWithRule") {
+        if let Some(rule) = body.get("rule") {
+            if is_legacy_route(rule) || body.get("action").and_then(|a| a.as_str()) == Some("Route")
+            {
+                return translate_legacy_resolve(body, rule);
+            }
+        }
+    }
+    if let Some(body) = obj.get("ResolvePending") {
+        if body.get("action").and_then(|a| a.as_str()) == Some("Route") {
+            return Err(
+                "ResolvePending no longer supports action Route: it resolves access only; \
+                 pin an exit with ResolvePendingWithRule { action: Allow, route_rule }"
+                    .to_string(),
+            );
+        }
+    }
+    let req: ControlRequest =
+        serde_json::from_value(value).map_err(|e| format!("invalid request JSON: {e}"))?;
+    Ok(vec![req])
+}
+
+fn legacy_route_rule(rule: &serde_json::Value) -> Result<RouteRule, String> {
+    let mut route: RouteRule = serde_json::from_value(rule.clone())
+        .map_err(|e| format!("invalid legacy Route rule: {e}"))?;
+    if route.egress_id.trim().is_empty() {
+        return Err(
+            "legacy Route rule has no egress_id; send an Allow rule and a separate route rule"
+                .to_string(),
+        );
+    }
+    route.enabled = true;
+    Ok(route)
+}
+
+fn translate_legacy_add(rule: &serde_json::Value) -> Result<Vec<ControlRequest>, String> {
+    let route = legacy_route_rule(rule)?;
+    let mut allow = rule.clone();
+    allow["action"] = serde_json::Value::String("Allow".to_string());
+    if let Some(obj) = allow.as_object_mut() {
+        obj.remove("egress_id");
+    }
+    let allow: Rule =
+        serde_json::from_value(allow).map_err(|e| format!("invalid legacy Route rule: {e}"))?;
+    Ok(vec![
+        ControlRequest::AddRule(allow),
+        ControlRequest::AddRouteRule(route),
+    ])
+}
+
+fn translate_legacy_resolve(
+    body: &serde_json::Value,
+    rule: &serde_json::Value,
+) -> Result<Vec<ControlRequest>, String> {
+    let pending_id = body
+        .get("pending_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "pending id cannot be empty".to_string())?
+        .to_string();
+    let route = legacy_route_rule(rule)?;
+    let mut allow = rule.clone();
+    allow["action"] = serde_json::Value::String("Allow".to_string());
+    if let Some(obj) = allow.as_object_mut() {
+        obj.remove("egress_id");
+    }
+    let rule: Rule =
+        serde_json::from_value(allow).map_err(|e| format!("invalid legacy Route rule: {e}"))?;
+    Ok(vec![ControlRequest::ResolvePendingWithRule {
+        pending_id,
+        action: RuleAction::Allow,
+        rule,
+        route_rule: Some(route),
+    }])
 }
 
 /// Process column text for traffic the kernel itself owns. It is not a
@@ -489,10 +706,59 @@ pub fn validate_request(req: &ControlRequest) -> Result<(), String> {
         ControlRequest::AddRule(rule)
         | ControlRequest::AddRuleWithProcessPriority { rule, .. }
         | ControlRequest::ResolvePendingWithRule { rule, .. } => {
-            validate_rule_set_destination(rule)
+            validate_rule_set_destination(rule)?;
+            if let ControlRequest::ResolvePendingWithRule {
+                route_rule: Some(route),
+                ..
+            } = req
+            {
+                validate_route_rule(route)?;
+            }
+            Ok(())
+        }
+        ControlRequest::AddRouteRule(rule) => validate_route_rule(rule),
+        ControlRequest::DeleteRouteRule { id } if id.trim().is_empty() => {
+            Err("route rule id cannot be empty".to_string())
+        }
+        ControlRequest::MoveRouteRule {
+            id,
+            before_id,
+            after_id,
+        } => {
+            if id.trim().is_empty() {
+                return Err("route rule id cannot be empty".to_string());
+            }
+            if before_id.as_deref() == Some(id.as_str()) || after_id.as_deref() == Some(id.as_str())
+            {
+                return Err("route rule cannot be moved relative to itself".to_string());
+            }
+            Ok(())
+        }
+        ControlRequest::SetDefaultRoute { egress_id } => {
+            if egress_id.as_deref().is_some_and(|e| e.trim().is_empty()) {
+                return Err("egress id cannot be empty (omit it for the system route)".to_string());
+            }
+            Ok(())
         }
         _ => Ok(()),
     }
+}
+
+fn validate_route_rule(rule: &RouteRule) -> Result<(), String> {
+    if rule.id.trim().is_empty() {
+        return Err("route rule id cannot be empty".to_string());
+    }
+    if rule.egress_id.trim().is_empty() {
+        return Err("a routing rule needs an egress".to_string());
+    }
+    if let core_types::DestinationMatcher::RuleSet { set_id } = &rule.destination {
+        if core_types::normalize_set_id(set_id).is_none() {
+            return Err(format!(
+                "rule set id {set_id:?} must be `geoip:<code>` or `geosite:<code>`"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_rule_set_destination(rule: &Rule) -> Result<(), String> {
@@ -529,7 +795,6 @@ mod tests {
             process_name: None,
             process_exe: None,
             destination: DestinationMatcher::IpExact("1.1.1.1".to_string()),
-            egress_id: None,
             priority: 5.0,
         }
     }
@@ -836,7 +1101,6 @@ mod rule_set_tests {
             process_name: proc.map(str::to_string),
             process_exe: None,
             destination: dest,
-            egress_id: None,
             priority: 0.0,
         }
     }
@@ -893,6 +1157,7 @@ mod rule_set_tests {
                 },
                 Some("f"),
             ),
+            route_rule: None,
         };
         assert!(validate_request(&pending).is_err());
     }
@@ -961,5 +1226,138 @@ mod rule_set_tests {
         };
         let json = serde_json::to_string(&req).unwrap();
         assert_eq!(serde_json::from_str::<ControlRequest>(&json).unwrap(), req);
+    }
+
+    fn route_rule_json() -> serde_json::Value {
+        serde_json::json!({
+            "id": "r1",
+            "destination": "Any",
+            "egress_id": "eg-vpn"
+        })
+    }
+
+    #[test]
+    fn unit_variant_requests_decode_from_bare_strings() {
+        for req in [
+            ControlRequest::ListRules,
+            ControlRequest::ListEgresses,
+            ControlRequest::ListProxies,
+            ControlRequest::ListRuleSets,
+            ControlRequest::ListRouteRules,
+            ControlRequest::Health,
+            ControlRequest::SubscribeToPending,
+        ] {
+            let line = serde_json::to_string(&req).expect("serialize");
+            let decoded = decode_request(&line).expect("decode");
+            assert_eq!(decoded, vec![req]);
+        }
+    }
+
+    #[test]
+    fn legacy_add_rule_with_route_translates_to_allow_plus_route_rule() {
+        let legacy = serde_json::json!({
+            "AddRule": {
+                "id": "old",
+                "enabled": true,
+                "action": "Route",
+                "duration": "Permanent",
+                "process_name": "curl",
+                "destination": {"DomainExact": "example.com"},
+                "egress_id": "eg-vpn",
+                "priority": 3.0
+            }
+        })
+        .to_string();
+        let reqs = decode_request(&legacy).expect("translated");
+        assert_eq!(reqs.len(), 2);
+        match &reqs[0] {
+            ControlRequest::AddRule(rule) => {
+                assert_eq!(rule.action, RuleAction::Allow);
+                assert_eq!(rule.process_name.as_deref(), Some("curl"));
+            }
+            other => panic!("{other:?}"),
+        }
+        match &reqs[1] {
+            ControlRequest::AddRouteRule(route) => {
+                assert_eq!(route.egress_id, "eg-vpn");
+                assert_eq!(route.process_name.as_deref(), Some("curl"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_resolve_pending_with_route_translates_and_plain_resolve_is_rejected() {
+        let legacy = serde_json::json!({
+            "ResolvePendingWithRule": {
+                "pending_id": "p1",
+                "action": "Route",
+                "rule": {
+                    "id": "ui",
+                    "enabled": true,
+                    "action": "Route",
+                    "duration": "UntilRestart",
+                    "process_name": "curl",
+                    "destination": "Any",
+                    "egress_id": "eg-vpn",
+                    "priority": 0.0
+                }
+            }
+        })
+        .to_string();
+        let reqs = decode_request(&legacy).expect("translated");
+        assert!(matches!(
+            &reqs[0],
+            ControlRequest::ResolvePendingWithRule {
+                action: RuleAction::Allow,
+                route_rule: Some(_),
+                ..
+            }
+        ));
+        let rejected = serde_json::json!({
+            "ResolvePending": {"pending_id": "p1", "action": "Route"}
+        })
+        .to_string();
+        assert!(decode_request(&rejected).is_err());
+    }
+
+    #[test]
+    fn route_rule_requests_validate_and_round_trip() {
+        let ok = serde_json::from_value::<ControlRequest>(serde_json::json!({
+            "AddRouteRule": route_rule_json()
+        }))
+        .unwrap();
+        assert_eq!(validate_request(&ok), Ok(()));
+        // A route rule needs an egress and a non-empty id.
+        let no_egress = serde_json::from_value::<ControlRequest>(serde_json::json!({
+            "AddRouteRule": {"id":"r1","destination":"Any","egress_id":" "}
+        }))
+        .unwrap();
+        assert!(validate_request(&no_egress).is_err());
+        let bad_set = serde_json::from_value::<ControlRequest>(serde_json::json!({
+            "AddRouteRule": {"id":"r1","destination":{"RuleSet":{"set_id":"bogus:x"}},"egress_id":"eg"}
+        }))
+        .unwrap();
+        assert!(validate_request(&bad_set).is_err());
+        let pair = serde_json::from_value::<ControlRequest>(serde_json::json!({
+            "ResolvePendingWithRule": {
+                "pending_id": "p1",
+                "action": "Allow",
+                "rule": {
+                    "id": "ui",
+                    "enabled": true,
+                    "action": "Allow",
+                    "duration": "UntilRestart",
+                    "process_name": null,
+                    "destination": "Any",
+                    "priority": 0.0
+                },
+                "route_rule": route_rule_json()
+            }
+        }))
+        .unwrap();
+        assert_eq!(validate_request(&pair), Ok(()));
+        let json = serde_json::to_string(&pair).unwrap();
+        assert_eq!(serde_json::from_str::<ControlRequest>(&json).unwrap(), pair);
     }
 }
