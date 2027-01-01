@@ -8,6 +8,7 @@ mod egress_tab;
 mod helpers;
 mod proxies_tab;
 mod routing_tab;
+mod rule_sets_tab;
 mod rules_filter;
 mod rules_tab;
 mod rules_toolbar;
@@ -121,6 +122,8 @@ pub struct SettingsState {
     pub rule_edit_request: Option<Rule>,
     /// Set by the Edit button in the routing table; drained by observer.
     pub routing_edit_request: Option<core_types::RouteRule>,
+    /// Set by Remove on a rule set row; drained by observer to open the dialog.
+    pub ruleset_remove_request: Option<String>,
 
     /// Rules table filter state — survives tab switches, resets on restart.
     pub rules_filter: rules_filter::RulesFilter,
@@ -130,6 +133,16 @@ pub struct SettingsState {
     pub egress_test_request: Option<Egress>,
     /// Set by Test button in the Targets tab; drained by SettingsApp observer.
     pub target_test_request: Option<core_types::RouteTarget>,
+    /// v2fly catalog cache per file (Rule sets tab). `None` = not downloaded
+    /// yet; `Some(Err)` = last download failed.
+    pub catalog_geoip: Option<Result<crate::rule_set_catalog::Catalog, String>>,
+    pub catalog_geosite: Option<Result<crate::rule_set_catalog::Catalog, String>>,
+    pub catalog_loading_geoip: bool,
+    pub catalog_loading_geosite: bool,
+    /// Per-file filter text over the catalog list (lives on the state so the
+    /// list re-renders on every keystroke).
+    pub catalog_filter_geoip: String,
+    pub catalog_filter_geosite: String,
     /// GUI-only preferences (not daemon policy), loaded once at window open.
     pub preferences: Preferences,
 }
@@ -154,6 +167,13 @@ impl SettingsState {
             proxy_edit_request: None,
             rule_edit_request: None,
             routing_edit_request: None,
+            ruleset_remove_request: None,
+            catalog_geoip: None,
+            catalog_geosite: None,
+            catalog_loading_geoip: false,
+            catalog_loading_geosite: false,
+            catalog_filter_geoip: String::new(),
+            catalog_filter_geosite: String::new(),
             proxy_test_request: None,
             egress_test_request: None,
             target_test_request: None,
@@ -187,6 +207,9 @@ pub struct SettingsApp {
     /// Explain tab inputs.
     explain_app_input: Entity<InputState>,
     explain_dest_input: Entity<InputState>,
+    /// Rule sets tab: filter over the downloaded geoip / geosite set lists.
+    catalog_geoip_filter: Entity<InputState>,
+    catalog_geosite_filter: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -421,6 +444,16 @@ impl SettingsApp {
                 }
             }
 
+            // Drain rule-set remove request → open the confirmation dialog.
+            let remove_set = this.state.read(cx).ruleset_remove_request.clone();
+            if let Some(set_id) = remove_set {
+                cx.update_entity(&this.state, |s, _cx| {
+                    s.ruleset_remove_request = None;
+                });
+                this.open_ruleset_remove_dialog(set_id, window, cx);
+                return;
+            }
+
             // Drain target test request from the Targets tab.
             let target_test = this.state.read(cx).target_test_request.clone();
             if let Some(target) = target_test {
@@ -434,6 +467,37 @@ impl SettingsApp {
             cx.notify();
         })
         .detach();
+
+        let catalog_geoip_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter sets…"));
+        let catalog_geosite_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter sets…"));
+        for (input, key) in [
+            (&catalog_geoip_filter, true),
+            (&catalog_geosite_filter, false),
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                move |this, _, event: &gpui_component::input::InputEvent, _, cx| {
+                    if let gpui_component::input::InputEvent::Change = event {
+                        let text = if key {
+                            this.catalog_geoip_filter.read(cx).value().to_string()
+                        } else {
+                            this.catalog_geosite_filter.read(cx).value().to_string()
+                        };
+                        cx.update_entity(&this.state, |s, cx| {
+                            if key {
+                                s.catalog_filter_geoip = text;
+                            } else {
+                                s.catalog_filter_geosite = text;
+                            }
+                            cx.notify();
+                        });
+                    }
+                },
+            ));
+        }
 
         // Initial fetch
         let weak_refresh = weak.clone();
@@ -454,6 +518,8 @@ impl SettingsApp {
             routing_table,
             explain_app_input,
             explain_dest_input,
+            catalog_geoip_filter,
+            catalog_geosite_filter,
             _subscriptions: subscriptions,
         }
     }
@@ -961,8 +1027,9 @@ impl SettingsApp {
                             if set_options.is_empty() {
                                 el.child(
                                     Label::new(
-                                        "No rule sets imported. Run `netkeep-cli ruleset \
-                                         update --kind geoip|geosite --name <id> --file <path>`.",
+                                        "No rule sets imported. Open Settings → Rule sets, \
+                                         download geoip.dat or dlc.dat (geosite), and \
+                                         import the set you need.",
                                     )
                                     .text_size(px(11.))
                                     .text_color(colors::muted()),
@@ -2998,6 +3065,114 @@ impl SettingsApp {
         });
     }
 
+    // ── Rule sets tab ──────────────────────────────────────────────────────
+
+    /// Confirmation dialog before removing a set: names the rules that use it
+    /// so the user knows what starts failing closed.
+    fn open_ruleset_remove_dialog(
+        &mut self,
+        set_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (access_uses, routing_uses) =
+            rule_sets_tab::rules_using_set(self.state.read(cx), &set_id);
+        let socket_path = self.state.read(cx).socket_path.clone();
+        let state_weak = self.state.downgrade();
+        let id_for_ui = set_id.clone();
+        window.open_dialog(cx, move |dialog, _, _cx| {
+            let id_send = set_id.clone();
+            let sock = socket_path.clone();
+            let weak = state_weak.clone();
+            dialog
+                .p(px(0.))
+                .close_button(false)
+                .title(modal_header("🗑", "REMOVE RULE SET"))
+                .w(px(520.))
+                .button_props(
+                    gpui_component::dialog::DialogButtonProps::default()
+                        .ok_text("Remove")
+                        .cancel_text("Cancel"),
+                )
+                .footer(
+                    h_flex()
+                        .px(px(16.))
+                        .py(px(8.))
+                        .gap(px(8.))
+                        .justify_end()
+                        .child(
+                            action_btn("ruleset-remove-cancel", "Cancel", colors::muted())
+                                .on_click(|_, win, cx| {
+                                    win.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            action_btn(
+                                format!("ruleset-remove-confirm-{id_for_ui}"),
+                                "Remove",
+                                colors::error(),
+                            )
+                            .on_click(move |_, win, cx| {
+                                win.close_dialog(cx);
+                                let id_send = id_send.clone();
+                                let sock = sock.clone();
+                                let sock_after = sock.clone();
+                                let weak = weak.clone();
+                                cx.spawn(async move |cx| {
+                                    let res = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            daemon::send_request(
+                                                &sock,
+                                                &ControlRequest::DeleteRuleSet { name: id_send },
+                                            )
+                                        })
+                                        .await;
+                                    weak.update(cx, |s, cx| {
+                                        if let Ok(ControlResponse::Error(msg)) = &res {
+                                            s.status =
+                                                Some(format!("remove rule set failed: {msg}"));
+                                        }
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                    fetch_and_apply(weak, &sock_after, cx).await;
+                                })
+                                .detach();
+                            }),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .px(px(16.))
+                        .py(px(14.))
+                        .gap(px(8.))
+                        .child(Label::new(format!("Remove {id_for_ui}?")).text_size(px(13.)))
+                        .when(access_uses + routing_uses > 0, |el| {
+                            el.child(
+                                Label::new(format!(
+                                    "It is used by {access_uses} access rule(s) and \
+                                     {routing_uses} routing rule(s). After removal those \
+                                     rules match nothing: access rules fail closed (Deny) \
+                                     and routing rules fall through to the next rule or the \
+                                     default exit."
+                                ))
+                                .text_size(px(11.))
+                                .text_color(colors::error()),
+                            )
+                        })
+                        .child(
+                            Label::new(
+                                "The file the daemon copied under its data directory is \
+                                 removed as well.",
+                            )
+                            .text_size(px(11.))
+                            .text_color(colors::muted()),
+                        ),
+                )
+        });
+    }
+
     // ── Explain tab ────────────────────────────────────────────────────────
 
     /// Send `ControlRequest::Explain` for the values in the Explain tab's
@@ -3584,10 +3759,10 @@ impl SettingsApp {
                                                     if set_chips.is_empty() {
                                                         el.child(
                                                             Label::new(
-                                                                "No rule sets imported. Run \
-                                                             `netkeep-cli ruleset update ...` \
-                                                             to import a geoip.dat or \
-                                                             geosite.dat file.",
+                                                                "No rule sets imported. Open \
+                                                             Settings → Rule sets, download \
+                                                             geoip.dat or dlc.dat (geosite), \
+                                                             and import the set you need.",
                                                             )
                                                             .text_size(px(11.))
                                                             .text_color(colors::muted()),
@@ -3725,59 +3900,6 @@ impl SettingsApp {
     // ── Render ─────────────────────────────────────────────────────────────
 }
 
-/// Read-only list of imported rule sets for the Settings → Rule sets tab.
-fn rule_sets_list(rows: &[control_api::RuleSetStatusRecord]) -> gpui::AnyElement {
-    if rows.is_empty() {
-        return Label::new("No rule sets imported yet.")
-            .text_size(px(12.))
-            .text_color(colors::muted())
-            .into_any_element();
-    }
-    let mut list = v_flex().gap(px(4.));
-    for row in rows {
-        let digest: String = row.meta.digest.chars().take(12).collect();
-        let status_color = match row.status.as_str() {
-            "loaded" => colors::primary(),
-            _ => colors::error(),
-        };
-        let detail = row
-            .detail
-            .clone()
-            .map(|d| format!(" — {d}"))
-            .unwrap_or_default();
-        list = list.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(Label::new(row.meta.id.clone()).text_size(px(12.)))
-                .child(
-                    Label::new(format!(
-                        "{} · {} entries",
-                        row.meta.format.as_str(),
-                        row.meta.entry_count
-                    ))
-                    .text_size(px(11.))
-                    .text_color(colors::muted()),
-                )
-                .child(
-                    Label::new(format!("digest {digest}"))
-                        .text_size(px(11.))
-                        .text_color(colors::muted()),
-                )
-                .child(
-                    Label::new(format!(
-                        "updated {} · {}{detail}",
-                        row.meta.updated_at_secs, row.status
-                    ))
-                    .text_size(px(11.))
-                    .text_color(status_color),
-                ),
-        );
-    }
-    list.into_any_element()
-}
-
 impl Render for SettingsApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_tables(cx);
@@ -3824,6 +3946,15 @@ impl Render for SettingsApp {
                     s.active_tab = tab;
                     cx.notify();
                 });
+                if tab == SettingsTab::RuleSets {
+                    let weak = this.state.downgrade();
+                    rule_sets_tab::load_catalog_cache(
+                        weak.clone(),
+                        core_types::RuleSetFormat::Geoip,
+                        cx,
+                    );
+                    rule_sets_tab::load_catalog_cache(weak, core_types::RuleSetFormat::Geosite, cx);
+                }
             }))
             .child(Tab::new().label("Access"))
             .child(Tab::new().label("Routing"))
@@ -4110,23 +4241,67 @@ impl Render for SettingsApp {
                 .bordered(true)
                 .into_any_element(),
             SettingsTab::RuleSets => {
-                let rows = self.state.read(cx).rule_sets.clone();
+                let (rows, geoip_filter, geosite_filter) = {
+                    let st = self.state.read(cx);
+                    (
+                        st.rule_sets.clone(),
+                        st.catalog_filter_geoip.clone(),
+                        st.catalog_filter_geosite.clone(),
+                    )
+                };
+                let weak = self.state.downgrade();
+                let (geoip_catalog, geosite_catalog, loading_geoip, loading_geosite) = {
+                    let st = self.state.read(cx);
+                    (
+                        st.catalog_geoip.clone(),
+                        st.catalog_geosite.clone(),
+                        st.catalog_loading_geoip,
+                        st.catalog_loading_geosite,
+                    )
+                };
                 v_flex()
                     .id("settings-rule-sets")
                     .flex_1()
+                    .min_h_0()
                     .gap(px(8.))
                     .p(px(12.))
+                    .overflow_y_scrollbar()
+                    .child(rule_sets_tab::rule_sets_callout())
                     .child(
-                        Label::new(
-                            "netkeep does not download rule sets. Import a v2ray geoip.dat or \
-                             geosite.dat file with `netkeep-cli ruleset update --kind geoip|geosite \
-                             --name <id> --file <path>`; the daemon copies it here and records its \
-                             digest, date and entry count.",
-                        )
+                        Label::new(format!(
+                            "IMPORTED · {} {}",
+                            rows.len(),
+                            if rows.len() == 1 { "set" } else { "sets" }
+                        ))
                         .text_size(px(11.))
-                        .text_color(colors::muted()),
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(colors::text()),
                     )
-                    .child(rule_sets_list(&rows))
+                    .child(rule_sets_tab::imported_sets_section(&rows, weak.clone()))
+                    .child(
+                        Label::new("AVAILABLE FROM V2FLY")
+                            .text_size(px(11.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(colors::text()),
+                    )
+                    .child(rule_sets_tab::catalog_source_section(
+                        core_types::RuleSetFormat::Geoip,
+                        geoip_catalog.as_ref(),
+                        loading_geoip,
+                        &rows,
+                        &self.catalog_geoip_filter,
+                        &geoip_filter,
+                        weak.clone(),
+                    ))
+                    .child(rule_sets_tab::catalog_source_section(
+                        core_types::RuleSetFormat::Geosite,
+                        geosite_catalog.as_ref(),
+                        loading_geosite,
+                        &rows,
+                        &self.catalog_geosite_filter,
+                        &geosite_filter,
+                        weak,
+                    ))
                     .into_any_element()
             }
             SettingsTab::General => {

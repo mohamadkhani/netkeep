@@ -77,7 +77,13 @@ apps/gpui/src/settings/
 ├── egress_tab.rs    # EgressDelegate (TableDelegate for egress routes)
 ├── targets_tab.rs   # TargetsDelegate (one row per target: state + Test)
 ├── proxies_tab.rs   # ProxiesDelegate (TableDelegate for proxy configs)
+├── routing_tab.rs   # RoutingDelegate, routing summary line, egress option labels
+├── rule_sets_tab.rs # Rule sets tab: imported sets (Reload / Remove), v2fly catalog, Import
 └── helpers.rs       # fetch_and_apply(), parse_dns_csv(), parse_targets_csv(), route_summary(), route_summary_with_proxy_lookup()
+
+apps/gpui/src/
+├── rule_set_catalog.rs  # v2fly download into user cache, SHA-256 check against release .sha256sum, set list
+└── https.rs             # shared HTTPS GET (rustls, https-only, redirects, body cap) for RDAP and the catalog
 
 apps/gpui/src/components/
 ├── mod.rs           # re-exports all design-system primitives

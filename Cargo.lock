@@ -4435,6 +4435,7 @@ dependencies = [
  "gpui-component-assets",
  "gpui_platform",
  "ksni",
+ "rule-set",
  "rustls",
  "rustls-native-certs",
  "serde",
