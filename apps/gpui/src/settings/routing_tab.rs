@@ -58,7 +58,10 @@ impl RoutingDelegate {
             state_weak,
             socket_path,
             columns: vec![
-                Column::new("rank", "#").width(px(40.)).resizable(false),
+                // Wide enough for the strip + a 4-digit evaluation rank; at
+                // 40px the number pushed the strip to zero width once rules
+                // were reordered far down the list.
+                Column::new("rank", "#").width(px(60.)).resizable(false),
                 Column::new("id", "ID").width(px(90.)),
                 Column::new("app", "App").width(px(130.)),
                 Column::new("destination", "Destination").width(px(200.)),
@@ -215,15 +218,24 @@ impl TableDelegate for RoutingDelegate {
         let rank = route_rank(&self.all_rules, &rule.id, row_ix + 1);
 
         match col_ix {
-            // Rank: restriction strip + order number
+            // Rank: restriction strip + order number. The strip must never
+            // shrink: the cell is a flex row, and a wide rank number used to
+            // squeeze the 4px strip down to nothing.
             0 => h_flex()
                 .gap(px(6.))
                 .items_center()
-                .child(h_flex().w(px(4.)).h(px(16.)).rounded(px(2.)).bg(if dimmed {
-                    colors::muted()
-                } else {
-                    colors::priority_color(rule.priority)
-                }))
+                .child(
+                    h_flex()
+                        .w(px(4.))
+                        .h(px(16.))
+                        .flex_shrink_0()
+                        .rounded(px(2.))
+                        .bg(if dimmed {
+                            colors::muted()
+                        } else {
+                            colors::priority_color(rule.priority)
+                        }),
+                )
                 .child(
                     Label::new(format!("{}", rank))
                         .text_size(px(11.))
