@@ -10,8 +10,11 @@ control-api = { path = "../control-api" }
 decision-engine = { path = "../decision-engine" }
 enforcer = { path = "../enforcer" }
 policy-engine = { path = "../policy-engine" }
+rule-set = { path = "../rule-set" }
 state-store = { path = "../state-store" }
 proxy-client = { path = "../proxy-client" }
 tokio = { version = "1", features = ["sync"] }
 metrics = "0.24"
 
+[dev-dependencies]
+tempfile = "3"

@@ -1,21 +1,38 @@
+pub mod rule_sets;
+
 use control_api::{
     validate_request, ControlRequest, ControlResponse, EgressAlertRecord, PushNotification,
+    RuleSetStatusRecord,
 };
 use core_types::{
-    Egress, EgressAlert, EgressAlertKind, FlowContext, FlowEvent, FlowState, ProcessPriority,
-    RouteTarget, Rule, RuleAction, TargetHealth, TargetState, TransportProtocol,
+    DestinationMatcher, Egress, EgressAlert, EgressAlertKind, FlowContext, FlowEvent, FlowState,
+    ProcessPriority, RouteTarget, Rule, RuleAction, RuleSetFormat, RuleSetMeta, SetMatch,
+    TargetHealth, TargetState, TransportProtocol,
 };
 use decision_engine::{DecisionEngine, DecisionOutcome, OverflowPolicy};
 use enforcer::{FlowDecision, FlowRegistrar};
 use metrics::{counter, histogram};
-use policy_engine::{resolve_action, seed_priority, ResolvedRule};
+use policy_engine::{
+    matching_sets, normalize_set_id, priority_base, resolve_action, seed_priority, ResolvedRule,
+};
+use rule_sets::{parse_entry, SetCache, SetFileLoader};
 use state_store::Repository;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 const POLICY_LOG_DEDUP_SECS: u64 = 300;
+
+/// Wall-clock seconds. Used for `rule_sets.updated_at_secs`, which records
+/// when the file was imported (storage timestamps are epoch seconds).
+fn wall_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PolicyLogKey {
@@ -95,6 +112,12 @@ pub struct ControlService<R: Repository> {
     /// deadline while `tick` has not swept it yet, so neither "is it live" nor
     /// "is it still in the table" answers whether the event exists.
     pending_events_recorded: HashSet<String>,
+    /// Parsed rule sets, loaded lazily on first reference and cached by id.
+    sets: SetCache,
+    /// Directory imported rule-set files are copied into (the directory of
+    /// `NETKEEP_DB_PATH` in the daemon). `None` in tests stores the source
+    /// path as given.
+    rule_set_data_dir: Option<PathBuf>,
 }
 
 /// Stored alert plus when it was last published to subscribers.
@@ -179,6 +202,8 @@ impl<R: Repository> ControlService<R> {
             policy_log_dedup: HashMap::new(),
             egress_alerts: Vec::new(),
             pending_events_recorded: HashSet::new(),
+            sets: SetCache::new(),
+            rule_set_data_dir: None,
         }
     }
 
@@ -339,6 +364,8 @@ impl<R: Repository> ControlService<R> {
             policy_log_dedup: HashMap::new(),
             egress_alerts: Vec::new(),
             pending_events_recorded: HashSet::new(),
+            sets: SetCache::new(),
+            rule_set_data_dir: None,
         }
     }
 
@@ -385,9 +412,189 @@ impl<R: Repository> ControlService<R> {
     /// Pure rule lookup without side effects: no pending registration, no event logging.
     /// Used by the DNS forwarder to find the egress for a `(process, domain)` pair.
     /// Returns `Some((action, egress_id))` for the best matching rule, or `None`.
-    pub fn lookup_rule_only(&self, flow: &FlowContext) -> Option<(RuleAction, Option<String>)> {
-        let resolved = policy_engine::resolve_action(&self.repo.list_rules(), flow)?;
+    pub fn lookup_rule_only(&mut self, flow: &FlowContext) -> Option<(RuleAction, Option<String>)> {
+        let rules = self.repo.list_rules();
+        self.prepare_sets(&rules, self.now_secs);
+        let resolved = resolve_action(&rules, flow, &self.sets)?;
         Some((resolved.action, resolved.egress_id))
+    }
+
+    /// Install the rule-set file loader (tests inject a counting fake).
+    pub fn set_rule_set_loader(&mut self, loader: Box<dyn SetFileLoader>) {
+        self.sets = SetCache::with_loader(loader);
+    }
+
+    /// Directory imported rule-set files are copied into. Without one (unit
+    /// tests) the row stores `source_path` as given.
+    pub fn set_rule_set_data_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.rule_set_data_dir = Some(dir.into());
+    }
+
+    /// Make sure every rule set referenced by `rules` has been through the
+    /// cache (loaded or cached as failed). A **new** failure is counted
+    /// (`netkeep.rule_set.load_failed`) and raised as a
+    /// `RuleSetUnavailable` alert once; the cached error then makes every
+    /// Access rule that uses the set fail closed. Never parses a file on the
+    /// packet path after the first reference.
+    fn prepare_sets(&mut self, rules: &[Rule], now_secs: u64) {
+        let mut ids: Vec<String> = Vec::new();
+        for rule in rules {
+            if let DestinationMatcher::RuleSet { set_id } = &rule.destination {
+                let id = normalize_set_id(set_id).unwrap_or_else(|| set_id.clone());
+                if !self.sets.contains(&id) && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        for id in ids {
+            match self.repo.get_rule_set(&id) {
+                Some(meta) => {
+                    if let Err(err) = self.sets.ensure(&meta) {
+                        self.report_set_failure(&id, err.reason(), now_secs, &meta.source_path);
+                    }
+                }
+                None => {
+                    // No row: cache the miss so the packet path does not hit
+                    // the repository every time. Importing the set
+                    // invalidates this entry.
+                    self.sets.mark_missing(&id);
+                    self.report_set_failure(&id, "missing", now_secs, "");
+                }
+            }
+        }
+    }
+
+    fn report_set_failure(&mut self, set_id: &str, reason: &str, now_secs: u64, detail: &str) {
+        counter!("netkeep.rule_set.load_failed", "reason" => reason.to_string()).increment(1);
+        let detail = if detail.is_empty() {
+            format!("rule set '{set_id}' is {reason}")
+        } else {
+            format!("rule set '{set_id}' is {reason}: {detail}")
+        };
+        self.record_egress_alert(
+            EgressAlert {
+                kind: EgressAlertKind::RuleSetUnavailable,
+                target_id: Some(set_id.to_string()),
+                detail,
+            },
+            now_secs,
+        );
+    }
+
+    /// Loaded sets the flow belongs to (display only; never changes a
+    /// verdict). Consults only sets already in the cache.
+    fn matched_sets_for_flow(&self, flow: &FlowContext) -> Vec<SetMatch> {
+        let loaded: Vec<RuleSetMeta> = self
+            .repo
+            .list_rule_sets()
+            .into_iter()
+            .filter(|meta| self.sets.is_loaded(&meta.id))
+            .collect();
+        matching_sets(
+            &self.sets,
+            &loaded,
+            &flow.destination_ip,
+            flow.destination_domain.as_deref(),
+            flow.domain_source,
+        )
+    }
+
+    fn rule_set_status_record(&self, meta: &RuleSetMeta) -> RuleSetStatusRecord {
+        let status = if self.sets.is_loaded(&meta.id) {
+            ("loaded", None)
+        } else if let Some(err) = self.sets.error_for(&meta.id) {
+            (
+                match err {
+                    policy_engine::SetError::Missing { .. } => "missing",
+                    _ => "corrupt",
+                },
+                Some(match &err {
+                    policy_engine::SetError::Corrupt { reason, .. } => reason.clone(),
+                    other => other.reason().to_string(),
+                }),
+            )
+        } else if !std::path::Path::new(&meta.source_path).exists() {
+            ("missing", Some(format!("{} not found", meta.source_path)))
+        } else {
+            ("unloaded", None)
+        };
+        RuleSetStatusRecord {
+            meta: meta.clone(),
+            status: status.0.to_string(),
+            detail: status.1,
+        }
+    }
+
+    fn upsert_rule_set(&mut self, name: &str, kind: &str, source_path: &str) -> ControlResponse {
+        let Some(format) = RuleSetFormat::parse(kind) else {
+            return ControlResponse::Error(format!("unknown rule set kind {kind:?}"));
+        };
+        let Some(id) = normalize_set_id(name) else {
+            return ControlResponse::Error(format!(
+                "rule set name {name:?} must be `geoip:<code>` or `geosite:<code>`"
+            ));
+        };
+        let bytes = match std::fs::read(source_path) {
+            Ok(b) => b,
+            Err(e) => {
+                return ControlResponse::Error(format!("cannot read {source_path}: {e}"));
+            }
+        };
+        if bytes.len() > rule_set::MAX_FILE_BYTES {
+            return ControlResponse::Error(format!(
+                "file is {} bytes, over the {}-byte cap",
+                bytes.len(),
+                rule_set::MAX_FILE_BYTES
+            ));
+        }
+        // The explicit kind must agree with the parsed shape.
+        if let Err(e) = rule_set::detect_format(&bytes, Some(format)) {
+            return ControlResponse::Error(e);
+        }
+        let mut meta = RuleSetMeta {
+            id: id.clone(),
+            name: id.clone(),
+            format,
+            source_path: String::new(),
+            digest: rule_set::digest_hex(&bytes),
+            entry_count: 0,
+            updated_at_secs: 0,
+        };
+        // Parse the referenced entry itself: it must exist in the file, and
+        // its size is what the UI shows as the entry count (merged IP ranges
+        // for geoip, domain entries for geosite).
+        let loaded = match parse_entry(&meta, &bytes) {
+            Ok(l) => l,
+            Err(e) => return ControlResponse::Error(e.to_string()),
+        };
+        meta.entry_count = rule_sets::set_entry_count(&loaded) as u64;
+        // Copy the file under the daemon's data dir so the source path can
+        // change or vanish without breaking the set. The daemon never
+        // downloads anything; the file is the one the user supplied.
+        let stored_path = if let Some(dir) = &self.rule_set_data_dir {
+            let sets_dir = dir.join("rule-sets");
+            if let Err(e) = std::fs::create_dir_all(&sets_dir) {
+                return ControlResponse::Error(format!(
+                    "cannot create {}: {e}",
+                    sets_dir.display()
+                ));
+            }
+            let target = sets_dir.join(format!("{}.dat", id.replace(':', "-")));
+            if let Err(e) = std::fs::write(&target, &bytes) {
+                return ControlResponse::Error(format!("cannot write {}: {e}", target.display()));
+            }
+            target.to_string_lossy().to_string()
+        } else {
+            source_path.to_string()
+        };
+        meta.source_path = stored_path;
+        meta.updated_at_secs = wall_now_secs();
+        self.repo.upsert_rule_set(&meta);
+        self.sets.insert_loaded(&id, loaded);
+        // The NFQUEUE verdict cache can hold allows decided under the old
+        // index; a changed set invalidates them.
+        self.routing_revision = self.routing_revision.wrapping_add(1);
+        ControlResponse::RuleSetStatus(self.rule_set_status_record(&meta))
     }
 
     /// Resolve the first available `RouteTarget` for a Route action.
@@ -587,6 +794,12 @@ impl<R: Repository> ControlService<R> {
             ControlRequest::TestProxyHttp { .. } => "test_proxy_http",
             ControlRequest::TestProxyDns { .. } => "test_proxy_dns",
             ControlRequest::TestRouteTarget { .. } => "test_route_target",
+            ControlRequest::UpdateRuleSet { .. } => "update_rule_set",
+            ControlRequest::ListRuleSets => "list_rule_sets",
+            ControlRequest::RuleSetStatus { .. } => "rule_set_status",
+            ControlRequest::ReloadRuleSet { .. } => "reload_rule_set",
+            ControlRequest::DeleteRuleSet { .. } => "delete_rule_set",
+            ControlRequest::PendingSets { .. } => "pending_sets",
         };
         counter!("netkeep.control.requests", "type" => request_type).increment(1);
         let handle_start = Instant::now();
@@ -639,8 +852,13 @@ impl<R: Repository> ControlService<R> {
                 ControlResponse::FlowList(self.repo.list_events(limit))
             }
             ControlRequest::RegisterUnknownFlow { flow, now_secs } => {
-                if let Some(resolved) = resolve_action(&self.repo.list_rules(), &flow) {
+                let rules = self.repo.list_rules();
+                self.prepare_sets(&rules, now_secs);
+                if let Some(resolved) = resolve_action(&rules, &flow, &self.sets) {
                     self.log_policy_match(&flow, &resolved, now_secs);
+                    if let Some(err) = &resolved.set_unavailable {
+                        self.report_set_failure(err.set_id(), err.reason(), now_secs, "");
+                    }
                     match resolved.action {
                         RuleAction::Allow | RuleAction::Deny | RuleAction::Route => {
                             let route_target = if resolved.action == RuleAction::Route {
@@ -691,20 +909,31 @@ impl<R: Repository> ControlService<R> {
                         }
                     }
                     DecisionOutcome::Pending(p) => {
+                        // Matched sets are display-only and computed after
+                        // the verdict; they never feed rule matching.
+                        let matched = self.matched_sets_for_flow(&p.flow);
+                        self.decision_engine
+                            .set_pending_matched_sets(&p.id, matched.clone());
+                        let p = self
+                            .decision_engine
+                            .pending_decision(&p.id)
+                            .cloned()
+                            .unwrap_or(*p);
                         // A retransmission reuses the same pending id; see
                         // `record_pending_event_once`.
                         self.record_pending_event_once(&flow, &p, now_secs);
                         self.repo.upsert_pending(&p);
                         // NEW: Send push notification to subscribers
                         let decision = p.clone();
-                        let _ = self.notification_tx.send(PushNotification::PendingCreated {
-                            decision: *decision,
-                        });
+                        let _ = self
+                            .notification_tx
+                            .send(PushNotification::PendingCreated { decision });
                         ControlResponse::PendingCreated {
                             pending_id: p.id,
                             created_at_secs: p.created_at_secs,
                             deadline_at_secs: p.deadline_at_secs,
                             protocol: p.flow.protocol,
+                            matched_sets: matched,
                         }
                     }
                 }
@@ -1048,6 +1277,72 @@ impl<R: Repository> ControlService<R> {
                     "target tests run in the daemon connection handler".to_string(),
                 )
             }
+            ControlRequest::UpdateRuleSet {
+                name,
+                kind,
+                source_path,
+            } => self.upsert_rule_set(&name, &kind, &source_path),
+            ControlRequest::ListRuleSets => {
+                let rows = self.repo.list_rule_sets();
+                let records: Vec<RuleSetStatusRecord> = rows
+                    .iter()
+                    .map(|m| self.rule_set_status_record(m))
+                    .collect();
+                ControlResponse::RuleSetList(records)
+            }
+            ControlRequest::RuleSetStatus { name } => match normalize_set_id(&name)
+                .and_then(|id| self.repo.get_rule_set(&id))
+            {
+                Some(meta) => ControlResponse::RuleSetStatus(self.rule_set_status_record(&meta)),
+                None => ControlResponse::Error(format!("rule set '{name}' not found")),
+            },
+            ControlRequest::ReloadRuleSet { name } => {
+                let Some(meta) = normalize_set_id(&name).and_then(|id| self.repo.get_rule_set(&id))
+                else {
+                    return ControlResponse::Error(format!("rule set '{name}' not found"));
+                };
+                self.sets.invalidate(&meta.id);
+                if let Err(err) = self.sets.ensure(&meta) {
+                    self.report_set_failure(
+                        &meta.id,
+                        err.reason(),
+                        self.now_secs,
+                        &meta.source_path,
+                    );
+                }
+                // A reloaded set changes what the verdict cache decided.
+                self.routing_revision = self.routing_revision.wrapping_add(1);
+                ControlResponse::RuleSetStatus(self.rule_set_status_record(&meta))
+            }
+            ControlRequest::DeleteRuleSet { name } => {
+                let Some(id) = normalize_set_id(&name) else {
+                    return ControlResponse::Error(format!("rule set '{name}' not found"));
+                };
+                if !self.repo.delete_rule_set(&id) {
+                    return ControlResponse::Error(format!("rule set '{name}' not found"));
+                }
+                self.sets.invalidate(&id);
+                self.routing_revision = self.routing_revision.wrapping_add(1);
+                ControlResponse::Ok
+            }
+            ControlRequest::PendingSets { pending_id } => {
+                let Some(decided) = self.decision_engine.pending_decision(&pending_id).cloned()
+                else {
+                    return ControlResponse::Error("pending decision not found".to_string());
+                };
+                // Recompute on demand: the cache may have loaded sets since
+                // the pending was created. Display only.
+                let matched = self.matched_sets_for_flow(&decided.flow);
+                self.decision_engine
+                    .set_pending_matched_sets(&pending_id, matched.clone());
+                if let Some(p) = self.decision_engine.pending_decision(&pending_id).cloned() {
+                    self.repo.upsert_pending(&p);
+                }
+                ControlResponse::PendingSets {
+                    pending_id,
+                    matched_sets: matched,
+                }
+            }
         };
         histogram!("netkeep.control.request.duration", "type" => request_type)
             .record(handle_start.elapsed().as_secs_f64());
@@ -1089,6 +1384,7 @@ impl<R: Repository> ControlService<R> {
         }
 
         let rules = self.repo.list_rules();
+        self.prepare_sets(&rules, self.now_secs);
         let pending = self.decision_engine.list_pending();
         let mut swept: u64 = 0;
         for p in pending {
@@ -1101,10 +1397,10 @@ impl<R: Repository> ControlService<R> {
             // app — including an unattributed pending. Filtering by the
             // answered flow here made the dialog ("any app") and the sweep
             // disagree about who the rule covers.
-            if !policy_engine::rule_matches(installed, &p.flow) {
+            if !policy_engine::rule_matches(installed, &p.flow, &self.sets) {
                 continue;
             }
-            let Some(resolved) = resolve_action(&rules, &p.flow) else {
+            let Some(resolved) = resolve_action(&rules, &p.flow, &self.sets) else {
                 continue;
             };
             if resolved.rule_id != installed.id {
@@ -1234,10 +1530,23 @@ impl<R: Repository> ControlService<R> {
         let existing = self.repo.get_rule(&rule.id);
         match existing {
             Some(prior) => {
-                let was_high = prior.priority >= 7.0;
-                let tier_changed = match process_priority {
-                    ProcessPriority::High => !was_high,
-                    ProcessPriority::Low => was_high,
+                // Compare the stored priority against the ladder bases the
+                // *prior* rule has under each tier (priority_base, not the
+                // old `>= 7.0` heuristic that hard-coded the High slot's
+                // base). Only the process+Any combo has two bases; any other
+                // destination has the same base under both tiers, so its
+                // stored (possibly drag-reordered) priority is kept.
+                let base_high = priority_base(&prior, ProcessPriority::High);
+                let base_low = priority_base(&prior, ProcessPriority::Low);
+                let tier_changed = if base_high == base_low {
+                    false
+                } else {
+                    let stored_in_low_band =
+                        prior.priority >= base_low && prior.priority < base_low + 1.0;
+                    matches!(
+                        (process_priority, stored_in_low_band),
+                        (ProcessPriority::Low, false) | (ProcessPriority::High, true)
+                    )
                 };
                 if tier_changed {
                     let seq = self.repo.next_creation_seq();
@@ -1399,8 +1708,23 @@ impl<R: Repository> FlowRegistrar for ControlService<R> {
     }
 
     fn register(&mut self, flow: FlowContext, now_secs: u64) -> FlowDecision {
-        if let Some(resolved) = resolve_action(&self.repo.list_rules(), &flow) {
+        let rules = self.repo.list_rules();
+        self.prepare_sets(&rules, now_secs);
+        if let Some(resolved) = resolve_action(&rules, &flow, &self.sets) {
             self.log_policy_match(&flow, &resolved, now_secs);
+            if let Some(err) = &resolved.set_unavailable {
+                // The winning Access rule names a set that cannot be
+                // evaluated: fail closed (drop) under its own reason, and
+                // raise the alert once per load failure.
+                self.report_set_failure(err.set_id(), err.reason(), now_secs, "");
+                counter!(
+                    "netkeep.control.immediate_verdicts",
+                    "action" => "rule_set_unavailable"
+                )
+                .increment(1);
+                self.record_event(&flow, FlowState::Denied, now_secs);
+                return FlowDecision::RuleSetUnavailable;
+            }
             match resolved.action {
                 RuleAction::Allow | RuleAction::Deny | RuleAction::Route => {
                     // `Ask` is the only other variant, so these two wrappers
@@ -1471,6 +1795,15 @@ impl<R: Repository> FlowRegistrar for ControlService<R> {
             }
             DecisionOutcome::Pending(p) => {
                 counter!("netkeep.control.pending_created").increment(1);
+                // Display-only membership, computed after the verdict.
+                let matched = self.matched_sets_for_flow(&p.flow);
+                self.decision_engine
+                    .set_pending_matched_sets(&p.id, matched);
+                let p = self
+                    .decision_engine
+                    .pending_decision(&p.id)
+                    .cloned()
+                    .unwrap_or(*p);
                 self.record_pending_event_once(&flow, &p, now_secs);
                 self.repo.upsert_pending(&p);
                 FlowDecision::Pending {
@@ -1494,7 +1827,7 @@ mod tests {
         FlowState, ProcessPriority, RouteTarget, Rule, RuleAction, RuleDuration, TargetState,
         TransportProtocol,
     };
-    use state_store::{InMemoryRuleRepository, ProxyRepository};
+    use state_store::{InMemoryRuleRepository, ProxyRepository, RuleSetRepository};
     use std::sync::Arc;
 
     use super::{
@@ -3230,5 +3563,515 @@ mod tests {
             port: 443,
         });
         assert!(matches!(response, ControlResponse::Error(_)));
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule sets (A5/A7/A11)
+    // -----------------------------------------------------------------------
+
+    use crate::rule_sets::{LoadedSet, SetCache, SetFileLoader};
+    use core_types::{RuleSetFormat, RuleSetMeta};
+    use policy_engine::SetIndex;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Arc as StdArc;
+
+    /// Counting loader over in-memory files keyed by `source_path`.
+    struct CountingLoader {
+        files: std::cell::RefCell<std::collections::HashMap<String, Vec<u8>>>,
+        reads: StdArc<AtomicUsize>,
+    }
+
+    impl SetFileLoader for CountingLoader {
+        fn read(&self, meta: &RuleSetMeta) -> Result<Vec<u8>, String> {
+            self.reads.fetch_add(1, AtomicOrdering::SeqCst);
+            self.files
+                .borrow()
+                .get(&meta.source_path)
+                .cloned()
+                .ok_or_else(|| format!("{}: not found", meta.source_path))
+        }
+    }
+
+    fn geoip_fixture() -> Vec<u8> {
+        use rule_set::encode::{cidr, geoip_file};
+        geoip_file(&[
+            ("IR", vec![cidr("5.144.130.0".parse().unwrap(), 24)]),
+            ("US", vec![cidr("8.8.8.0".parse().unwrap(), 24)]),
+        ])
+    }
+
+    fn geosite_fixture() -> Vec<u8> {
+        use rule_set::encode::{domain, geosite_file};
+        geosite_file(&[("IR", vec![domain(2, "digikala.com")])])
+    }
+
+    fn ruleset_meta(id: &str, format: RuleSetFormat, path: &str) -> RuleSetMeta {
+        RuleSetMeta {
+            id: id.to_string(),
+            name: id.to_string(),
+            format,
+            source_path: path.to_string(),
+            digest: "d".to_string(),
+            entry_count: 1,
+            updated_at_secs: 0,
+        }
+    }
+
+    fn service_with_sets(
+        files: Vec<(&str, RuleSetMeta, Vec<u8>)>,
+    ) -> (ControlService<InMemoryRuleRepository>, StdArc<AtomicUsize>) {
+        let reads = StdArc::new(AtomicUsize::new(0));
+        let loader = CountingLoader {
+            files: std::cell::RefCell::new(
+                files
+                    .iter()
+                    .map(|(path, _, bytes)| (path.to_string(), bytes.clone()))
+                    .collect(),
+            ),
+            reads: StdArc::clone(&reads),
+        };
+        let mut repo = InMemoryRuleRepository::default();
+        for (_, meta, _) in &files {
+            repo.upsert_rule_set(meta);
+        }
+        let mut service = ControlService::new(repo);
+        service.set_rule_set_loader(Box::new(loader));
+        (service, reads)
+    }
+
+    fn set_rule(id: &str, action: RuleAction, process: &str, set_id: &str) -> Rule {
+        let mut r = mk_rule(id);
+        r.action = action;
+        r.process_name = Some(process.to_string());
+        r.destination = DestinationMatcher::RuleSet {
+            set_id: set_id.to_string(),
+        };
+        r
+    }
+
+    #[test]
+    fn referenced_set_loads_once_and_unreferenced_is_never_parsed() {
+        let (mut service, reads) = service_with_sets(vec![
+            (
+                "/sets/geoip.dat",
+                ruleset_meta("geoip:ir", RuleSetFormat::Geoip, "/sets/geoip.dat"),
+                geoip_fixture(),
+            ),
+            (
+                "/sets/geosite.dat",
+                ruleset_meta("geosite:ir", RuleSetFormat::Geosite, "/sets/geosite.dat"),
+                geosite_fixture(),
+            ),
+        ]);
+        service.handle(ControlRequest::AddRule(set_rule(
+            "deny-ir",
+            RuleAction::Deny,
+            "firefox",
+            "geoip:ir",
+        )));
+        let mut flow = mk_flow();
+        flow.process_name = Some("firefox".into());
+        flow.destination_ip = "5.144.130.7".into();
+        for _ in 0..3 {
+            assert_eq!(
+                service.register(flow.clone(), 1000),
+                FlowDecision::Immediate(RuleAction::Deny, None)
+            );
+        }
+        assert_eq!(
+            reads.load(AtomicOrdering::SeqCst),
+            1,
+            "the referenced set is parsed once and cached"
+        );
+        // The unreferenced geosite set was never read.
+        assert!(!service.sets.is_loaded("geosite:ir"));
+        // A non-member IP does not match.
+        flow.destination_ip = "1.1.1.1".into();
+        assert!(matches!(
+            service.register(flow, 1001),
+            FlowDecision::Pending { .. }
+        ));
+    }
+
+    #[test]
+    fn corrupt_set_denies_flow_and_raises_alert_instead_of_falling_through() {
+        let (mut service, _reads) = service_with_sets(vec![(
+            "/sets/bad.dat",
+            ruleset_meta("geoip:ir", RuleSetFormat::Geoip, "/sets/bad.dat"),
+            b"not a protobuf".to_vec(),
+        )]);
+        // An Allow over the set must still decide: it denies.
+        service.handle(ControlRequest::AddRule(set_rule(
+            "allow-ir",
+            RuleAction::Allow,
+            "firefox",
+            "geoip:ir",
+        )));
+        let mut flow = mk_flow();
+        flow.process_name = Some("firefox".into());
+        flow.destination_ip = "5.144.130.7".into();
+        assert_eq!(
+            service.register(flow.clone(), 1000),
+            FlowDecision::RuleSetUnavailable
+        );
+        assert!(
+            service
+                .egress_alert_records()
+                .iter()
+                .any(|r| r.kind == EgressAlertKind::RuleSetUnavailable
+                    && r.target_id.as_deref() == Some("geoip:ir")),
+            "a broken set raises a RuleSetUnavailable alert"
+        );
+        // The same flow via the control API gets the same fail-closed Deny.
+        let response = service.handle(ControlRequest::RegisterUnknownFlow {
+            flow,
+            now_secs: 1001,
+        });
+        assert_eq!(
+            response,
+            ControlResponse::ImmediateVerdict {
+                action: RuleAction::Deny,
+                route_target: None
+            }
+        );
+    }
+
+    #[test]
+    fn missing_set_row_denies_and_alerts() {
+        let (mut service, _reads) = service_with_sets(vec![]);
+        service.handle(ControlRequest::AddRule(set_rule(
+            "deny-missing",
+            RuleAction::Allow,
+            "firefox",
+            "geosite:nope",
+        )));
+        let mut flow = mk_flow();
+        flow.process_name = Some("firefox".into());
+        assert_eq!(
+            service.register(flow, 1000),
+            FlowDecision::RuleSetUnavailable
+        );
+        assert!(service
+            .egress_alert_records()
+            .iter()
+            .any(|r| r.kind == EgressAlertKind::RuleSetUnavailable));
+    }
+
+    #[test]
+    fn update_bumps_routing_revision_and_reload_switches_verdict() {
+        let (mut service, _reads) = service_with_sets(vec![(
+            "/sets/geoip.dat",
+            ruleset_meta("geoip:ir", RuleSetFormat::Geoip, "/sets/geoip.dat"),
+            geoip_fixture(),
+        )]);
+        service.handle(ControlRequest::AddRule(set_rule(
+            "deny-ir",
+            RuleAction::Deny,
+            "firefox",
+            "geoip:ir",
+        )));
+        let mut flow = mk_flow();
+        flow.process_name = Some("firefox".into());
+        flow.destination_ip = "5.144.130.7".into();
+        assert!(matches!(
+            service.register(flow.clone(), 1000),
+            FlowDecision::Immediate(RuleAction::Deny, _)
+        ));
+        let before = service.routing_revision;
+        // Updating the set bumps the revision so cached verdicts re-resolve.
+        let path = write_temp("geoip:ir.dat", &geoip_fixture());
+        let response = service.handle(ControlRequest::UpdateRuleSet {
+            name: "geoip:ir".into(),
+            kind: "geoip".into(),
+            source_path: path,
+        });
+        assert!(
+            matches!(response, ControlResponse::RuleSetStatus(_)),
+            "update returns status, got {response:?}"
+        );
+        assert!(
+            service.routing_revision > before,
+            "update bumps routing_revision"
+        );
+
+        // Deleting the set row makes the Access rule fail closed.
+        let response = service.handle(ControlRequest::DeleteRuleSet {
+            name: "geoip:ir".into(),
+        });
+        assert_eq!(response, ControlResponse::Ok);
+        assert_eq!(
+            service.register(flow, 1001),
+            FlowDecision::RuleSetUnavailable
+        );
+    }
+
+    fn write_temp(name: &str, bytes: &[u8]) -> String {
+        let dir = std::env::temp_dir().join(format!("netkeep-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn update_rule_set_rejects_mismatched_kind_and_copies_under_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = InMemoryRuleRepository::default();
+        repo.upsert_rule_set(&ruleset_meta("geoip:ir", RuleSetFormat::Geoip, ""));
+        let mut service = ControlService::new(repo);
+        service.set_rule_set_data_dir(dir.path());
+        let src = write_temp("update-ir.dat", &geoip_fixture());
+        let bad = service.handle(ControlRequest::UpdateRuleSet {
+            name: "geoip:ir".into(),
+            kind: "geosite".into(),
+            source_path: src.clone(),
+        });
+        assert!(matches!(bad, ControlResponse::Error(_)));
+        let good = service.handle(ControlRequest::UpdateRuleSet {
+            name: "geoip:ir".into(),
+            kind: "geoip".into(),
+            source_path: src,
+        });
+        let ControlResponse::RuleSetStatus(record) = good else {
+            panic!("expected status, got {good:?}");
+        };
+        assert_eq!(record.status, "loaded");
+        assert_eq!(record.meta.digest.len(), 64);
+        assert_eq!(record.meta.entry_count, 1);
+        assert!(record.meta.source_path.contains("rule-sets/geoip-ir.dat"));
+        assert!(std::path::Path::new(&record.meta.source_path).exists());
+    }
+
+    #[test]
+    fn rule_set_without_process_is_rejected_and_destination_kind_validated() {
+        let mut service = ControlService::new(InMemoryRuleRepository::default());
+        let mut no_proc = mk_rule("no-proc");
+        no_proc.destination = DestinationMatcher::RuleSet {
+            set_id: "geoip:ir".into(),
+        };
+        assert!(matches!(
+            service.handle(ControlRequest::AddRule(no_proc)),
+            ControlResponse::Error(_)
+        ));
+        let mut bad_prefix = set_rule("bad", RuleAction::Deny, "firefox", "evil:ir");
+        bad_prefix.process_name = Some("firefox".into());
+        assert!(matches!(
+            service.handle(ControlRequest::AddRule(bad_prefix)),
+            ControlResponse::Error(_)
+        ));
+        let ok = set_rule("ok", RuleAction::Deny, "firefox", "geoip:ir");
+        assert_eq!(
+            service.handle(ControlRequest::AddRule(ok)),
+            ControlResponse::Ok
+        );
+    }
+
+    #[test]
+    fn ruleset_rule_seeds_the_new_ladder_slot() {
+        let mut service = ControlService::new(InMemoryRuleRepository::default());
+        service.handle(ControlRequest::AddRule(set_rule(
+            "rs",
+            RuleAction::Deny,
+            "firefox",
+            "geoip:ir",
+        )));
+        let ControlResponse::RuleList(rules) = service.handle(ControlRequest::ListRules) else {
+            panic!()
+        };
+        assert!(
+            (8.0..9.0).contains(&rules[0].priority),
+            "got {}",
+            rules[0].priority
+        );
+    }
+
+    #[test]
+    fn pending_carries_matched_sets_but_verdict_is_unchanged() {
+        // Same pending flow, once with loaded sets and once without: the
+        // verdict must be identical (sets are display-only).
+        let (mut with_sets, _) = service_with_sets(vec![
+            (
+                "/sets/geoip.dat",
+                ruleset_meta("geoip:ir", RuleSetFormat::Geoip, "/sets/geoip.dat"),
+                geoip_fixture(),
+            ),
+            (
+                "/sets/geosite.dat",
+                ruleset_meta("geosite:ir", RuleSetFormat::Geosite, "/sets/geosite.dat"),
+                geosite_fixture(),
+            ),
+        ]);
+        let mut without_sets = ControlService::new(InMemoryRuleRepository::default());
+        // Both sets become loaded lazily once a rule references them (the
+        // dialog shows only loaded sets). The rules target another app so the
+        // test flow still opens a pending decision.
+        for set_id in ["geoip:ir", "geosite:ir"] {
+            with_sets.handle(ControlRequest::AddRule(set_rule(
+                &format!("prime-{set_id}"),
+                RuleAction::Deny,
+                "other-app",
+                set_id,
+            )));
+        }
+        let mut probe = mk_flow();
+        probe.process_name = Some("other-app".into());
+        probe.destination_ip = "1.1.1.1".into();
+        let _ = with_sets.register(probe, 999);
+        assert!(with_sets.sets.is_loaded("geoip:ir"));
+        assert!(with_sets.sets.is_loaded("geosite:ir"));
+
+        let mut flow = mk_flow();
+        flow.destination_ip = "5.144.130.7".into();
+        flow.destination_domain = Some("www.digikala.com".into());
+        flow.domain_source = DomainSource::Sni;
+        // The priming rules name another process, so this flow is unmatched.
+        without_sets.handle(ControlRequest::AddRule(set_rule(
+            "prime-other",
+            RuleAction::Deny,
+            "other-app",
+            "geoip:ir",
+        )));
+
+        let v1 = with_sets.register(flow.clone(), 1000);
+        let v2 = without_sets.register(flow.clone(), 1000);
+        assert!(matches!(v1, FlowDecision::Pending { .. }));
+        assert!(matches!(v2, FlowDecision::Pending { .. }));
+        // The pending ids differ (the with-sets service created one probe
+        // pending first); the variant and deadline are what the verdict is.
+        let (
+            FlowDecision::Pending {
+                deadline_at_secs: d1,
+                ..
+            },
+            FlowDecision::Pending {
+                deadline_at_secs: d2,
+                ..
+            },
+        ) = (v1.clone(), v2.clone())
+        else {
+            unreachable!()
+        };
+        assert_eq!(d1, d2, "verdict unchanged by loaded sets");
+
+        let pending = with_sets.decision_engine.list_pending();
+        let p: Vec<_> = pending
+            .iter()
+            .filter(|p| p.flow.destination_ip == "5.144.130.7")
+            .collect();
+        assert_eq!(p.len(), 1);
+        let ids: Vec<&str> = p[0]
+            .matched_sets
+            .iter()
+            .map(|m| m.set_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["geoip:ir", "geosite:ir"]);
+        assert!(p[0].matched_sets.iter().all(|m| m.entry_count > 0));
+
+        // handle() path carries the list on PendingCreated too.
+        let response = with_sets.handle(ControlRequest::RegisterUnknownFlow {
+            flow,
+            now_secs: 1002,
+        });
+        match response {
+            ControlResponse::PendingCreated { matched_sets, .. } => {
+                assert_eq!(matched_sets.len(), 2);
+            }
+            other => panic!("expected PendingCreated, got {other:?}"),
+        }
+        // PendingSets recomputes without touching the verdict.
+        let pending_id = p[0].id.clone();
+        let response = with_sets.handle(ControlRequest::PendingSets {
+            pending_id: pending_id.clone(),
+        });
+        assert!(matches!(response, ControlResponse::PendingSets { .. }));
+    }
+
+    #[test]
+    fn dns_only_domain_pending_carries_no_geosite_match() {
+        let (mut service, _) = service_with_sets(vec![(
+            "/sets/geosite.dat",
+            ruleset_meta("geosite:ir", RuleSetFormat::Geosite, "/sets/geosite.dat"),
+            geosite_fixture(),
+        )]);
+        // Force the set into the cache via a rule reference.
+        service.handle(ControlRequest::AddRule(set_rule(
+            "deny-ir",
+            RuleAction::Deny,
+            "other-app",
+            "geosite:ir",
+        )));
+        // Pre-load by evaluating a flow that triggers prepare_sets.
+        let mut probe = mk_flow();
+        probe.process_name = Some("other-app".into());
+        probe.destination_domain = Some("x.example".into());
+        let _ = service.register(probe, 1000);
+        assert!(service.sets.is_loaded("geosite:ir"));
+
+        let mut flow = mk_flow();
+        flow.destination_domain = Some("www.digikala.com".into());
+        flow.domain_source = DomainSource::Dns;
+        let _ = service.register(flow.clone(), 1001);
+        let pending = service.decision_engine.list_pending();
+        let found = pending
+            .iter()
+            .find(|p| p.flow.destination_domain.as_deref() == Some("www.digikala.com"))
+            .expect("pending");
+        assert!(
+            found.matched_sets.is_empty(),
+            "a DNS-only name must not yield a domain set"
+        );
+    }
+
+    /// A flow in a TLS SYN carrying only a DNS name is deferred before any
+    /// rule is evaluated, so a geosite Access rule can never decide it.
+    #[test]
+    fn dns_only_domain_defers_syn_even_with_a_geosite_rule() {
+        let (mut service, _) = service_with_sets(vec![(
+            "/sets/geosite.dat",
+            ruleset_meta("geosite:ir", RuleSetFormat::Geosite, "/sets/geosite.dat"),
+            geosite_fixture(),
+        )]);
+        service.handle(ControlRequest::AddRule(set_rule(
+            "allow-ir",
+            RuleAction::Allow,
+            "firefox",
+            "geosite:ir",
+        )));
+        let mut flow = mk_flow();
+        flow.process_name = Some("firefox".into());
+        flow.destination_domain = Some("www.digikala.com".into());
+        flow.domain_source = DomainSource::Dns;
+        flow.tcp_syn = true;
+        assert!(matches!(
+            service.register(flow, 1000),
+            FlowDecision::DeferSni
+        ));
+    }
+
+    #[test]
+    fn set_cache_lookup_semantics() {
+        let mut cache = SetCache::new();
+        assert!(matches!(
+            cache.available("geoip:ir"),
+            Err(policy_engine::SetError::Missing { .. })
+        ));
+        cache.insert_loaded(
+            "geoip:ir",
+            LoadedSet::Geoip(
+                rule_set::parse_geoip(&geoip_fixture())
+                    .unwrap()
+                    .get("ir")
+                    .unwrap()
+                    .clone(),
+            ),
+        );
+        assert!(cache.available("geoip:ir").is_ok());
+        assert_eq!(cache.contains_ip("geoip:ir", "5.144.130.7"), Ok(true));
+        assert_eq!(cache.contains_ip("geoip:ir", "1.1.1.1"), Ok(false));
+        // Domain lookup against an IP set is a kind error, not "no match".
+        assert!(matches!(
+            cache.contains_domain("geoip:ir", "x.com"),
+            Err(policy_engine::SetError::WrongKind { .. })
+        ));
     }
 }
