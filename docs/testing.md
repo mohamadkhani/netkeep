@@ -18,6 +18,8 @@ Every unit is testable in isolation. All OS/system effects behind traits. No rul
 | `ProcessResolver` | Process lookup via /proc | `FakeProcessResolver` |
 | `DnsSniResolver` | Domain inference | fake lookups |
 | `NftablesBootstrap` | nftables programming | `FakeBootstrap` (success/fail modes) |
+| `SetIndex` | loaded rule-set lookups (`policy-engine`) | `NoSets`, `FakeSetIndex` (policy-engine tests), `SetCache` over a counting `SetFileLoader` (control-service tests) |
+| `RuleSetRepository` | `rule_sets` rows | in-memory `HashMap` (`InMemoryRuleRepository`) |
 
 ## Unit Test Matrix
 
@@ -39,6 +41,27 @@ Every unit is testable in isolation. All OS/system effects behind traits. No rul
 - [x] **unknown-process + any destination** → no process-pinned rule matches (`unknown_process_never_matches_a_process_rule`)
 - [x] **unknown-process safety negatives:** wildcard / `Any` / CIDR / exact rules do **not** apply when the flow's process is unknown
 - [x] known-process *mismatch* (different name) still does not match a specific rule
+
+### `rule-set` (crate)
+- [x] geoip: two-country fixture; IPv4 and IPv6 lookups; IPv4-mapped IPv6 folds into v4 (`ipv6_and_mapped_lookups`, `range_boundaries_and_mapped_v4`)
+- [x] geosite: RootDomain (apex, one-level, multi-level, `notexample.com` negative), Full (exact only), Regex (`geosite_one_of_each_type`, `domains_case_insensitive_and_full_vs_suffix`)
+- [x] truncated buffer is an error with no partial set (`truncated_buffer_is_an_error_with_no_partial_set`)
+- [x] unknown fields are skipped by wire type (`unknown_fields_are_skipped`); bad wire type rejected (`bad_wire_type_is_rejected`)
+- [x] inverted geoip entry rejected with the entry name (`inverted_geoip_is_rejected`)
+- [x] regex count cap: at cap accepted, over cap rejected (`regex_over_cap_...`)
+- [x] regex length cap: over length rejected, exactly at cap reaches compilation (`regex_over_length_is_rejected`)
+- [x] Plain domain entries rejected (`plain_domain_is_rejected`)
+- [x] adjacent range merging (`adjacent_ranges_merge`)
+
+### `policy-engine` — rule sets
+- [x] RuleSet IP and domain match / non-match against a `FakeSetIndex` (`ruleset_ip_match_and_non_match`, `ruleset_domain_match_and_non_match`)
+- [x] missing or corrupt set on an Access rule matches **as Deny** for Allow, Deny and Ask (`missing_or_corrupt_set_on_access_rule_matches_as_deny`)
+- [x] missing set on a Routing rule is skipped and evaluation falls through (`missing_set_on_routing_rule_falls_through`)
+- [x] DNS-only domain never matches a geosite on a TLS SYN (`dns_only_domain_never_matches_geosite_on_tls_syn`)
+- [x] geoip match never fabricates a domain (`geoip_match_never_fabricates_domain`)
+- [x] ladder base 8 for process + RuleSet, `seed_priority` containment (`ruleset_ladder_base_and_seed_containment`)
+- [x] process-required helper (`ruleset_without_process_is_rejected_by_helper`)
+- [x] `matching_sets` display-only semantics; loaded sets only (`matching_sets_display_only_semantics`)
 
 ### `decision-engine`
 - [x] unknown flow creates pending decision
@@ -96,6 +119,8 @@ Every unit is testable in isolation. All OS/system effects behind traits. No rul
 - [ ] daemon-not-ready blocks traffic (boot gate)
 
 ### `state-store`
+- [x] `RuleSet` destination round-trip through SQLite (`rule_set_destination_round_trips_through_sqlite`); kind 5 and unknown kind → `None`
+- [x] `rule_sets` round-trip, update replaces digest/date, delete keeps referencing rules (`rule_sets_round_trip_update_and_delete`)
 - [ ] migration bootstrap on empty DB
 - [x] rule insert/read/update/delete
 - [x] flow event append/read
@@ -104,11 +129,30 @@ Every unit is testable in isolation. All OS/system effects behind traits. No rul
 - [ ] concurrent access behavior
 
 ### `control-api` and `cli`
+- [x] geoip:/geosite: parse and round-trip; rule list renders the set id (`apps/cli` tests); RuleSet JSON round-trip; process-required and prefix validation; `matched_sets` serde default
 - [ ] local socket auth/permission checks
 - [x] add/list/delete rules command flow
 - [x] resolve pending decision command flow
 - [x] health status command output contract
 - [ ] malformed request handling
+
+### `control-service` — rule sets (entry point `FlowRegistrar::register`)
+- [x] referenced set loads once; unreferenced set never parsed (`referenced_set_loads_once_and_unreferenced_is_never_parsed`)
+- [x] corrupt set → Access rule denies (RuleSetUnavailable) + alert, both register and `RegisterUnknownFlow` (`corrupt_set_denies_flow_and_raises_alert_instead_of_falling_through`)
+- [x] missing set row → deny + alert
+- [x] update bumps `routing_revision`; delete makes the rule fail closed (`update_bumps_routing_revision_and_reload_switches_verdict`)
+- [x] import copies the file under `<db dir>/rule-sets/`, records digest and entry count; kind mismatch rejected
+- [x] process-less RuleSet rule rejected; unknown prefix rejected
+- [x] pending carries `matched_sets` (display only); verdict unchanged with and without loaded sets; DNS-only name yields no geosite match; `dns_only_domain_defers_syn_even_with_a_geosite_rule`
+- [x] `SetCache` lookup semantics (Missing / WrongKind)
+
+Measured parse/load (2027-01-01, `cargo run --release -p rule-set --example bench`,
+v2fly `geoip.dat` 22.3 MB and `dlc.dat` 2.4 MB from the `release` branches via
+jsdelivr): `geoip.dat` full parse + merge 84–87 ms (`ir` 2,429 ranges, `cn` 9,986,
+`us` 99,179); `dlc.dat` full parse 74–79 ms (`cn` 6,987 domain entries; `ir` is
+empty in this snapshot). 10k lookups: IPv4 `us` 188 µs, domains `cn` 2.6 ms. The
+packet path never parses a file: the cache is filled on first reference, then
+only `IpRanges`/`Domains` lookups run.
 
 ### Recovery / fail-close
 - [ ] boot blocks network until daemon healthy

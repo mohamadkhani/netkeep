@@ -80,6 +80,7 @@ netkeep/
 ├── crates/
 │   ├── core-types/            # Shared types (Rule, Flow, etc.)
 │   ├── policy-engine/         # Rule matching & precedence
+│   ├── rule-set/              # v2ray geoip/geosite .dat parser, ranges & domain search
 │   ├── decision-engine/       # Pending queue + timeout state
 │   ├── flow-classifier/       # Process & domain attribution
 │   ├── enforcer/              # nftables + NFQUEUE integration
@@ -119,7 +120,10 @@ Shared data models, no dependencies on other crates.
 - `ProxyAuth` — {None, Basic{username, password}, Shadowsocks{method, password}}
 - `Egress` — named route entity with an ordered list of `RouteTarget`s; the first available target is used at enforcement time. Bound to a `Rule` via `Rule.egress_id`.
 - `RuleDuration` — {UntilRestart, Permanent}
-- `DestinationMatcher` — {IpExact, Cidr, DomainExact, DomainWildcard, Any} — `Any` matches every destination and is only meaningful alongside a process constraint
+- `DestinationMatcher` — {IpExact, Cidr, DomainExact, DomainWildcard, Any, RuleSet{set_id}} — `Any` matches every destination and is only meaningful alongside a process constraint; `RuleSet` matches destinations belonging to an imported geoip/geosite set (stored as `destination_kind = 5`)
+- `RuleSetFormat` — {Geoip, Geosite} — the two v2ray `.dat` formats phase 1 supports
+- `RuleSetMeta` — one `rule_sets` row: id (`geoip:ir`), format, source path, SHA-256 digest, entry count, updated_at_secs
+- `SetMatch` — {set_id, set_type, entry_count} — a loaded set a flow belongs to (display only on the pending path)
 - `ProcessPriority` — {High, Low} — creation-time ladder slot for `process + Any` rules (bases 7 / 2); defaults to `High`
 - `TransportProtocol` — {Tcp, Udp, Quic, Other}
 
@@ -144,12 +148,21 @@ Rule matching and precedence logic.
 | 11 | process + exact domain | 5 | exact domain |
 | 10 | process + wildcard | 4 | wildcard |
 | 9 | process + CIDR | 3 | CIDR |
-| 7 | process + Any (`High`) | 2 | process + Any (`Low`) |
-| | | 1 | Any (global) |
+| 8 | process + RuleSet | 2 | process + Any (`Low`) |
+| 7 | process + Any (`High`) | 1 | Any (global) |
 
 Deliberate orderings: **wildcard > CIDR** on both axes (a domain wildcard constrains intent more tightly than an IP range), and **IP > domain** (IP match is deterministic; domain match depends on resolution).
 
 `process + Any` has no destination specificity to rank by, so it splits into two creator-chosen slots — `High` (7) or `Low` (2) — via `ProcessPriority`. Plain `AddRule` seeds `High`.
+
+`RuleSet` requires a process constraint (a whole set spans thousands of destinations, so a process-less set rule would match every app) and sits in its own with-process slot below `CIDR` at base 8. `control-api::validate_request` rejects a process-less `RuleSet` rule; `priority_base` still answers 0.0 for such a row so a hand-written one can never outrank a real rule. The tier-change check in `ControlService::add_rule_with_seeded_priority` compares the stored priority against `priority_base` (the old `>= 7.0` heuristic assumed a fixed ladder and mis-classified the new slot).
+
+**Rule-set destinations (`policy-engine::SetIndex`):** `resolve_action`, `rule_matches` and `matching_sets` take `sets: &dyn SetIndex` (`available`, `contains_ip`, `contains_domain`, each fallible with `SetError { Missing, Corrupt, WrongKind }`). `NoSets` is the empty implementation for callers without sets. Fail-closed semantics differ by list:
+
+- **Access rule** whose set is missing or corrupt matches **as Deny**: the flow is dropped (`FlowDecision::RuleSetUnavailable`, counter `netkeep.packets.dropped{reason="rule_set_unavailable"}`, `netkeep.control.immediate_verdicts{action="rule_set_unavailable"}`) and a `RuleSetUnavailable` alert is raised. A Deny over a set never stops denying, and an Allow over a set never silently falls through to the default row.
+- **Routing rule** whose set fails to load is skipped and evaluation falls through to the next rule or the default exit (the access decision already resolved to Allow). Only the access side exists in PR A; the `DestMatch::SetUnavailable` path already handles `RuleAction::Route` as skip.
+- A geoip set matches `destination_ip` only and never fabricates a domain; a geosite set matches only an **in-band** domain (`Sni` / `Host`), so a DNS-only name can never decide a TLS SYN or match a domain set.
+- `matching_sets(sets, loaded, ip, domain, domain_source)` returns the loaded sets a flow belongs to for the decision dialog (`PendingDecision::matched_sets`, `ControlRequest::PendingSets`). Display only: computed after the verdict, never fed back into `resolve_action`.
 
 **Recency fraction:** `seed_priority` adds a fraction derived from a monotonic `creation_seq` (SQLite `rowid`), kept strictly inside `(base, base + 1)` so it can never leak into a neighboring combo's range. Newer rules in the same combo class outrank older ones — newest intent wins. The `% 999` wrap reorders after 999 same-combo rules (accepted tradeoff).
 
@@ -157,10 +170,47 @@ Deliberate orderings: **wildcard > CIDR** on both axes (a domain wildcard constr
 
 **Traits:**
 - `RuleRepository` — mock-friendly interface for rule lookups
+- `SetIndex` — loaded rule-set lookups (`available`, `contains_ip`, `contains_domain`); faked in `policy-engine` tests, implemented by `control-service::rule_sets::SetCache` over the repository in the daemon
 
 **Tests:** Exact match, CIDR, domain, wildcard, precedence, deny vs allow, overlapping Route tie-break, disabled rules, ladder base per combo, seed-fraction containment, priority-descending resolution, and the strict process rule below.
 
 **Process matching is strict:** a rule matches only when every field it pins matches the flow. When the rule pins `process_name=Some(P)` and the live flow has `process_name=None` (proc attribution lost the `/proc` race), the rule does **not** match, whatever the destination is — not even `IpExact` or `DomainExact`. The old forgiving fallback for exact destinations was removed because a destination does not prove a process (two apps can share one anycast address); the flow prompts instead, and the dialog says the resulting rule applies to every app. Rationale and tests in [`docs/process-attribution-races.md`](process-attribution-races.md).
+
+### `rule-set`
+
+Parses v2ray `geoip.dat` / `geosite.dat` protobuf files with a hand-rolled varint
+walker (no `prost`). Depends on `core-types`, `regex`, `sha2`, `serde`,
+`thiserror`; no I/O and no networking. Top-level lists (`GeoIPList`, `GeoSiteList`)
+are repeated field 1; unknown fields are skipped by wire type (verified against
+v2ray-core `routercommon/common.proto`, 2027-01-01).
+
+- `parse_geoip(bytes) -> GeoIpSet` — entries keyed by lowercase code; each CIDR is
+  folded into merged, sorted `IpRanges` (`Ipv4`/`Ipv6`, binary search, IPv4-mapped
+  IPv6 folded into the v4 table).
+- `parse_geosite(bytes) -> GeoSiteSet` — entries keyed by lowercase code; domains
+  are stored label-reversed (`com.example`) and sorted. `RootDomain` matches the
+  apex and any subdomain depth (`notexample.com` does not match `example.com`);
+  `Full` is exact equality; `Regex` matches the lowercased host.
+- `detect_format(bytes, hint)` checks the parsed shape against an explicit
+  `--kind`; `digest_hex` is SHA-256.
+- `encode` is a fixture encoder used by tests only.
+
+**Import rejections and caps** (constants in `rule-set`): any entry whose
+`inverse_match` / `invert` flag is set fails the whole import (an inverted set
+must never silently match "everything else"); `Plain` domain entries are rejected
+(0 exist in the measured `dlc.dat`, so the semantics are not guessed); regex
+entries are capped at 1024 per set and 512 bytes per pattern (measured: 378
+regexes in `dlc.dat`); `MAX_FILE_BYTES` is 128 MB (measured `geoip.dat` 23.4 MB).
+
+**Measured parse/load time** (2027-01-01, v2fly `geoip.dat` 22.3 MB / 253 entries
+and `dlc.dat` 2.4 MB / 1,572 entries from the `release` branches via the jsdelivr
+mirror — the plan §2 table used a slightly older snapshot with 1,393,556 CIDRs;
+full parse + merge in `--release` with `crates/rule-set/examples/bench`):
+`geoip.dat` 84–87 ms (all 253 entries merged; `ir` 2,429 ranges, `cn` 9,986, `us`
+99,179), `dlc.dat` 74–79 ms (all 1,572 categories parsed). Lookups after load:
+10k IPv4 `contains` on `us` = 188 µs (≈19 ns each); 10k domain `contains` on `cn`
+(6,987 entries) = 2.6 ms (≈260 ns each). The measured `ir` geosite category is
+empty in this snapshot (0 domain entries); `cn` is the large-domain case.
 
 ### `decision-engine`
 
@@ -248,6 +298,8 @@ SQLite-backed persistence.
 
 **Rule ordering:** `list_rules()` returns `ORDER BY priority DESC, rowid ASC` — evaluation order, already sorted. Callers must **not** re-sort (an earlier `ListRules` bug re-sorted by `id` and discarded this ordering; see the regression test in `control-service`).
 
+**Rule sets (`rule_sets` table, `RuleSetRepository`):** additive table `(id, name, format, source_path, digest, entry_count, updated_at_secs)`, no `rules` schema change — `DestinationMatcher::RuleSet` is stored as `destination_kind = 5` / `destination_value = <set_id>`. `upsert_rule_set` / `get_rule_set` / `list_rule_sets` / `delete_rule_set`, mirrored by `InMemoryRuleRepository`. Deleting the set row removes only the row; rules that reference it stay and start failing closed on Access rules.
+
 **Schema:**
 
 - `rules` table — id, enabled, action, duration, process_name, destination, egress_id, **priority**, created_at, updated_at
@@ -257,8 +309,9 @@ SQLite-backed persistence.
 - `egress_targets` table — target kind/value, **position** per egress (the routing order: `first_available_target()` walks it front to back)
 - `egress_dns_servers` table — DNS resolver IPs per egress
 - `proxies` table — id, name, protocol, host, port, auth_type, auth_data (JSON), enabled
+- `rule_sets` table — id (`geoip:ir`), name, format (1 geoip / 2 geosite), source_path, digest (SHA-256 hex), entry_count, updated_at_secs
 
-**Migrations:** Auto-run on startup via schema versioning.
+**Migrations:** Auto-run on startup via schema versioning. New tables use additive `CREATE TABLE IF NOT EXISTS` and need no version bump.
 
 ### `control-api`
 
@@ -294,6 +347,12 @@ ListProxies
 SetNfqueueEnabled { enabled }
 TestProxyHttp { proxy_id, url }
 TestProxyDns { proxy_id, domain }
+UpdateRuleSet { name, kind, source_path }          ← import a .dat; daemon copies, parses, digests, bumps routing_revision
+ListRuleSets
+RuleSetStatus { name }
+ReloadRuleSet { name }
+DeleteRuleSet { name }
+PendingSets { pending_id }                         ← recompute display-only set membership for a pending
 ```
 
 **Responses:**
@@ -303,7 +362,7 @@ RuleList(Vec<Rule>)
 PendingList(Vec<PendingDecision>)
 FlowList(Vec<FlowEvent>)
 EgressAlertList(Vec<EgressAlertRecord>)
-PendingCreated { pending_id, created_at, deadline_at, protocol }
+PendingCreated { pending_id, created_at, deadline_at, protocol, matched_sets }   ← matched_sets serde-defaulted
 ImmediateVerdict { action, route_target: Option<RouteTarget> }
 PendingStillWaiting { pending_id }
 PendingResolved { action, route_target: Option<RouteTarget> }
@@ -314,6 +373,9 @@ RoutedTcpReady { listen_addr }
 EgressList(Vec<Egress>)
 ProxyList(Vec<ProxyConfig>)
 ProxyTestResult { success, latency_ms, error }
+RuleSetList(Vec<RuleSetStatusRecord>)              ← meta + status (loaded | missing | corrupt | unloaded)
+RuleSetStatus(RuleSetStatusRecord)
+PendingSets { pending_id, matched_sets }
 NfqueueStatus { enabled, queue_num: Option<u16> }
 Error(String)
 ```
