@@ -461,8 +461,12 @@ impl PushNotification {
 pub fn decode_request(line: &str) -> Result<Vec<ControlRequest>, String> {
     let value: serde_json::Value =
         serde_json::from_str(line).map_err(|e| format!("invalid request JSON: {e}"))?;
+    // Unit variants (`ListRules`, `Health`, ...) serialize as bare JSON
+    // strings under serde's externally tagged enum format, not as objects.
     let Some(obj) = value.as_object() else {
-        return Err("invalid request JSON: expected an object".to_string());
+        let req: ControlRequest =
+            serde_json::from_value(value).map_err(|e| format!("invalid request JSON: {e}"))?;
+        return Ok(vec![req]);
     };
     let is_legacy_route = |rule: &serde_json::Value| {
         rule.get("action").and_then(|a| a.as_str()) == Some("Route")
@@ -1193,6 +1197,23 @@ mod rule_set_tests {
             "destination": "Any",
             "egress_id": "eg-vpn"
         })
+    }
+
+    #[test]
+    fn unit_variant_requests_decode_from_bare_strings() {
+        for req in [
+            ControlRequest::ListRules,
+            ControlRequest::ListEgresses,
+            ControlRequest::ListProxies,
+            ControlRequest::ListRuleSets,
+            ControlRequest::ListRouteRules,
+            ControlRequest::Health,
+            ControlRequest::SubscribeToPending,
+        ] {
+            let line = serde_json::to_string(&req).expect("serialize");
+            let decoded = decode_request(&line).expect("decode");
+            assert_eq!(decoded, vec![req]);
+        }
     }
 
     #[test]

@@ -1073,7 +1073,20 @@ fn handle_client(
     if bytes == 0 {
         return Err("empty request".to_string());
     }
-    let requests = control_api::decode_request(line.trim_end())?;
+    let requests = match control_api::decode_request(line.trim_end()) {
+        Ok(requests) => requests,
+        Err(err) => {
+            // Reply with the reason instead of closing silently: the client
+            // would otherwise try to parse an empty line and report only
+            // `EOF while parsing a value`.
+            let payload = serde_json::to_string(&ControlResponse::Error(err.clone()))
+                .map_err(|e| e.to_string())?;
+            (&stream)
+                .write_all(format!("{payload}\n").as_bytes())
+                .map_err(|e| e.to_string())?;
+            return Err(err);
+        }
+    };
     let request = requests
         .first()
         .cloned()
