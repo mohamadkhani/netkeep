@@ -125,6 +125,12 @@ pub fn action_btn(id: impl Into<SharedString>, label: &str, color: Hsla) -> Stat
         .rounded(px(3.))
         .border_1()
         .border_color(color)
+        // Swallow the click before the table row sees it. gpui-component emits
+        // `TableEvent::DoubleClickedRow` when a second click lands within its
+        // threshold, and row action buttons sit inside that row: clicking one
+        // twice (or firing two actions in quick succession) opened the row's
+        // edit dialog instead of running the button action.
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(label.to_string())
 }
 
