@@ -304,6 +304,25 @@ fn build_request(cmd: args::Command) -> Result<ControlRequest, CliError> {
             let target = core_types::RouteTarget::Device(target);
             Ok(ControlRequest::OpenRoutedTcp { host, port, target })
         }
+
+        args::Command::RuleSet { action } => match action {
+            args::RuleSetAction::Update { name, kind, file } => Ok(ControlRequest::UpdateRuleSet {
+                name,
+                kind,
+                source_path: file,
+            }),
+            args::RuleSetAction::List => Ok(ControlRequest::ListRuleSets),
+            args::RuleSetAction::Status { name } => Ok(ControlRequest::RuleSetStatus { name }),
+            args::RuleSetAction::Reload { name } => Ok(ControlRequest::ReloadRuleSet { name }),
+            args::RuleSetAction::Delete { name, force } => {
+                if !force {
+                    return Err(CliError::Usage(format!(
+                        "deleting rule set {name:?} is irreversible; add --force to confirm"
+                    )));
+                }
+                Ok(ControlRequest::DeleteRuleSet { name })
+            }
+        },
     }
 }
 

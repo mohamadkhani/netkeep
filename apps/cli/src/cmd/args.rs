@@ -43,6 +43,12 @@ pub fn parse_destination_with_target(
             value.to_string(),
         )),
         Some(TargetType::Cidr) => Ok(core_types::DestinationMatcher::Cidr(value.to_string())),
+        Some(TargetType::RuleSet) => {
+            let id = core_types::normalize_set_id(value).ok_or_else(|| {
+                format!("rule set id {value:?} must be `geoip:<code>` or `geosite:<code>`")
+            })?;
+            Ok(core_types::DestinationMatcher::RuleSet { set_id: id })
+        }
         Some(TargetType::Wildcard) => {
             let rest = value.strip_prefix("*.").ok_or_else(|| {
                 format!(
@@ -57,6 +63,15 @@ pub fn parse_destination_with_target(
         None => {
             if value.eq_ignore_ascii_case("any") {
                 return Ok(core_types::DestinationMatcher::Any);
+            }
+            // `geoip:ir` / `geosite:ads` auto-detect as rule-set destinations.
+            if let Some((prefix, _)) = value.split_once(':') {
+                if matches!(prefix.to_ascii_lowercase().as_str(), "geoip" | "geosite") {
+                    let id = core_types::normalize_set_id(value).ok_or_else(|| {
+                        format!("rule set id {value:?} is incomplete; use `geoip:<code>` or `geosite:<code>`")
+                    })?;
+                    return Ok(core_types::DestinationMatcher::RuleSet { set_id: id });
+                }
             }
             if let Some(rest) = value.strip_prefix("*.") {
                 return Ok(core_types::DestinationMatcher::DomainWildcard(
@@ -167,6 +182,13 @@ Examples:
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+
+    /// Rule set management (geoip / geosite .dat imports; netkeep never downloads)
+    #[command(name = "ruleset", alias = "rule-set", alias = "rulesets")]
+    RuleSet {
+        #[command(subcommand)]
+        action: RuleSetAction,
     },
 
     /// Register an unknown flow from the command line.
@@ -423,6 +445,52 @@ pub enum PendingAction {
     },
 }
 
+// ---------- RuleSet ----------
+
+#[derive(Subcommand)]
+pub enum RuleSetAction {
+    /// Import or replace a rule set from a local v2ray geoip.dat / geosite.dat file.
+    ///
+    /// The daemon copies the file under its data directory, records its
+    /// SHA-256 digest and date, and reloads it. netkeep does not download
+    /// files: fetch them yourself and point --file at the path.
+    Update {
+        /// Rule set name, `<kind>:<code>` (e.g. `geoip:ir`, `geosite:ads`).
+        #[arg(long)]
+        name: String,
+        /// File kind: geoip | geosite. Must match the file's contents.
+        #[arg(long)]
+        kind: String,
+        /// Path to the .dat file.
+        #[arg(long)]
+        file: String,
+    },
+
+    /// List imported rule sets with entry count, digest, date and status.
+    List,
+
+    /// Show one imported rule set's status (loaded / missing / corrupt).
+    Status {
+        /// Rule set name (e.g. `geoip:ir`).
+        #[arg(long)]
+        name: String,
+    },
+
+    /// Re-read a set's stored file (after replacing it on disk).
+    Reload {
+        #[arg(long)]
+        name: String,
+    },
+
+    /// Remove an imported rule set (rules that reference it start failing closed).
+    Delete {
+        #[arg(long)]
+        name: String,
+        #[arg(long, short = 'F', help = "Confirm the deletion")]
+        force: bool,
+    },
+}
+
 #[derive(clap::ValueEnum, Clone)]
 pub enum PendingActionValue {
     Allow,
@@ -655,6 +723,8 @@ pub enum TargetType {
     Cidr,
     /// Wildcard domain match (e.g. `*.example.com`).
     Wildcard,
+    /// Imported rule set match (e.g. `geoip:ir`, `geosite:ads`).
+    RuleSet,
 }
 
 impl std::str::FromStr for TargetType {
@@ -666,8 +736,9 @@ impl std::str::FromStr for TargetType {
             "domain" => Ok(TargetType::Domain),
             "cidr" => Ok(TargetType::Cidr),
             "wildcard" => Ok(TargetType::Wildcard),
+            "ruleset" | "rule-set" | "set" => Ok(TargetType::RuleSet),
             other => Err(format!(
-                "unknown target type '{other}'; use ip, domain, cidr, wildcard, or any"
+                "unknown target type '{other}'; use ip, domain, cidr, wildcard, ruleset, or any"
             )),
         }
     }
@@ -713,5 +784,95 @@ impl From<Duration> for core_types::RuleDuration {
             Duration::UntilRestart => core_types::RuleDuration::UntilRestart,
             Duration::Permanent => core_types::RuleDuration::Permanent,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_types::DestinationMatcher;
+
+    #[test]
+    fn parse_destination_round_trips_rule_set_ids() {
+        assert_eq!(
+            parse_destination("geoip:ir").unwrap(),
+            DestinationMatcher::RuleSet {
+                set_id: "geoip:ir".into()
+            }
+        );
+        assert_eq!(
+            parse_destination("GEOSITE:Ads").unwrap(),
+            DestinationMatcher::RuleSet {
+                set_id: "geosite:ads".into()
+            }
+        );
+        assert_eq!(
+            parse_destination_with_target("geosite:ads", Some(TargetType::RuleSet)).unwrap(),
+            DestinationMatcher::RuleSet {
+                set_id: "geosite:ads".into()
+            }
+        );
+        assert_eq!(
+            parse_destination_with_target("geoip:ir", Some(TargetType::RuleSet)).unwrap(),
+            DestinationMatcher::RuleSet {
+                set_id: "geoip:ir".into()
+            }
+        );
+        // A prefix without a code, and a target given a plain name, fail.
+        assert!(parse_destination("geoip:").is_err());
+        assert!(parse_destination_with_target("ir", Some(TargetType::RuleSet)).is_err());
+        // Unknown prefixes stay ordinary exact domains.
+        assert_eq!(
+            parse_destination("other:ir").unwrap(),
+            DestinationMatcher::DomainExact("other:ir".into())
+        );
+    }
+
+    #[test]
+    fn target_type_from_str_accepts_ruleset_spellings() {
+        assert!(matches!(
+            "ruleset".parse::<TargetType>(),
+            Ok(TargetType::RuleSet)
+        ));
+        assert!(matches!(
+            "rule-set".parse::<TargetType>(),
+            Ok(TargetType::RuleSet)
+        ));
+        assert!("geoip".parse::<TargetType>().is_err());
+    }
+
+    #[test]
+    fn ruleset_cli_parses_with_clap() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: Command,
+        }
+        let cli = Cli::try_parse_from([
+            "netkeep",
+            "ruleset",
+            "update",
+            "--kind",
+            "geoip",
+            "--name",
+            "geoip:ir",
+            "--file",
+            "/tmp/geoip.dat",
+        ])
+        .expect("parse");
+        assert!(matches!(
+            cli.command,
+            Command::RuleSet {
+                action: RuleSetAction::Update { .. }
+            }
+        ));
+        let cli = Cli::try_parse_from(["netkeep", "ruleset", "list"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Command::RuleSet {
+                action: RuleSetAction::List
+            }
+        ));
     }
 }

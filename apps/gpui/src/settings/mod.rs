@@ -85,6 +85,7 @@ pub enum SettingsTab {
     Egress,
     Targets,
     Proxies,
+    RuleSets,
     General,
 }
 
@@ -94,6 +95,9 @@ pub struct SettingsState {
     pub rules: Vec<core_types::Rule>,
     pub egresses: Vec<Egress>,
     pub proxies: Vec<ProxyConfig>,
+    /// Imported rule sets with load status (Settings → Rule sets tab and
+    /// the rule form's SET destination picker).
+    pub rule_sets: Vec<control_api::RuleSetStatusRecord>,
     pub status: Option<String>,
     /// Incremented after each successful load so DNS input widgets rebuild.
     pub load_generation: u64,
@@ -125,6 +129,7 @@ impl SettingsState {
             rules_filter: rules_filter::RulesFilter::default(),
             egresses: Vec::new(),
             proxies: Vec::new(),
+            rule_sets: Vec::new(),
             status: None,
             load_generation: 0,
             socket_path,
@@ -497,6 +502,7 @@ impl SettingsApp {
             Some(DestinationMatcher::Cidr(v)) => ("cidr", v.clone()),
             Some(DestinationMatcher::DomainExact(v)) => ("domain", v.clone()),
             Some(DestinationMatcher::DomainWildcard(v)) => ("wildcard", v.clone()),
+            Some(DestinationMatcher::RuleSet { set_id }) => ("ruleset", set_id.clone()),
             Some(DestinationMatcher::Any) | None => ("any", String::new()),
         };
         let init_route = existing
@@ -537,6 +543,14 @@ impl SettingsApp {
             .egresses
             .iter()
             .map(|e| (e.id.clone(), e.name.clone()))
+            .collect();
+        // Imported sets available for a RuleSet destination (id + loaded).
+        let set_options_c: Vec<(String, bool)> = self
+            .state
+            .read(cx)
+            .rule_sets
+            .iter()
+            .map(|r| (r.meta.id.clone(), r.status == "loaded"))
             .collect();
 
         // Interior-mutable route selection — replaces the old free-text InputState.
@@ -608,13 +622,15 @@ impl SettingsApp {
                     colors::muted()
                 }
             };
-            let (dtc_ip, dtc_cidr, dtc_dom, dtc_wild, dtc_any) = (
+            let (dtc_ip, dtc_cidr, dtc_dom, dtc_wild, dtc_set, dtc_any) = (
                 dtype_color("ip"),
                 dtype_color("cidr"),
                 dtype_color("domain"),
                 dtype_color("wildcard"),
+                dtype_color("ruleset"),
                 dtype_color("any"),
             );
+            let set_options = set_options_c.clone();
 
             let show_dest_input = cur_dtype != "any";
             // Process priority selector is only relevant for process+Any rules
@@ -659,6 +675,9 @@ impl SettingsApp {
                         "wildcard" => DestinationMatcher::DomainWildcard(
                             dest_val.strip_prefix("*.").unwrap_or(&dest_val).to_string(),
                         ),
+                        "ruleset" => DestinationMatcher::RuleSet {
+                            set_id: dest_val.clone(),
+                        },
                         "any" => DestinationMatcher::Any,
                         _ => DestinationMatcher::IpExact(dest_val),
                     };
@@ -762,6 +781,7 @@ impl SettingsApp {
             let dt_cidr = selected_dest_type.clone();
             let dt_dom = selected_dest_type.clone();
             let dt_wild = selected_dest_type.clone();
+            let dt_set = selected_dest_type.clone();
             let dt_any = selected_dest_type.clone();
             let pp_high = selected_proc_priority.clone();
             let pp_low = selected_proc_priority.clone();
@@ -960,6 +980,14 @@ impl SettingsApp {
                                             },
                                         ))
                                         .child(proto_btn(
+                                            "SET",
+                                            dtc_set,
+                                            dtc_set,
+                                            move |_, _, _| {
+                                                *dt_set.lock().unwrap() = "ruleset".into();
+                                            },
+                                        ))
+                                        .child(proto_btn(
                                             "ANY",
                                             dtc_any,
                                             dtc_any,
@@ -969,14 +997,75 @@ impl SettingsApp {
                                         )),
                                 ),
                         )
-                        // Destination value (hidden for Any)
-                        .when(show_dest_input, |el| {
+                        // Destination value. A RuleSet picks one of the
+                        // imported sets; the free-text input would accept a
+                        // typo'd set id. Hidden for Any.
+                        .when(show_dest_input && cur_dtype != "ruleset", |el| {
                             el.child(
                                 v_flex()
                                     .gap(px(4.))
                                     .child(field_label("DESTINATION VALUE"))
                                     .child(Input::new(&dest_c)),
                             )
+                        })
+                        .when(cur_dtype == "ruleset", |el| {
+                            if set_options.is_empty() {
+                                el.child(
+                                    Label::new(
+                                        "No rule sets imported. Run `netkeep-cli ruleset \
+                                         update --kind geoip|geosite --name <id> --file <path>`.",
+                                    )
+                                    .text_size(px(11.))
+                                    .text_color(colors::muted()),
+                                )
+                            } else {
+                                let cur_set = dest_c.read(_cx).value().to_string();
+                                let set_btns: Vec<gpui::AnyElement> = set_options
+                                    .iter()
+                                    .map(|(id, loaded)| {
+                                        let selected = cur_set == *id;
+                                        let color = if selected {
+                                            colors::primary()
+                                        } else {
+                                            colors::muted()
+                                        };
+                                        let id_c = id.clone();
+                                        let dest_arc = dest_c.clone();
+                                        let label = if *loaded {
+                                            id_c.clone()
+                                        } else {
+                                            format!("{id_c} (unavailable)")
+                                        };
+                                        div()
+                                            .id(gpui::ElementId::Name(
+                                                format!("set-sel-{id_c}").into(),
+                                            ))
+                                            .flex()
+                                            .items_center()
+                                            .px(px(10.))
+                                            .py(px(5.))
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(color)
+                                            .text_color(color)
+                                            .text_size(px(10.))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .cursor_pointer()
+                                            .on_click(move |_, window, cx| {
+                                                dest_arc.update(cx, |input, cx| {
+                                                    input.set_value(id_c.clone(), window, cx);
+                                                });
+                                            })
+                                            .child(label)
+                                            .into_any_element()
+                                    })
+                                    .collect();
+                                el.child(
+                                    v_flex().gap(px(4.)).child(field_label("RULE SET")).child(
+                                        div().flex().flex_wrap().gap(px(6.)).children(set_btns),
+                                    ),
+                                )
+                            }
                         })
                         // Duration
                         .child(
@@ -2963,6 +3052,59 @@ impl SettingsApp {
     // ── Render ─────────────────────────────────────────────────────────────
 }
 
+/// Read-only list of imported rule sets for the Settings → Rule sets tab.
+fn rule_sets_list(rows: &[control_api::RuleSetStatusRecord]) -> gpui::AnyElement {
+    if rows.is_empty() {
+        return Label::new("No rule sets imported yet.")
+            .text_size(px(12.))
+            .text_color(colors::muted())
+            .into_any_element();
+    }
+    let mut list = v_flex().gap(px(4.));
+    for row in rows {
+        let digest: String = row.meta.digest.chars().take(12).collect();
+        let status_color = match row.status.as_str() {
+            "loaded" => colors::primary(),
+            _ => colors::error(),
+        };
+        let detail = row
+            .detail
+            .clone()
+            .map(|d| format!(" — {d}"))
+            .unwrap_or_default();
+        list = list.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(Label::new(row.meta.id.clone()).text_size(px(12.)))
+                .child(
+                    Label::new(format!(
+                        "{} · {} entries",
+                        row.meta.format.as_str(),
+                        row.meta.entry_count
+                    ))
+                    .text_size(px(11.))
+                    .text_color(colors::muted()),
+                )
+                .child(
+                    Label::new(format!("digest {digest}"))
+                        .text_size(px(11.))
+                        .text_color(colors::muted()),
+                )
+                .child(
+                    Label::new(format!(
+                        "updated {} · {}{detail}",
+                        row.meta.updated_at_secs, row.status
+                    ))
+                    .text_size(px(11.))
+                    .text_color(status_color),
+                ),
+        );
+    }
+    list.into_any_element()
+}
+
 impl Render for SettingsApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_tables(cx);
@@ -2986,7 +3128,8 @@ impl Render for SettingsApp {
             SettingsTab::Egress => 1,
             SettingsTab::Targets => 2,
             SettingsTab::Proxies => 3,
-            SettingsTab::General => 4,
+            SettingsTab::RuleSets => 4,
+            SettingsTab::General => 5,
         };
 
         let tab_bar = TabBar::new("settings-tabs")
@@ -2997,6 +3140,7 @@ impl Render for SettingsApp {
                     1 => SettingsTab::Egress,
                     2 => SettingsTab::Targets,
                     3 => SettingsTab::Proxies,
+                    4 => SettingsTab::RuleSets,
                     _ => SettingsTab::General,
                 };
                 cx.update_entity(&this.state, |s, cx| {
@@ -3008,6 +3152,7 @@ impl Render for SettingsApp {
             .child(Tab::new().label("Egress"))
             .child(Tab::new().label("Targets"))
             .child(Tab::new().label("Proxies"))
+            .child(Tab::new().label("Rule sets"))
             .child(Tab::new().label("General"));
 
         // Table content for the active tab
@@ -3148,6 +3293,26 @@ impl Render for SettingsApp {
                 .stripe(true)
                 .bordered(true)
                 .into_any_element(),
+            SettingsTab::RuleSets => {
+                let rows = self.state.read(cx).rule_sets.clone();
+                v_flex()
+                    .id("settings-rule-sets")
+                    .flex_1()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .child(
+                        Label::new(
+                            "netkeep does not download rule sets. Import a v2ray geoip.dat or \
+                             geosite.dat file with `netkeep-cli ruleset update --kind geoip|geosite \
+                             --name <id> --file <path>`; the daemon copies it here and records its \
+                             digest, date and entry count.",
+                        )
+                        .text_size(px(11.))
+                        .text_color(colors::muted()),
+                    )
+                    .child(rule_sets_list(&rows))
+                    .into_any_element()
+            }
             SettingsTab::General => {
                 let lookup_toggle = Switch::new("network-lookup-toggle")
                     .checked(preferences.network_lookup)
@@ -3261,7 +3426,7 @@ impl Render for SettingsApp {
                     .child("+ ADD PROXY")
                     .into_any_element(),
             ),
-            SettingsTab::Targets | SettingsTab::General => None,
+            SettingsTab::Targets | SettingsTab::RuleSets | SettingsTab::General => None,
         };
 
         let status_el: Option<gpui::AnyElement> = status.map(|msg| {

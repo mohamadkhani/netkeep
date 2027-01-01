@@ -129,6 +129,7 @@ fn main() {
         },
         created_at_secs: now,
         deadline_at_secs: now + timeout,
+        matched_sets: Vec::new(),
     };
 
     // Synthetic egress list: default route, an available TUN, an available

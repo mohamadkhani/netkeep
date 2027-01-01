@@ -714,6 +714,7 @@ where
             FlowDecision::Immediate(RuleAction::Allow, _)
                 | FlowDecision::Immediate(RuleAction::Route, Some(_))
                 | FlowDecision::Immediate(RuleAction::Deny, _)
+                | FlowDecision::RuleSetUnavailable
         );
 
         let fwmark = match &decision {
@@ -834,6 +835,10 @@ where
             FlowDecision::Immediate(RuleAction::Ask, _) => {
                 counter!("netkeep.packets.dropped", "reason" => "ask").increment(1);
             }
+            FlowDecision::RuleSetUnavailable => {
+                counter!("netkeep.packets.dropped", "reason" => "rule_set_unavailable")
+                    .increment(1);
+            }
         }
 
         (verdict, fwmark)
@@ -850,6 +855,7 @@ fn verdict_label(decision: &FlowDecision) -> &'static str {
         FlowDecision::Immediate(RuleAction::Ask, _) => "ask",
         FlowDecision::Pending { .. } => "pending",
         FlowDecision::DeferSni => "defer-sni",
+        FlowDecision::RuleSetUnavailable => "rule-set-unavailable",
     }
 }
 

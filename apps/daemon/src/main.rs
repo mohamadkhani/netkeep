@@ -1399,6 +1399,11 @@ fn main() {
         if listener_ok.is_ok() {
             svc.set_target_health(Arc::clone(&listener_health));
         }
+        // Imported rule sets are copied next to the database
+        // (`<db dir>/rule-sets/`), so the data dir follows NETKEEP_DB_PATH.
+        if let Some(dir) = std::path::Path::new(&db_path).parent() {
+            svc.set_rule_set_data_dir(dir);
+        }
         // route_mark_fn is set after proxy_marks is built below.
     }
 
@@ -1500,7 +1505,7 @@ fn main() {
         let service_for_dns = Arc::clone(&service);
         let db_for_dns = db_path.clone();
         let egress_resolver: EgressResolver = Arc::new(move |process_name, process_exe, domain| {
-            let svc = service_for_dns.lock().ok()?;
+            let mut svc = service_for_dns.lock().ok()?;
             // We use the existing RegisterFlow path to match rules without side effects.
             // Build a minimal FlowContext for policy matching. The exe comes
             // from the resolver when /proc supplied it: a Route rule that pins

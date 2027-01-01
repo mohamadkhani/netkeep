@@ -6,5 +6,6 @@ license.workspace = true
 
 [dependencies]
 core-types = { path = "../core-types" }
+rule-set = { path = "../rule-set" }
 metrics = "0.24"
 

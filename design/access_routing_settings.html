@@ -1,0 +1,880 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Netkeep - Access, Routing and Rule Sets (settings mockup)</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600&display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap" rel="stylesheet"/>
+<link href="access_routing.css" rel="stylesheet"/>
+</head>
+<body>
+<!--
+  Mockup for the Access / Routing split (approved 2027-01-01).
+  One settings window, four views: Access rules, Routing rules, Rule sets, Explain.
+  Each view shows the normal state and its edge states side by side as a state board.
+  Colours: design/access_routing.css (tokens from apps/gpui/src/colors.rs).
+-->
+
+<div class="page">
+    <div class="page-head">
+        <div>
+            <h1>Settings: Access, Routing and Rule sets</h1>
+            <p>Two independent ordered lists. <b>Access rules</b> answer “is this connection allowed?”. <b>Routing rules</b> answer “where does an allowed connection go?”. Each list has one default row pinned at its bottom.</p>
+        </div>
+        <div class="board-switch" role="tablist" aria-label="Mockup view">
+            <button data-view="access" onclick="showView('access')">1 · Access tab</button>
+            <button data-view="routing" class="active" onclick="showView('routing')">2 · Routing tab + rule dialog</button>
+            <button data-view="sets" onclick="showView('sets')">3 · Rule sets</button>
+            <button data-view="explain" onclick="showView('explain')">4 · Explain</button>
+        </div>
+    </div>
+
+    <!-- ============================================================= -->
+    <!-- 1. ACCESS TAB                                                  -->
+    <!-- ============================================================= -->
+    <section class="view hidden" id="view-access">
+        <div class="state-board">
+            <div class="state">
+                <div class="state-cap"><span class="n">1A</span><span class="t">Access rules tab — the list with its pinned default row</span></div>
+                <div class="win">
+                    <div class="win-head">
+                        <div class="row gap-6"><span class="msym sm primary">settings</span><span class="caps">SETTINGS</span></div>
+                        <span class="msym muted">close</span>
+                    </div>
+                    <div class="tabs">
+                        <button class="tab active" onclick="showView('access')">ACCESS</button>
+                        <button class="tab" onclick="showView('routing')">ROUTING</button>
+                        <button class="tab" onclick="showView('sets')">RULE SETS</button>
+                        <button class="tab" onclick="showView('explain')">EXPLAIN</button>
+                        <span class="grow"></span>
+                        <span class="row gap-4 caps sm dim" style="padding:0 16px;"><span class="msym sm">lock</span>ACCESS ONLY</span>
+                    </div>
+                    <div class="win-body">
+                        <div class="row between">
+                            <span class="section-title">ACCESS RULES</span>
+                            <span class="data xs dim">first match wins · 5 rules</span>
+                        </div>
+
+                        <div class="callout info">
+                            <span class="msym sm primary">info</span>
+                            <div class="grow">Access rules only decide <b>Allow</b>, <b>Deny</b> or <b>Ask</b>. Where an allowed connection goes is set by <b>Routing rules</b>. <button class="btn primary" style="margin-left:6px;padding:2px 6px;" onclick="showView('routing')">OPEN ROUTING</button></div>
+                        </div>
+
+                        <div class="tbl">
+                            <div class="tbl-head" style="grid-template-columns:24px 92px 120px 1fr 70px 76px 156px;">
+                                <div></div>
+                                <div>ID</div>
+                                <div>APP</div>
+                                <div>DESTINATION</div>
+                                <div>DURATION</div>
+                                <div>ACTION</div>
+                                <div class="right">CONTROLS</div>
+                            </div>
+                            <!-- Row 1 -->
+                            <div class="tbl-row" style="grid-template-columns:24px 92px 120px 1fr 70px 76px 156px;">
+                                <div class="row gap-4"><span class="strip" style="background:#df9a3a; /* priority_color rung 10 */"></span><span class="rank">1</span></div>
+                                <div class="rule-id"><span class="en"></span><span class="data xs muted">7c1e9a20</span></div>
+                                <div class="data sm">firefox</div>
+                                <div class="data sm muted">*.mozilla.com</div>
+                                <div><span class="badge primary">PERM</span></div>
+                                <div><span class="badge green">ALLOW</span></div>
+                                <div class="row" style="justify-content:flex-end;gap:2px;">
+                                    <button class="icon-btn" disabled title="Already first"><span class="msym sm">arrow_upward</span></button>
+                                    <button class="icon-btn" title="Move down"><span class="msym sm">arrow_downward</span></button>
+                                    <button class="btn" style="margin:0 2px;">Disable</button>
+                                    <button class="icon-btn danger" title="Delete"><span class="msym sm">delete</span></button>
+                                </div>
+                            </div>
+                            <!-- Row 2 -->
+                            <div class="tbl-row" style="grid-template-columns:24px 92px 120px 1fr 70px 76px 156px;">
+                                <div class="row gap-4"><span class="strip" style="background:#dfc43a; /* priority_color rung 9 */"></span><span class="rank">2</span></div>
+                                <div class="rule-id"><span class="en"></span><span class="data xs muted">b71e0a44</span></div>
+                                <div class="data sm">curl</div>
+                                <div class="data sm muted">142.250.0.0/15</div>
+                                <div><span class="badge primary">PERM</span></div>
+                                <div><span class="badge error">DENY</span></div>
+                                <div class="row" style="justify-content:flex-end;gap:2px;">
+                                    <button class="icon-btn" title="Move up"><span class="msym sm">arrow_upward</span></button>
+                                    <button class="icon-btn" title="Move down"><span class="msym sm">arrow_downward</span></button>
+                                    <button class="btn" style="margin:0 2px;">Disable</button>
+                                    <button class="icon-btn danger" title="Delete"><span class="msym sm">delete</span></button>
+                                </div>
+                            </div>
+                            <!-- Row 3: Ask rule, app-wide -->
+                            <div class="tbl-row" style="grid-template-columns:24px 92px 120px 1fr 70px 76px 156px;">
+                                <div class="row gap-4"><span class="strip" style="background:#a4df3a; /* priority_color rung 7 */"></span><span class="rank">3</span></div>
+                                <div class="rule-id"><span class="en"></span><span class="data xs muted">d94a1b0e</span></div>
+                                <div class="data sm">steam</div>
+                                <div class="data sm muted">any</div>
+                                <div><span class="badge primary">PERM</span></div>
+                                <div><span class="badge orange">ASK</span></div>
+                                <div class="row" style="justify-content:flex-end;gap:2px;">
+                                    <button class="icon-btn" title="Move up"><span class="msym sm">arrow_upward</span></button>
+                                    <button class="icon-btn" title="Move down"><span class="msym sm">arrow_downward</span></button>
+                                    <button class="btn" style="margin:0 2px;">Disable</button>
+                                    <button class="icon-btn danger" title="Delete"><span class="msym sm">delete</span></button>
+                                </div>
+                            </div>
+                            <!-- Row 4 -->
+                            <div class="tbl-row" style="grid-template-columns:24px 92px 120px 1fr 70px 76px 156px;">
+                                <div class="row gap-4"><span class="strip" style="background:#4fdf3a; /* priority_color rung 5 */"></span><span class="rank">4</span></div>
+                                <div class="rule-id"><span class="en"></span><span class="data xs muted">a3f9c2d1</span></div>
+                                <div class="data sm dim">—</div>
+                                <div class="data sm muted">*.telemetry.example.com</div>
+                                <div><span class="badge primary">PERM</span></div>
+                                <div><span class="badge error">DENY</span></div>
+                                <div class="row" style="justify-content:flex-end;gap:2px;">
+                                    <button class="icon-btn" title="Move up"><span class="msym sm">arrow_upward</span></button>
+                                    <button class="icon-btn" disabled title="Last rule"><span class="msym sm">arrow_downward</span></button>
+                                    <button class="btn" style="margin:0 2px;">Disable</button>
+                                    <button class="icon-btn danger" title="Delete"><span class="msym sm">delete</span></button>
+                                </div>
+                            </div>
+                            <!-- Row 5: disabled -->
+                            <div class="tbl-row disabled" style="grid-template-columns:24px 92px 120px 1fr 70px 76px 156px;">
+                                <div class="row gap-4"><span class="strip" style="background:#dfc43a; /* priority_color rung 9 */"></span><span class="rank">5</span></div>
+                                <div class="rule-id"><span class="en off"></span><span class="data xs muted">c02d9f77</span></div>
+                                <div class="data sm">firewalld</div>
+                                <div class="data sm muted">192.168.1.0/24</div>
+                                <div><span class="badge muted">SESSION</span></div>
+                                <div><span class="badge muted">ALLOW</span></div>
+                                <div class="row" style="justify-content:flex-end;gap:2px;">
+                                    <button class="icon-btn" title="Move up"><span class="msym sm">arrow_upward</span></button>
+                                    <button class="icon-btn" title="Move down"><span class="msym sm">arrow_downward</span></button>
+                                    <button class="btn primary" style="margin:0 2px;">Enable</button>
+                                    <button class="icon-btn danger" title="Delete"><span class="msym sm">delete</span></button>
+                                </div>
+                            </div>
+                            <!-- Pinned default row -->
+                            <div class="default-row" style="grid-template-columns:24px 92px 120px 1fr 70px 76px 156px;">
+                                <div class="row gap-4"><span class="msym sm primary">push_pin</span></div>
+                                <div><span class="tag">DEFAULT</span></div>
+                                <div class="data sm muted">any app</div>
+                                <div class="data sm muted">any destination</div>
+                                <div class="data sm dim">—</div>
+                                <div class="row gap-4">
+                                    <select class="select" style="width:auto;padding:2px 26px 2px 8px;font-size:12px;background-position:right 4px center;">
+                                        <option>Allow</option>
+                                        <option>Deny</option>
+                                        <option selected>Ask</option>
+                                    </select>
+                                </div>
+                                <div class="row right" style="justify-content:flex-end;"><span class="caps xs dim">used when nothing above matches</span></div>
+                            </div>
+                        </div>
+
+                        <div class="row gap-12 mt-4">
+                            <div class="legend">
+                                <span><span class="dot" style="background:#a4df3a; /* priority_color rung 7 */"></span> colour strip = rule specificity (as today)</span>
+                                <span><span class="msym sm">swap_vert</span> change the order with ↑ ↓ (or drag the row)</span>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="win-foot">
+                        <button class="btn solid lg"><span class="msym sm">add</span> ADD ACCESS RULE</button>
+                        <span class="body-sm dim">Changes apply immediately.</span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="state">
+                <div class="state-cap"><span class="n">1B</span><span class="t">Edge: only the default row (no access rules yet)</span></div>
+                <div class="win" style="width:560px;">
+                    <div class="win-body">
+                        <div class="row between"><span class="section-title">ACCESS RULES</span><span class="data xs dim">first match wins · 0 rules</span></div>
+                        <div class="tbl">
+                            <div class="tbl-head" style="grid-template-columns:24px 92px 120px 1fr 70px 76px 156px;">
+                                <div></div><div>ID</div><div>APP</div><div>DESTINATION</div><div>DURATION</div><div>ACTION</div><div class="right">CONTROLS</div>
+                            </div>
+                            <div class="default-row" style="grid-template-columns:24px 92px 120px 1fr 70px 76px 156px;">
+                                <div class="row gap-4"><span class="msym sm primary">push_pin</span></div>
+                                <div><span class="tag">DEFAULT</span></div>
+                                <div class="data sm muted">any app</div>
+                                <div class="data sm muted">any destination</div>
+                                <div class="data sm dim">—</div>
+                                <div class="row gap-4">
+                                    <select class="select" style="width:auto;padding:2px 26px 2px 8px;font-size:12px;background-position:right 4px center;">
+                                        <option>Allow</option><option>Deny</option><option selected>Ask</option>
+                                    </select>
+                                </div>
+                                <div></div>
+                            </div>
+                        </div>
+                        <div class="inset p-12 row gap-12">
+                            <span class="msym lg dim">shield</span>
+                            <div class="grow body-sm muted">No access rules yet. Every new connection uses the default — <b class="primary">Ask</b> — so you get a decision dialog the first time an app connects somewhere. Add a rule to skip the dialog, or change the default below.</div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="state">
+                    <div class="state-cap"><span class="n">1C</span><span class="t">Edge: default set to Deny (fail closed) — shown for comparison</span></div>
+                    <div class="state-note">The default row is always visible, so “what happens to everything else?” never needs a hidden setting. A user who wants a strict firewall sets <b>Default: Deny</b> and adds Allow rules for what they trust. Routing still only runs for allowed connections.</div>
+                    <div class="tbl" style="width:560px;">
+                        <div class="default-row" style="border-top:none;grid-template-columns:24px 92px 120px 1fr 70px 76px 156px;">
+                            <div><span class="msym sm primary">push_pin</span></div>
+                            <div><span class="tag">DEFAULT</span></div>
+                            <div class="data sm muted">any app</div>
+                            <div class="data sm muted">any destination</div>
+                            <div class="data sm dim">—</div>
+                            <div class="row gap-4">
+                                <select class="select" style="width:auto;padding:2px 26px 2px 8px;font-size:12px;background-position:right 4px center;">
+                                    <option>Allow</option><option selected>Deny</option><option>Ask</option>
+                                </select>
+                            </div>
+                            <div></div>
+                        </div>
+                    </div>
+                    <div class="callout amber" style="max-width:560px;">
+                        <span class="msym sm amber">warning</span>
+                        <div class="grow">If the default is changed from <b>Ask</b> to <b>Deny</b> while Ask rules exist, those connections are denied without a dialog. Worth a one-line confirm when saving.</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- ============================================================= -->
+    <!-- 2. ROUTING TAB                                                 -->
+    <!-- ============================================================= -->
+    <section class="view" id="view-routing">
+        <div class="state-board">
+            <!-- 2A normal list -->
+            <div class="state">
+                <div class="state-cap"><span class="n">2A</span><span class="t">Routing rules tab — the geo scenario, configured once</span></div>
+                <div class="win">
+                    <div class="win-head">
+                        <div class="row gap-6"><span class="msym sm primary">settings</span><span class="caps">SETTINGS</span></div>
+                        <span class="msym muted">close</span>
+                    </div>
+                    <div class="tabs">
+                        <button class="tab" onclick="showView('access')">ACCESS</button>
+                        <button class="tab active" onclick="showView('routing')">ROUTING</button>
+                        <button class="tab" onclick="showView('sets')">RULE SETS</button>
+                        <button class="tab" onclick="showView('explain')">EXPLAIN</button>
+                        <span class="grow"></span>
+                        <span class="row gap-4 caps sm dim" style="padding:0 16px;"><span class="msym sm">swap_vert</span>EXIT ONLY</span>
+                    </div>
+                    <div class="win-body">
+                        <div class="row between">
+                            <span class="section-title">ROUTING RULES</span>
+                            <span class="data xs dim">first match wins · 3 rules</span>
+                        </div>
+
+                        <div class="callout info">
+                            <span class="msym sm primary">info</span>
+                            <div class="grow">Routing rules pick the <b>exit</b> for connections that were already allowed. They never allow or deny anything.</div>
+                        </div>
+
+                        <div class="tbl">
+                            <div class="tbl-head" style="grid-template-columns:24px 92px 150px 1fr 190px 156px;">
+                                <div></div><div>ID</div><div>APP</div><div>DESTINATION</div><div>EXIT</div><div class="right">CONTROLS</div>
+                            </div>
+                            <!-- Row 1 -->
+                            <div class="tbl-row" style="grid-template-columns:24px 92px 150px 1fr 190px 156px;">
+                                <div class="row gap-4"><span class="strip" style="background:#a4df3a; /* priority_color rung 7 */"></span><span class="rank">1</span></div>
+                                <div class="rule-id"><span class="en"></span><span class="data xs muted">e4b10c88</span></div>
+                                <div class="data sm">steam</div>
+                                <div class="data sm muted">any</div>
+                                <div class="row gap-6"><span class="dot" style="background:var(--green);"></span><span class="data sm">VPN</span><span class="data xs dim">wg0</span><span class="badge green" style="padding:1px 6px;">UP</span></div>
+                                <div class="row" style="justify-content:flex-end;gap:2px;">
+                                    <button class="icon-btn" disabled title="Already first"><span class="msym sm">arrow_upward</span></button>
+                                    <button class="icon-btn" title="Move down"><span class="msym sm">arrow_downward</span></button>
+                                    <button class="btn" style="margin:0 2px;">Disable</button>
+                                    <button class="icon-btn danger" title="Delete"><span class="msym sm">delete</span></button>
+                                </div>
+                            </div>
+                            <!-- Row 2 -->
+                            <div class="tbl-row" style="grid-template-columns:24px 92px 150px 1fr 190px 156px;">
+                                <div class="row gap-4"><span class="strip" style="background:#df9a3a; /* priority_color rung 10 */"></span><span class="rank">2</span></div>
+                                <div class="rule-id"><span class="en"></span><span class="data xs muted">5a7d3f12</span></div>
+                                <div class="data sm dim">—</div>
+                                <div class="row gap-6"><span class="badge teal">SET</span><span class="data sm">geoip:ir</span></div>
+                                <div class="row gap-6"><span class="dot" style="background:var(--primary);"></span><span class="data sm">Direct</span><span class="data xs dim">wlan0</span><span class="badge green" style="padding:1px 6px;">UP</span></div>
+                                <div class="row" style="justify-content:flex-end;gap:2px;">
+                                    <button class="icon-btn" title="Move up"><span class="msym sm">arrow_upward</span></button>
+                                    <button class="icon-btn" title="Move down"><span class="msym sm">arrow_downward</span></button>
+                                    <button class="btn" style="margin:0 2px;">Disable</button>
+                                    <button class="icon-btn danger" title="Delete"><span class="msym sm">delete</span></button>
+                                </div>
+                            </div>
+                            <!-- Row 3 -->
+                            <div class="tbl-row" style="grid-template-columns:24px 92px 150px 1fr 190px 156px;">
+                                <div class="row gap-4"><span class="strip" style="background:#df9a3a; /* priority_color rung 10 */"></span><span class="rank">3</span></div>
+                                <div class="rule-id"><span class="en"></span><span class="data xs muted">9c02ab31</span></div>
+                                <div class="data sm dim">—</div>
+                                <div class="row gap-6"><span class="badge teal">SET</span><span class="data sm">geosite:ir</span></div>
+                                <div class="row gap-6"><span class="dot" style="background:var(--primary);"></span><span class="data sm">Direct</span><span class="data xs dim">wlan0</span><span class="badge green" style="padding:1px 6px;">UP</span></div>
+                                <div class="row" style="justify-content:flex-end;gap:2px;">
+                                    <button class="icon-btn" title="Move up"><span class="msym sm">arrow_upward</span></button>
+                                    <button class="icon-btn" title="Move down"><span class="msym sm">arrow_downward</span></button>
+                                    <button class="btn" style="margin:0 2px;">Disable</button>
+                                    <button class="icon-btn danger" title="Delete"><span class="msym sm">delete</span></button>
+                                </div>
+                            </div>
+                            <!-- Pinned default exit -->
+                            <div class="default-row" style="grid-template-columns:24px 92px 150px 1fr 190px 156px;">
+                                <div><span class="msym sm primary">push_pin</span></div>
+                                <div><span class="tag">DEFAULT EXIT</span></div>
+                                <div class="data sm muted">any app</div>
+                                <div class="data sm muted">everything else</div>
+                                <div class="row gap-6">
+                                    <select class="select" style="width:auto;padding:3px 26px 3px 8px;font-size:12px;background-position:right 4px center;">
+                                        <option selected>VPN · wg0 — up</option>
+                                        <option>Work SOCKS5 · proxy — up</option>
+                                        <option>Direct · wlan0 — up</option>
+                                        <option>Backup · tun1 — absent</option>
+                                    </select>
+                                </div>
+                                <div class="row" style="justify-content:flex-end;"><span class="caps xs dim">after every rule</span></div>
+                            </div>
+                        </div>
+
+                        <!-- one-line reading of the current configuration -->
+                        <div class="callout green">
+                            <span class="msym sm green">summarize</span>
+                            <div class="grow"><span class="caps sm muted">If allowed</span> &nbsp;<span class="data sm">steam</span> → <b class="data sm">VPN</b> · <span class="data sm">geoip:ir</span> → <b class="data sm">Direct</b> · <span class="data sm">geosite:ir</span> → <b class="data sm">Direct</b> · <span class="muted">everything else</span> → <b class="data sm">VPN</b> <span class="dim">(default exit)</span></div>
+                        </div>
+                        <div class="row between">
+                            <span class="body-sm dim">Not sure what a connection will do? <button class="btn primary" style="margin-left:4px;" onclick="showView('explain')">CHECK WITH EXPLAIN</button></span>
+                        </div>
+                    </div>
+                    <div class="win-foot">
+                        <button class="btn solid lg"><span class="msym sm">add</span> ADD ROUTING RULE</button>
+                        <span class="body-sm dim">Exit changes take effect on new connections.</span>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 2B empty + 2C missing set -->
+            <div class="col gap-24">
+                <div class="state">
+                    <div class="state-cap"><span class="n">2B</span><span class="t">Edge: no routing rules → the default exit applies to everything</span></div>
+                    <div class="win">
+                        <div class="win-body">
+                            <div class="row between"><span class="section-title">ROUTING RULES</span><span class="data xs dim">first match wins · 0 rules</span></div>
+                            <div class="tbl">
+                                <div class="tbl-head" style="grid-template-columns:24px 92px 150px 1fr 190px 156px;">
+                                    <div></div><div>ID</div><div>APP</div><div>DESTINATION</div><div>EXIT</div><div class="right">CONTROLS</div>
+                                </div>
+                                <div class="default-row" style="grid-template-columns:24px 92px 150px 1fr 190px 156px;">
+                                    <div><span class="msym sm primary">push_pin</span></div>
+                                    <div><span class="tag">DEFAULT EXIT</span></div>
+                                    <div class="data sm muted">any app</div>
+                                    <div class="data sm muted">everything else</div>
+                                    <div class="row gap-6">
+                                        <select class="select" style="width:auto;padding:3px 26px 3px 8px;font-size:12px;background-position:right 4px center;">
+                                            <option selected>Direct · system route</option>
+                                            <option>VPN · wg0 — up</option>
+                                            <option>Work SOCKS5 · proxy — up</option>
+                                        </select>
+                                    </div>
+                                    <div></div>
+                                </div>
+                            </div>
+                            <div class="inset p-12 row gap-12">
+                                <span class="msym lg dim">alt_route</span>
+                                <div class="grow body-sm muted">No routing rules yet. Every allowed connection follows the <b class="primary">default exit</b> above. Add a rule to send an app or a destination somewhere else.</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="state">
+                    <div class="state-cap"><span class="n">2C</span><span class="t">Edge: a rule names a rule set that is missing on disk</span></div>
+                    <div class="win">
+                        <div class="win-body">
+                            <div class="tbl">
+                                <div class="tbl-row" style="grid-template-columns:24px 92px 150px 1fr 190px 156px;background:rgba(255,180,171,.06);">
+                                    <div class="row gap-4"><span class="strip" style="background:#9b8f1f; /* priority_color rung 8 */"></span><span class="rank">1</span></div>
+                                    <div class="rule-id"><span class="en"></span><span class="data xs muted">c19f0d3e</span></div>
+                                    <div class="data sm dim">—</div>
+                                    <div class="row gap-6"><span class="badge teal">SET</span><span class="data sm">geoip:ru</span><span class="badge error">MISSING</span></div>
+                                    <div class="row gap-6"><span class="dot" style="background:var(--primary);"></span><span class="data sm">Direct</span></div>
+                                    <div class="row" style="justify-content:flex-end;gap:2px;">
+                                        <button class="icon-btn" disabled><span class="msym sm">arrow_upward</span></button>
+                                        <button class="icon-btn"><span class="msym sm">arrow_downward</span></button>
+                                        <button class="btn">Disable</button>
+                                        <button class="icon-btn danger"><span class="msym sm">delete</span></button>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="callout warn">
+                                <span class="msym sm error">error</span>
+                                <div class="grow"><b>geoip:ru is not available.</b> This rule matches nothing, so connections that hit it use the next rule or the default exit. <button class="btn danger" style="margin-left:6px;" onclick="showView('sets')">OPEN RULE SETS</button></div>
+                            </div>
+                            <div class="anno"><b>Why “matches nothing” and not “fail closed”?</b> Routing never grants access, so an unmatched destination simply falls through to the next rule or the default exit — the traffic was already allowed by Access. Saying so on the row avoids the “why does my traffic go the wrong way?” question.</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ========================================================= -->
+        <!-- Add / Edit Routing rule dialog — three states             -->
+        <!-- ========================================================= -->
+        <div class="mt-24">
+            <div class="row between mb-12">
+                <div>
+                    <h2 class="section-title" style="font-size:13px;letter-spacing:.02em;">ADD / EDIT ROUTING RULE</h2>
+                    <p class="body-sm dim" style="margin:4px 0 0;">Condition (app + destination) → Exit. The fields are the same condition builder used by Access rules; Access stops after the condition with Allow / Deny / Ask.</p>
+                </div>
+                <div class="board-switch" id="dlg-switch">
+                    <button data-state="dlg-scenario" class="active" onclick="showDlg('dlg-scenario')">Geo scenario</button>
+                    <button data-state="dlg-app" onclick="showDlg('dlg-app')">Route one app</button>
+                    <button data-state="dlg-missing" onclick="showDlg('dlg-missing')">Pick a set</button>
+                </div>
+            </div>
+
+            <div class="state-board">
+                <!-- State A: geo scenario -->
+                <div class="state dlg-state" id="dlg-scenario">
+                    <div class="state-cap"><span class="n">A</span><span class="t">“geoip:ir goes Direct” — destination type = Rule set</span></div>
+                    <div class="modal">
+                        <div class="modal-head">
+                            <div class="row gap-6"><span class="msym sm primary">add_circle</span><span class="caps">ADD ROUTING RULE</span></div>
+                            <span class="msym muted">close</span>
+                        </div>
+                        <div class="modal-body">
+                            <div class="col gap-6">
+                                <span class="field-label">IF</span>
+                                <div class="card p-12 col gap-12">
+                                    <div class="row gap-12">
+                                        <span class="body-sm muted" style="width:84px;">App</span>
+                                        <select class="select" style="flex:1;">
+                                            <option selected>Any app</option>
+                                            <option>firefox</option><option>steam</option><option>spotify</option><option>cursor-bin</option>
+                                        </select>
+                                    </div>
+                                    <div class="row gap-12 top">
+                                        <span class="body-sm muted" style="width:84px;padding-top:6px;">Destination</span>
+                                        <div class="col grow gap-8">
+                                            <div class="seg" role="radiogroup">
+                                                <button>Any</button>
+                                                <button>Domain</button>
+                                                <button>Wildcard</button>
+                                                <button>CIDR</button>
+                                                <button class="active">Rule set</button>
+                                            </div>
+                                            <div class="row gap-8">
+                                                <select class="select" style="width:120px;">
+                                                    <option selected>geoip</option>
+                                                    <option>geosite</option>
+                                                </select>
+                                                <select class="select grow">
+                                                    <option selected>geoip:ir — Iran addresses (1,748)</option>
+                                                    <option>geoip:ru — Russia addresses (missing)</option>
+                                                    <option>geoip:cn — China addresses (8,102)</option>
+                                                </select>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="col gap-6">
+                                <span class="field-label">THEN</span>
+                                <div class="card p-12 col gap-12">
+                                    <div class="row gap-12">
+                                        <span class="body-sm muted" style="width:84px;">Exit</span>
+                                        <select class="select grow">
+                                            <option>VPN · wg0 — up</option>
+                                            <option>Work SOCKS5 · proxy — up</option>
+                                            <option selected>Direct · wlan0 — up</option>
+                                            <option>Backup · tun1 — absent</option>
+                                        </select>
+                                    </div>
+                                    <div class="row gap-12">
+                                        <span class="body-sm muted" style="width:84px;">Duration</span>
+                                        <div class="seg">
+                                            <button class="active">Permanent</button>
+                                            <button>This session</button>
+                                        </div>
+                                        <span class="grow"></span>
+                                        <span class="body-sm muted">Enabled</span>
+                                        <button class="switch on" aria-label="Enabled"></button>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="callout green">
+                                <span class="msym sm green">route</span>
+                                <div class="grow">Connections to destinations in <b>geoip:ir</b> from <b>any app</b> exit via <b>Direct</b>.</div>
+                            </div>
+                        </div>
+                        <div class="modal-foot">
+                            <button class="btn lg">CANCEL</button>
+                            <button class="btn solid lg"><span class="msym sm">add</span> ADD RULE</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- State B: route one app -->
+                <div class="state dlg-state hidden" id="dlg-app">
+                    <div class="state-cap"><span class="n">B</span><span class="t">“Route one app via VPN” — one rule, placed above the geo rules</span></div>
+                    <div class="modal">
+                        <div class="modal-head">
+                            <div class="row gap-6"><span class="msym sm primary">add_circle</span><span class="caps">ADD ROUTING RULE</span></div>
+                            <span class="msym muted">close</span>
+                        </div>
+                        <div class="modal-body">
+                            <div class="col gap-6">
+                                <span class="field-label">IF</span>
+                                <div class="card p-12 col gap-12">
+                                    <div class="row gap-12">
+                                        <span class="body-sm muted" style="width:84px;">App</span>
+                                        <select class="select" style="flex:1;">
+                                            <option>Any app</option>
+                                            <option>firefox</option><option selected>steam</option><option>spotify</option><option>cursor-bin</option>
+                                        </select>
+                                    </div>
+                                    <div class="row gap-12 top">
+                                        <span class="body-sm muted" style="width:84px;padding-top:6px;">Destination</span>
+                                        <div class="col grow gap-8">
+                                            <div class="seg">
+                                                <button class="active">Any</button>
+                                                <button>Domain</button>
+                                                <button>Wildcard</button>
+                                                <button>CIDR</button>
+                                                <button>Rule set</button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div class="row gap-8" style="padding-left:96px;">
+                                        <span class="body-sm dim">One rule covers every destination this app connects to. No port or domain needed.</span>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="col gap-6">
+                                <span class="field-label">THEN</span>
+                                <div class="card p-12 col gap-12">
+                                    <div class="row gap-12">
+                                        <span class="body-sm muted" style="width:84px;">Exit</span>
+                                        <select class="select grow">
+                                            <option selected>VPN · wg0 — up</option>
+                                            <option>Work SOCKS5 · proxy — up</option>
+                                            <option>Direct · wlan0 — up</option>
+                                            <option>Backup · tun1 — absent</option>
+                                        </select>
+                                    </div>
+                                    <div class="row gap-12">
+                                        <span class="body-sm muted" style="width:84px;">Duration</span>
+                                        <div class="seg"><button class="active">Permanent</button><button>This session</button></div>
+                                        <span class="grow"></span>
+                                        <span class="body-sm muted">Enabled</span>
+                                        <button class="switch on" aria-label="Enabled"></button>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="callout amber">
+                                <span class="msym sm amber">arrow_upward</span>
+                                <div class="grow">Existing rules for <b>geoip:ir</b> and <b>geosite:ir</b> are below this one, so the new rule wins for steam. If you move it under them, steam traffic to Iran goes Direct instead.</div>
+                            </div>
+                            <div class="callout green">
+                                <span class="msym sm green">route</span>
+                                <div class="grow">Connections from <b>steam</b> to <b>any destination</b> exit via <b>VPN</b>.</div>
+                            </div>
+                        </div>
+                        <div class="modal-foot">
+                            <button class="btn lg">CANCEL</button>
+                            <button class="btn solid lg"><span class="msym sm">add</span> ADD RULE</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- State C: rule-set picker with a missing set -->
+                <div class="state dlg-state hidden" id="dlg-missing">
+                    <div class="state-cap"><span class="n">C</span><span class="t">Rule-set picker — a missing set is visible and cannot be picked</span></div>
+                    <div class="modal">
+                        <div class="modal-head">
+                            <div class="row gap-6"><span class="msym sm primary">add_circle</span><span class="caps">ADD ROUTING RULE</span></div>
+                            <span class="msym muted">close</span>
+                        </div>
+                        <div class="modal-body">
+                            <div class="col gap-6">
+                                <span class="field-label">IF</span>
+                                <div class="card p-12 col gap-12">
+                                    <div class="row gap-12">
+                                        <span class="body-sm muted" style="width:84px;">App</span>
+                                        <select class="select" style="flex:1;">
+                                            <option selected>Any app</option>
+                                            <option>firefox</option><option>steam</option>
+                                        </select>
+                                    </div>
+                                    <div class="row gap-12 top">
+                                        <span class="body-sm muted" style="width:84px;padding-top:6px;">Destination</span>
+                                        <div class="col grow gap-8">
+                                            <div class="seg">
+                                                <button>Any</button><button>Domain</button><button>Wildcard</button><button>CIDR</button><button class="active">Rule set</button>
+                                            </div>
+                                            <div class="row gap-8">
+                                                <select class="select" style="width:120px;"><option>geoip</option><option selected>geosite</option></select>
+                                                <select class="select grow">
+                                                    <option selected>geosite:ir — Iranian sites (2,214)</option>
+                                                    <option>geosite:cn — China sites (4,410)</option>
+                                                    <option disabled>geosite:ru — missing, import first</option>
+                                                </select>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="callout warn">
+                                <span class="msym sm error">error</span>
+                                <div class="grow"><b>geosite:ru is not loaded.</b> Import it on the Rule sets tab first. Missing sets are listed so you can see what you expected to have.</div>
+                            </div>
+                        </div>
+                        <div class="modal-foot">
+                            <button class="btn lg">CANCEL</button>
+                            <button class="btn solid lg"><span class="msym sm">add</span> ADD RULE</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="state-note mt-12">
+                <b>What Access reuses from this dialog:</b> the IF block, Duration and Enabled. Access swaps the THEN block for a three-way <span class="badge green">ALLOW</span> <span class="badge error">DENY</span> <span class="badge orange">ASK</span> selector. Route is no longer an Access action.
+            </div>
+        </div>
+    </section>
+
+    <!-- ============================================================= -->
+    <!-- 3. RULE SETS                                                   -->
+    <!-- ============================================================= -->
+    <section class="view hidden" id="view-sets">
+        <div class="state-board">
+            <div class="state">
+                <div class="state-cap"><span class="n">3A</span><span class="t">Rule sets — imported files the daemon reads; netkeep does not download them</span></div>
+                <div class="win">
+                    <div class="win-head">
+                        <div class="row gap-6"><span class="msym sm primary">settings</span><span class="caps">SETTINGS</span></div>
+                        <span class="msym muted">close</span>
+                    </div>
+                    <div class="tabs">
+                        <button class="tab" onclick="showView('access')">ACCESS</button>
+                        <button class="tab" onclick="showView('routing')">ROUTING</button>
+                        <button class="tab active" onclick="showView('sets')">RULE SETS</button>
+                        <button class="tab" onclick="showView('explain')">EXPLAIN</button>
+                    </div>
+                    <div class="win-body">
+                        <div class="row between">
+                            <span class="section-title">RULE SETS</span>
+                            <span class="data xs dim">4 imported · 2 loaded · 1 missing · 1 corrupt</span>
+                        </div>
+
+                        <div class="callout info">
+                            <span class="msym sm primary">info</span>
+                            <div class="grow"><b>netkeep does not download rule sets.</b> To update one, replace the file on disk (for example with your usual update script) and press <b>Reload</b>. A rule whose set is missing matches nothing.</div>
+                        </div>
+
+                        <div class="tbl">
+                            <div class="tbl-head" style="grid-template-columns:140px 76px 70px 130px 96px 112px 1fr;">
+                                <div>NAME</div><div>TYPE</div><div class="right">ENTRIES</div><div>DIGEST</div><div>UPDATED</div><div>STATUS</div><div class="right">ACTIONS</div>
+                            </div>
+                            <!-- loaded geoip -->
+                            <div class="tbl-row" style="grid-template-columns:140px 76px 70px 130px 96px 112px 1fr;">
+                                <div class="row gap-6"><span class="msym sm teal">public</span><span class="data sm">geoip:ir</span></div>
+                                <div><span class="badge teal">GEOIP</span></div>
+                                <div class="data sm muted right">1,748</div>
+                                <div class="data xs muted truncate" title="sha256:8f3a91c0e2b47d58a1f0c2d1">sha256:8f3a…c2d1</div>
+                                <div class="data xs muted">2026-12-20</div>
+                                <div><span class="badge green">LOADED</span></div>
+                                <div class="row" style="justify-content:flex-end;gap:2px;">
+                                    <button class="btn"><span class="msym sm">refresh</span>RELOAD</button>
+                                    <button class="btn danger"><span class="msym sm">delete</span>REMOVE</button>
+                                </div>
+                            </div>
+                            <!-- loaded geosite -->
+                            <div class="tbl-row" style="grid-template-columns:140px 76px 70px 130px 96px 112px 1fr;">
+                                <div class="row gap-6"><span class="msym sm primary">travel_explore</span><span class="data sm">geosite:ir</span></div>
+                                <div><span class="badge primary">GEOSITE</span></div>
+                                <div class="data sm muted right">2,214</div>
+                                <div class="data xs muted truncate" title="sha256:1b0e42fa90c0d58ee9a77">sha256:1b0e…9a77</div>
+                                <div class="data xs muted">2026-12-20</div>
+                                <div><span class="badge green">LOADED</span></div>
+                                <div class="row" style="justify-content:flex-end;gap:2px;">
+                                    <button class="btn"><span class="msym sm">refresh</span>RELOAD</button>
+                                    <button class="btn danger"><span class="msym sm">delete</span>REMOVE</button>
+                                </div>
+                            </div>
+                            <!-- missing -->
+                            <div class="tbl-row" style="grid-template-columns:140px 76px 70px 130px 96px 112px 1fr;background:rgba(255,180,171,.05);">
+                                <div class="row gap-6"><span class="msym sm dim">public</span><span class="data sm muted">geoip:ru</span></div>
+                                <div><span class="badge muted">GEOIP</span></div>
+                                <div class="data sm dim right">—</div>
+                                <div class="data xs muted truncate">sha256:52c9…0f4b</div>
+                                <div class="data xs muted">2026-12-18</div>
+                                <div class="row gap-4"><span class="badge error">MISSING</span><span class="msym sm error" title="File not found in the data directory">error</span></div>
+                                <div class="row" style="justify-content:flex-end;gap:2px;">
+                                    <button class="btn"><span class="msym sm">refresh</span>RELOAD</button>
+                                    <button class="btn danger"><span class="msym sm">delete</span>REMOVE</button>
+                                </div>
+                            </div>
+                            <!-- corrupt -->
+                            <div class="tbl-row" style="grid-template-columns:140px 76px 70px 130px 96px 112px 1fr;background:rgba(255,180,171,.05);">
+                                <div class="row gap-6"><span class="msym sm dim">travel_explore</span><span class="data sm muted">geosite:cn</span></div>
+                                <div><span class="badge muted">GEOSITE</span></div>
+                                <div class="data sm dim right">—</div>
+                                <div class="data xs muted truncate">sha256:0a11…77e0</div>
+                                <div class="data xs muted">2026-12-22</div>
+                                <div class="row gap-4"><span class="badge error">CORRUPT</span><span class="msym sm error" title="Read error at byte 4096">error</span></div>
+                                <div class="row" style="justify-content:flex-end;gap:2px;">
+                                    <button class="btn"><span class="msym sm">refresh</span>RELOAD</button>
+                                    <button class="btn danger"><span class="msym sm">delete</span>REMOVE</button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="row between mt-4">
+                            <div class="legend">
+                                <span><span class="msym sm">verified</span> digest is of the file the daemon actually loaded</span>
+                                <span><span class="msym sm">schedule</span> updated = file modification time</span>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="win-foot">
+                        <div class="row gap-8">
+                            <button class="btn solid lg"><span class="msym sm">upload_file</span> IMPORT RULE SET</button>
+                            <button class="btn lg"><span class="msym sm">folder_open</span> OPEN DATA FOLDER</button>
+                        </div>
+                        <span class="body-sm dim">Reloading re-reads the file; rules keep pointing at the same set name.</span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="col gap-24">
+                <!-- Import dialog -->
+                <div class="state">
+                    <div class="state-cap"><span class="n">3B</span><span class="t">Import rule set — list of CIDRs or domains</span></div>
+                    <div class="modal" style="width:560px;">
+                        <div class="modal-head">
+                            <div class="row gap-6"><span class="msym sm primary">upload_file</span><span class="caps">IMPORT RULE SET</span></div>
+                            <span class="msym muted">close</span>
+                        </div>
+                        <div class="modal-body">
+                            <div class="row gap-12">
+                                <div class="col grow gap-4">
+                                    <span class="field-label">NAME</span>
+                                    <input class="input" value="geoip:ru"/>
+                                </div>
+                                <div class="col gap-4" style="width:170px;">
+                                    <span class="field-label">TYPE</span>
+                                    <select class="select"><option selected>geoip</option><option>geosite</option></select>
+                                </div>
+                            </div>
+                            <div class="col gap-4">
+                                <div class="row between">
+                                    <span class="field-label">ENTRIES</span>
+                                    <span class="body-sm dim">one per line · # starts a comment</span>
+                                </div>
+                                <textarea class="input" rows="6" spellcheck="false" style="resize:vertical;"># Russian address space, sample
+91.108.4.0/22
+149.154.160.0/20
+2001:67c:4e8::/48
+*.yandex.ru
+</textarea>
+                                <span class="body-sm dim">geoip accepts CIDR addresses · geosite accepts domains and *.domain wildcards.</span>
+                            </div>
+                            <div class="callout amber">
+                                <span class="msym sm amber">warning</span>
+                                <div class="grow">A rule already uses <b>geoip:ru</b>, which is currently missing. Importing here makes that rule work again.</div>
+                            </div>
+                        </div>
+                        <div class="modal-foot">
+                            <button class="btn lg">CANCEL</button>
+                            <button class="btn solid lg"><span class="msym sm">upload_file</span> IMPORT</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="state">
+                    <div class="state-cap"><span class="n">3C</span><span class="t">Removing a set that a rule uses</span></div>
+                    <div class="modal" style="width:560px;">
+                        <div class="modal-head">
+                            <div class="row gap-6"><span class="msym sm error">delete</span><span class="caps">REMOVE RULE SET</span></div>
+                            <span class="msym muted">close</span>
+                        </div>
+                        <div class="modal-body">
+                            <div class="body-md">Remove <b class="data">geoip:ir</b>?</div>
+                            <div class="body-sm muted">It is used by 1 routing rule. After removal that rule matches nothing, and traffic it used to send to <b>Direct</b> falls through to the next rule or the default exit.</div>
+                            <div class="inset p-8 row gap-8">
+                                <span class="msym sm dim">arrow_forward</span>
+                                <span class="data sm muted">any app →</span><span class="badge teal">SET</span><span class="data sm">geoip:ir</span>
+                                <span class="data sm muted">→ Direct</span>
+                            </div>
+                        </div>
+                        <div class="modal-foot">
+                            <button class="btn lg">CANCEL</button>
+                            <button class="btn danger lg">REMOVE SET</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- ============================================================= -->
+    <!-- 4. EXPLAIN                                                     -->
+    <!-- ============================================================= -->
+    <section class="view hidden" id="view-explain">
+        <div class="state-board">
+            <div class="state">
+                <div class="state-cap"><span class="n">4A</span><span class="t">Explain tab — a pointer to the full mockup</span></div>
+                <div class="win" style="width:760px;">
+                    <div class="win-head">
+                        <div class="row gap-6"><span class="msym sm primary">settings</span><span class="caps">SETTINGS</span></div>
+                        <span class="msym muted">close</span>
+                    </div>
+                    <div class="tabs">
+                        <button class="tab" onclick="showView('access')">ACCESS</button>
+                        <button class="tab" onclick="showView('routing')">ROUTING</button>
+                        <button class="tab" onclick="showView('sets')">RULE SETS</button>
+                        <button class="tab active" onclick="showView('explain')">EXPLAIN</button>
+                    </div>
+                    <div class="win-body">
+                        <div class="row between">
+                            <span class="section-title">EXPLAIN A CONNECTION</span>
+                            <span class="data xs dim">asks the daemon — same code path as live traffic</span>
+                        </div>
+                        <div class="col gap-12">
+                            <div class="card p-12 row gap-12">
+                                <span class="row center gap-6" style="justify-content:center;width:24px;"><span class="msym sm primary">search</span></span>
+                                <div class="grow"><b>1 · Access</b><div class="body-sm muted">Which access rule, or the default, decides Allow / Deny / Ask.</div></div>
+                            </div>
+                            <div class="card p-12 row gap-12">
+                                <span class="row center gap-6" style="justify-content:center;width:24px;"><span class="msym sm primary">alt_route</span></span>
+                                <div class="grow"><b>2 · Routing</b> <span class="body-sm dim">(only if Access = Allow)</span><div class="body-sm muted">Which routing rule, or the default exit, picks the exit — and whether that exit is up right now.</div></div>
+                            </div>
+                            <div class="card p-12 row gap-12">
+                                <span class="row center gap-6" style="justify-content:center;width:24px;"><span class="msym sm primary">fact_check</span></span>
+                                <div class="grow"><b>3 · Result</b><div class="body-sm muted">One sentence: “Allowed, exits via VPN” or “No dialog — allowed by default, exits via Direct”.</div></div>
+                            </div>
+                        </div>
+                        <a class="btn solid lg" href="explain_flow.html" style="text-decoration:none;align-self:flex-start;"><span class="msym sm">open_in_new</span> OPEN THE EXPLAIN MOCKUP</a>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+</div>
+
+<script>
+    // Page chrome only: switch between the four mockup views.
+    function showView(name) {
+        document.querySelectorAll('.view').forEach(v => v.classList.toggle('hidden', v.id !== 'view-' + name));
+        document.querySelectorAll('.board-switch [data-view]').forEach(b => b.classList.toggle('active', b.dataset.view === name));
+        if (history.replaceState) history.replaceState(null, '', '#' + name);
+        window.scrollTo({ top: 0, behavior: 'instant' });
+    }
+    // Open on #access / #routing / #sets / #explain when linked directly.
+    (function initView() {
+        const h = (location.hash || '').replace('#', '');
+        if (['access', 'routing', 'sets', 'explain'].includes(h)) showView(h);
+    })();
+    // Routing rule dialog: switch between its three states.
+    function showDlg(id) {
+        document.querySelectorAll('.dlg-state').forEach(s => s.classList.toggle('hidden', s.id !== id));
+        document.querySelectorAll('#dlg-switch [data-state]').forEach(b => b.classList.toggle('active', b.dataset.state === id));
+    }
+</script>
+</body>
+</html>

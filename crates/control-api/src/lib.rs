@@ -1,6 +1,6 @@
 use core_types::{
     Egress, EgressAlertKind, FlowContext, FlowEvent, PendingDecision, ProcessPriority, ProxyConfig,
-    RouteTarget, Rule, RuleAction, TransportProtocol,
+    RouteTarget, Rule, RuleAction, RuleSetMeta, SetMatch, TransportProtocol,
 };
 use serde::{Deserialize, Serialize};
 
@@ -128,6 +128,39 @@ pub enum ControlRequest {
         host: String,
         port: u16,
     },
+    // Rule sets
+    /// Import a rule set: the daemon copies `source_path` under its data
+    /// directory, parses it to validate and count entries, records the
+    /// digest, and bumps `routing_revision`. The CLI builds this request
+    /// after reading the file; the daemon never downloads anything.
+    UpdateRuleSet {
+        /// Set id, `<kind>:<code>` (e.g. `geoip:ir`).
+        name: String,
+        /// Kind: geoip | geosite.
+        kind: String,
+        /// Path to the `.dat` file on the machine (the daemon reads it).
+        source_path: String,
+    },
+    /// List imported rule sets with status.
+    ListRuleSets,
+    /// Status of one imported rule set (loaded / missing / corrupt).
+    RuleSetStatus {
+        name: String,
+    },
+    /// Re-read a set from its stored file (after the user replaced it).
+    ReloadRuleSet {
+        name: String,
+    },
+    /// Remove an imported rule set row and its copied file. Rules that
+    /// reference it stay and start failing closed on Access rules.
+    DeleteRuleSet {
+        name: String,
+    },
+    /// Recompute the loaded sets a pending decision's flow belongs to
+    /// (display only; never changes the verdict).
+    PendingSets {
+        pending_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,6 +175,9 @@ pub enum ControlResponse {
         created_at_secs: u64,
         deadline_at_secs: u64,
         protocol: TransportProtocol,
+        /// Loaded rule sets the flow belongs to (display only).
+        #[serde(default)]
+        matched_sets: Vec<SetMatch>,
     },
     /// Returned when a flow immediately matches a stored rule.
     /// `route_target` is `Some` only when `action == Route`; it holds the
@@ -189,6 +225,24 @@ pub enum ControlResponse {
         latency_ms: u64,
         error: Option<String>,
     },
+    RuleSetList(Vec<RuleSetStatusRecord>),
+    RuleSetStatus(RuleSetStatusRecord),
+    PendingSets {
+        pending_id: String,
+        matched_sets: Vec<SetMatch>,
+    },
+}
+
+/// One row of `RuleSetList` / `RuleSetStatus`: the stored row plus the
+/// daemon's current load state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleSetStatusRecord {
+    pub meta: RuleSetMeta,
+    /// "loaded" | "missing" | "corrupt" | "unloaded"
+    pub status: String,
+    /// Reason when not loaded, for the tooltip.
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 // NEW: Push notifications sent from daemon to subscribers
@@ -389,6 +443,74 @@ pub fn validate_request(req: &ControlRequest) -> Result<(), String> {
             Err("host cannot be empty".to_string())
         }
         ControlRequest::TestRouteTarget { port: 0, .. } => Err("port cannot be 0".to_string()),
+        ControlRequest::UpdateRuleSet {
+            name,
+            kind,
+            source_path,
+        } => {
+            if name.trim().is_empty() {
+                return Err("rule set name cannot be empty".to_string());
+            }
+            let Some(format) = core_types::RuleSetFormat::parse(kind) else {
+                return Err(format!(
+                    "unknown rule set kind {kind:?}; use geoip or geosite"
+                ));
+            };
+            // A set id must carry the same prefix as its kind: `geoip:ir`
+            // imported as `geosite` would shadow the wrong namespace.
+            match name.split_once(':') {
+                Some((prefix, code))
+                    if prefix.eq_ignore_ascii_case(format.as_str()) && !code.trim().is_empty() => {}
+                _ => {
+                    return Err(format!(
+                        "rule set name {name:?} must be `{}:<code>`",
+                        format.as_str()
+                    ))
+                }
+            }
+            if source_path.trim().is_empty() {
+                return Err("rule set file path cannot be empty".to_string());
+            }
+            Ok(())
+        }
+        ControlRequest::RuleSetStatus { name }
+        | ControlRequest::ReloadRuleSet { name }
+        | ControlRequest::DeleteRuleSet { name }
+            if name.trim().is_empty() =>
+        {
+            Err("rule set name cannot be empty".to_string())
+        }
+        ControlRequest::PendingSets { pending_id } if pending_id.trim().is_empty() => {
+            Err("pending id cannot be empty".to_string())
+        }
+        // A RuleSet destination needs a process constraint (ladder slot) and a
+        // known `geoip:` / `geosite:` prefix. Checked here so every front-end
+        // (CLI, GPUI, tray) gets the same rejection.
+        ControlRequest::AddRule(rule)
+        | ControlRequest::AddRuleWithProcessPriority { rule, .. }
+        | ControlRequest::ResolvePendingWithRule { rule, .. } => {
+            validate_rule_set_destination(rule)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_rule_set_destination(rule: &Rule) -> Result<(), String> {
+    match &rule.destination {
+        core_types::DestinationMatcher::RuleSet { set_id } => {
+            if core_types::normalize_set_id(set_id).is_none() {
+                return Err(format!(
+                    "rule set id {set_id:?} must be `geoip:<code>` or `geosite:<code>`"
+                ));
+            }
+            if rule.process_name.is_none() && rule.process_exe.is_none() {
+                return Err(
+                    "a rule-set destination requires a process constraint (--process or --process-exe)"
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -579,6 +701,7 @@ mod tests {
             },
             created_at_secs: 1000,
             deadline_at_secs: 1100,
+            matched_sets: Vec::new(),
         };
         let notif = PushNotification::PendingCreated { decision };
         let json = serde_json::to_string(&notif).unwrap();
@@ -696,5 +819,147 @@ mod tests {
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("ProxyTestResult"));
         assert!(json.contains("150"));
+    }
+}
+
+#[cfg(test)]
+mod rule_set_tests {
+    use super::*;
+    use core_types::{DestinationMatcher, RuleDuration};
+
+    fn rule(action: RuleAction, dest: DestinationMatcher, proc: Option<&str>) -> Rule {
+        Rule {
+            id: "r".into(),
+            enabled: true,
+            action,
+            duration: RuleDuration::Permanent,
+            process_name: proc.map(str::to_string),
+            process_exe: None,
+            destination: dest,
+            egress_id: None,
+            priority: 0.0,
+        }
+    }
+
+    #[test]
+    fn ruleset_destination_json_round_trips() {
+        let r = rule(
+            RuleAction::Deny,
+            DestinationMatcher::RuleSet {
+                set_id: "geoip:ir".into(),
+            },
+            Some("firefox"),
+        );
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.contains("RuleSet"), "{json}");
+        let back: Rule = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, r);
+    }
+
+    #[test]
+    fn ruleset_rule_requires_process_and_known_prefix() {
+        let ok = ControlRequest::AddRule(rule(
+            RuleAction::Deny,
+            DestinationMatcher::RuleSet {
+                set_id: "geosite:ads".into(),
+            },
+            Some("firefox"),
+        ));
+        assert_eq!(validate_request(&ok), Ok(()));
+        let no_proc = ControlRequest::AddRule(rule(
+            RuleAction::Allow,
+            DestinationMatcher::RuleSet {
+                set_id: "geoip:ir".into(),
+            },
+            None,
+        ));
+        assert!(validate_request(&no_proc).is_err());
+        let bad_prefix = ControlRequest::AddRule(rule(
+            RuleAction::Deny,
+            DestinationMatcher::RuleSet {
+                set_id: "geoip:".into(),
+            },
+            Some("f"),
+        ));
+        assert!(validate_request(&bad_prefix).is_err());
+        // The same checks apply to the dialog's atomic resolve.
+        let pending = ControlRequest::ResolvePendingWithRule {
+            pending_id: "p1".into(),
+            action: RuleAction::Deny,
+            rule: rule(
+                RuleAction::Deny,
+                DestinationMatcher::RuleSet {
+                    set_id: "bogus:x".into(),
+                },
+                Some("f"),
+            ),
+        };
+        assert!(validate_request(&pending).is_err());
+    }
+
+    #[test]
+    fn update_rule_set_request_validation() {
+        let ok = ControlRequest::UpdateRuleSet {
+            name: "geoip:ir".into(),
+            kind: "geoip".into(),
+            source_path: "/tmp/geoip.dat".into(),
+        };
+        assert_eq!(validate_request(&ok), Ok(()));
+        let mismatch = ControlRequest::UpdateRuleSet {
+            name: "geoip:ir".into(),
+            kind: "geosite".into(),
+            source_path: "/tmp/geoip.dat".into(),
+        };
+        assert!(validate_request(&mismatch).is_err());
+        let unknown = ControlRequest::UpdateRuleSet {
+            name: "geoip:ir".into(),
+            kind: "asn".into(),
+            source_path: "/tmp/x".into(),
+        };
+        assert!(validate_request(&unknown).is_err());
+        let no_file = ControlRequest::UpdateRuleSet {
+            name: "geoip:ir".into(),
+            kind: "geoip".into(),
+            source_path: " ".into(),
+        };
+        assert!(validate_request(&no_file).is_err());
+    }
+
+    #[test]
+    fn pending_created_matched_sets_default_on_old_json() {
+        // Older daemons omit `matched_sets`; a new client must still parse.
+        let old = r#"{"PendingCreated":{"pending_id":"p1","created_at_secs":1,"deadline_at_secs":2,"protocol":"Tcp"}}"#;
+        let decoded: ControlResponse = serde_json::from_str(old).expect("old JSON");
+        match decoded {
+            ControlResponse::PendingCreated { matched_sets, .. } => {
+                assert!(matched_sets.is_empty())
+            }
+            other => panic!("{other:?}"),
+        }
+        let with = ControlResponse::PendingCreated {
+            pending_id: "p1".into(),
+            created_at_secs: 1,
+            deadline_at_secs: 2,
+            protocol: TransportProtocol::Tcp,
+            matched_sets: vec![core_types::SetMatch {
+                set_id: "geoip:ir".into(),
+                set_type: core_types::RuleSetFormat::Geoip,
+                entry_count: 1748,
+            }],
+        };
+        let json = serde_json::to_string(&with).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlResponse>(&json).unwrap(),
+            with
+        );
+    }
+
+    #[test]
+    fn pending_sets_round_trips() {
+        let req = ControlRequest::PendingSets {
+            pending_id: "pending-1".into(),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert_eq!(serde_json::from_str::<ControlRequest>(&json).unwrap(), req);
     }
 }

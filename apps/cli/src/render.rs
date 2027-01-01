@@ -85,6 +85,7 @@ fn destination_color(destination: &DestinationMatcher) -> Color {
         DestinationMatcher::Cidr(_) => Color::FG_BRIGHT_CYAN,
         DestinationMatcher::DomainExact(_) => Color::FG_GREEN,
         DestinationMatcher::DomainWildcard(_) => Color::FG_YELLOW,
+        DestinationMatcher::RuleSet { .. } => Color::FG_BRIGHT_MAGENTA,
     }
 }
 
@@ -491,8 +492,47 @@ fn render_table(response: &ControlResponse, filter: Option<&RuleFilter>) -> Resu
                 ))
             }
         }
+        ControlResponse::RuleSetList(rows) => Ok(render_rulesets_table(rows)),
+        ControlResponse::RuleSetStatus(row) => Ok(render_rulesets_table(std::slice::from_ref(row))),
+        ControlResponse::PendingSets {
+            pending_id,
+            matched_sets,
+        } => Ok(format!(
+            "pending {} matched sets: {}",
+            pending_id,
+            if matched_sets.is_empty() {
+                "none".to_string()
+            } else {
+                matched_sets
+                    .iter()
+                    .map(|m| format!("{} ({})", m.set_id, m.entry_count))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        )),
         ControlResponse::Error(msg) => Err(format!("daemon error: {}", msg)),
     }
+}
+
+/// One-line-per-set table for `ruleset list` / `ruleset status`.
+fn render_rulesets_table(rows: &[control_api::RuleSetStatusRecord]) -> String {
+    if rows.is_empty() {
+        return "no rule sets imported".to_string();
+    }
+    let mut builder = tabled::builder::Builder::new();
+    builder.push_record(["name", "format", "entries", "digest", "updated", "status"]);
+    for row in rows {
+        let digest: String = row.meta.digest.chars().take(12).collect();
+        builder.push_record([
+            row.meta.id.as_str(),
+            row.meta.format.as_str(),
+            &row.meta.entry_count.to_string(),
+            digest.as_str(),
+            &row.meta.updated_at_secs.to_string(),
+            row.status.as_str(),
+        ]);
+    }
+    builder.build().to_string()
 }
 
 fn render_rules_table(rules: &[Rule], filter: Option<&RuleFilter>) -> Result<String, String> {
@@ -882,6 +922,20 @@ fn render_flat(response: &ControlResponse, filter: Option<&RuleFilter>) -> Resul
         ControlResponse::PendingList(pendings) => render_pending_flat(pendings),
         ControlResponse::FlowList(flows) => render_flows_flat(flows),
         ControlResponse::EgressAlertList(rows) => render_alerts_flat(rows),
+        ControlResponse::RuleSetList(rows) => Ok(render_rulesets_table(rows)),
+        ControlResponse::RuleSetStatus(row) => Ok(render_rulesets_table(std::slice::from_ref(row))),
+        ControlResponse::PendingSets {
+            pending_id,
+            matched_sets,
+        } => Ok(format!(
+            "pending {} matched sets: {}",
+            pending_id,
+            matched_sets
+                .iter()
+                .map(|m| m.set_id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
         ControlResponse::EgressList(egresses) => render_egress_flat(egresses),
         ControlResponse::ProxyList(proxies) => render_proxy_flat(proxies),
         ControlResponse::NfqueueStatus { enabled, queue_num } => {
@@ -1171,6 +1225,20 @@ fn render_text(response: &ControlResponse, filter: Option<&RuleFilter>) -> Resul
                 ))
             }
         }
+        ControlResponse::RuleSetList(rows) => Ok(render_rulesets_table(rows)),
+        ControlResponse::RuleSetStatus(row) => Ok(render_rulesets_table(std::slice::from_ref(row))),
+        ControlResponse::PendingSets {
+            pending_id,
+            matched_sets,
+        } => Ok(format!(
+            "pending {} matched sets: {}",
+            pending_id,
+            matched_sets
+                .iter()
+                .map(|m| m.set_id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
         ControlResponse::Error(msg) => Err(format!("daemon error: {}", msg)),
     }
 }
@@ -1218,7 +1286,10 @@ fn render_md(response: &ControlResponse, filter: Option<&RuleFilter>) -> Result<
         | ControlResponse::SubscriptionAck
         | ControlResponse::Unlocked
         | ControlResponse::RoutedTcpReady { .. }
-        | ControlResponse::ProxyTestResult { .. } => Ok(render_single(response)),
+        | ControlResponse::ProxyTestResult { .. }
+        | ControlResponse::RuleSetList(_)
+        | ControlResponse::RuleSetStatus(_)
+        | ControlResponse::PendingSets { .. } => Ok(render_single(response)),
         ControlResponse::Error(msg) => Err(format!("daemon error: {}", msg)),
     }
 }
@@ -1256,6 +1327,20 @@ fn render_single(response: &ControlResponse) -> String {
                 )
             }
         }
+        ControlResponse::RuleSetList(rows) => render_rulesets_table(rows),
+        ControlResponse::RuleSetStatus(row) => render_rulesets_table(std::slice::from_ref(row)),
+        ControlResponse::PendingSets {
+            pending_id,
+            matched_sets,
+        } => format!(
+            "pending {} matched sets: {}",
+            pending_id,
+            matched_sets
+                .iter()
+                .map(|m| m.set_id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         _ => unreachable!(),
     }
 }
@@ -1462,6 +1547,7 @@ fn destination_str(d: &DestinationMatcher) -> String {
         | DestinationMatcher::Cidr(v)
         | DestinationMatcher::DomainExact(v)
         | DestinationMatcher::DomainWildcard(v) => v,
+        DestinationMatcher::RuleSet { set_id } => set_id,
         DestinationMatcher::Any => "any",
     }
     .to_string()
@@ -1554,4 +1640,71 @@ fn render_alerts_flat(rows: &[control_api::EgressAlertRecord]) -> Result<String,
         ));
     }
     Ok(out.trim_end().to_string())
+}
+
+#[cfg(test)]
+mod rule_set_render_tests {
+    use super::*;
+    use control_api::RuleSetStatusRecord;
+    use core_types::{DestinationMatcher, RuleAction, RuleDuration, RuleSetFormat, RuleSetMeta};
+
+    #[test]
+    fn render_rule_list_prints_rule_set_id() {
+        let mut rule = Rule {
+            id: "deny-ir".into(),
+            enabled: true,
+            action: RuleAction::Deny,
+            duration: RuleDuration::Permanent,
+            process_name: Some("firefox".into()),
+            process_exe: None,
+            destination: DestinationMatcher::RuleSet {
+                set_id: "geoip:ir".into(),
+            },
+            egress_id: None,
+            priority: 8.5,
+        };
+        rule.priority = 8.5;
+        let out =
+            render_text(&ControlResponse::RuleList(vec![rule.clone()]), None).expect("render");
+        assert!(
+            out.contains("geoip:ir"),
+            "text render shows the set id: {out}"
+        );
+        let out = render_flat(&ControlResponse::RuleList(vec![rule]), None).expect("render");
+        assert!(
+            out.contains("geoip:ir"),
+            "flat render shows the set id: {out}"
+        );
+    }
+
+    #[test]
+    fn render_ruleset_list_shows_entries_digest_status() {
+        let record = RuleSetStatusRecord {
+            meta: RuleSetMeta {
+                id: "geoip:ir".into(),
+                name: "geoip:ir".into(),
+                format: RuleSetFormat::Geoip,
+                source_path: "/x".into(),
+                digest: "abcdef1234567890".into(),
+                entry_count: 1748,
+                updated_at_secs: 1700,
+            },
+            status: "loaded".into(),
+            detail: None,
+        };
+        let out = render_text(&ControlResponse::RuleSetList(vec![record]), None).expect("render");
+        assert!(out.contains("geoip:ir"));
+        assert!(out.contains("1748"));
+        assert!(out.contains("abcdef123456"));
+        assert!(out.contains("loaded"));
+    }
+
+    /// A geoip:ir rule round-trips through the CLI parser and the text render.
+    #[test]
+    fn parse_and_render_round_trip() {
+        let dest = crate::cmd::parse_destination("geoip:ir").expect("parse");
+        assert_eq!(destination_str(&dest), "geoip:ir");
+        let wm = crate::cmd::parse_destination("geosite:ads").expect("parse");
+        assert_eq!(destination_str(&wm), "geosite:ads");
+    }
 }

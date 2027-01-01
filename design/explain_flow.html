@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Netkeep - Explain a connection</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600&display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap" rel="stylesheet"/>
+<link href="access_routing.css" rel="stylesheet"/>
+<style>
+    .stage { background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+    .stage.dim { opacity: .75; }
+    .stage-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .stage-title { display: flex; align-items: center; gap: 8px; }
+    .stage-num { width: 22px; height: 22px; border-radius: 50%; background: var(--surface-variant); border: 1px solid var(--border); display: inline-flex; align-items: center; justify-content: center; font-family: "Space Grotesk", monospace; font-size: 11px; color: var(--primary); }
+    .verdict { font-size: 20px; line-height: 24px; font-weight: 700; letter-spacing: -.01em; display: inline-flex; align-items: center; gap: 8px; }
+    .matched { font-size: 14px; line-height: 20px; }
+    .matched code, .why-id { font-family: "Space Grotesk", ui-monospace, monospace; font-size: 12px; color: var(--primary); background: rgba(173,198,255,.10); border: 1px solid rgba(173,198,255,.25); padding: 1px 5px; border-radius: 3px; }
+    .checked { border: 1px solid var(--border); border-radius: 4px; overflow: hidden; }
+    .checked-head { display: flex; align-items: center; gap: 6px; padding: 6px 10px; background: var(--bg); border-bottom: 1px solid var(--border); font-size: 10px; letter-spacing: .05em; font-weight: 700; text-transform: uppercase; color: var(--muted); }
+    .chk { display: grid; grid-template-columns: 28px 78px 1.25fr 1fr 26px; gap: 10px; align-items: center; padding: 6px 10px; border-bottom: 1px solid var(--border); font-size: 12px; line-height: 16px; }
+    .chk > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .chk:last-child { border-bottom: none; }
+    .chk.win { background: rgba(173,198,255,.07); }
+    .chk.skip { opacity: .55; }
+    .chk .id { font-family: "Space Grotesk", monospace; font-size: 11px; color: var(--muted); }
+    .chk .cond { font-family: "Space Grotesk", monospace; font-size: 12px; color: var(--text); }
+    .chk .why { color: var(--muted); }
+    .chk.win .why { color: var(--primary); }
+    .chk .mark { text-align: right; }
+    .connector { display: flex; align-items: center; gap: 10px; padding: 0 16px; }
+    .connector .line { flex: 1; height: 1px; background: var(--border); }
+    .connector .label { font-size: 10px; letter-spacing: .05em; font-weight: 700; text-transform: uppercase; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; }
+    .exit-chip { display: inline-flex; align-items: center; gap: 8px; padding: 3px 10px; border-radius: 4px; border: 1px solid rgba(173,198,255,.4); background: rgba(173,198,255,.08); }
+    .exit-chip .name { font-size: 14px; font-weight: 600; }
+    .example { font-family: inherit; font-size: 12px; line-height: 16px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--muted); cursor: pointer; }
+    .example:hover { color: var(--text); border-color: var(--outline); }
+    .example.active { color: var(--primary); border-color: rgba(173,198,255,.6); background: rgba(173,198,255,.08); }
+    .result { display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px; border-radius: 4px; border: 1px solid var(--border); background: var(--surface-container); }
+    .result .big { font-size: 15px; line-height: 22px; font-weight: 600; }
+</style>
+</head>
+<body>
+<div class="page">
+    <div class="page-head">
+        <div>
+            <h1>Explain a connection</h1>
+            <p>Type an app and a destination. Netkeep walks the two lists in order, top to bottom, and shows which rule — or which default — decides. Same evaluation as live traffic.</p>
+        </div>
+    </div>
+
+    <div class="state-board">
+        <div class="state">
+            <div class="win" style="width:960px;">
+                <div class="win-head">
+                    <div class="row gap-6"><span class="msym sm primary">settings</span><span class="caps">SETTINGS</span></div>
+                    <span class="msym muted">close</span>
+                </div>
+                <div class="tabs">
+                    <button class="tab">ACCESS</button>
+                    <button class="tab">ROUTING</button>
+                    <button class="tab">RULE SETS</button>
+                    <button class="tab active">EXPLAIN</button>
+                </div>
+                <div class="win-body">
+                    <div class="row between">
+                        <span class="section-title">EXPLAIN A CONNECTION</span>
+                        <span class="data xs dim">first match wins · top to bottom</span>
+                    </div>
+
+                    <!-- Input -->
+                    <div class="card p-12 col gap-12">
+                        <div class="row gap-12" style="align-items:flex-end;">
+                            <div class="col gap-4" style="width:220px;">
+                                <span class="field-label">APP</span>
+                                <select class="select" id="in-app">
+                                    <option value="firefox">firefox</option>
+                                    <option value="curl">curl</option>
+                                    <option value="steam">steam</option>
+                                    <option value="firewalld">firewalld</option>
+                                    <option value="spotify">spotify</option>
+                                    <option value="">(unknown app)</option>
+                                </select>
+                            </div>
+                            <div class="col gap-4 grow">
+                                <span class="field-label">DESTINATION — DOMAIN OR IP</span>
+                                <input class="input" id="in-dest" list="dest-suggest" value="accounts.google.com" spellcheck="false" autocomplete="off" placeholder="e.g. accounts.google.com or 142.250.80.100"/>
+                                <datalist id="dest-suggest">
+                                    <option value="accounts.google.com"></option>
+                                    <option value="cdn.steamstatic.com"></option>
+                                    <option value="digikala.com"></option>
+                                    <option value="yandex.ru"></option>
+                                    <option value="142.250.80.100"></option>
+                                    <option value="2.144.1.5"></option>
+                                    <option value="192.168.1.10"></option>
+                                </datalist>
+                            </div>
+                            <button class="btn solid lg" onclick="evaluate()"><span class="msym sm">search</span> EXPLAIN</button>
+                        </div>
+                        <div class="row wrap gap-6" id="examples">
+                            <span class="caps xs dim" style="margin-right:4px;">TRY</span>
+                            <button class="example" data-app="firefox" data-dest="accounts.google.com" onclick="pickExample(this)">firefox → accounts.google.com</button>
+                            <button class="example" data-app="firefox" data-dest="digikala.com" onclick="pickExample(this)">firefox → digikala.com</button>
+                            <button class="example" data-app="firefox" data-dest="2.144.1.5" onclick="pickExample(this)">firefox → 2.144.1.5</button>
+                            <button class="example" data-app="steam" data-dest="cdn.steamstatic.com" onclick="pickExample(this)">steam → cdn.steamstatic.com</button>
+                            <button class="example" data-app="curl" data-dest="142.250.80.100" onclick="pickExample(this)">curl → 142.250.80.100</button>
+                            <button class="example" data-app="firefox" data-dest="yandex.ru" onclick="pickExample(this)">firefox → yandex.ru</button>
+                            <button class="example" data-app="" data-dest="2.144.1.5" onclick="pickExample(this)">(unknown app) → 2.144.1.5</button>
+                        </div>
+                    </div>
+
+                    <!-- Result: Access -->
+                    <div class="stage" id="stage-access">
+                        <div class="stage-head">
+                            <div class="stage-title">
+                                <span class="stage-num">1</span>
+                                <span class="caps muted">ACCESS</span>
+                                <span class="body-sm dim">is this connection allowed?</span>
+                            </div>
+                            <span class="verdict" id="access-verdict"></span>
+                        </div>
+                        <div class="matched" id="access-matched"></div>
+                        <div class="checked" id="access-checked"></div>
+                    </div>
+
+                    <!-- Connector -->
+                    <div class="connector">
+                        <span class="line"></span>
+                        <span class="label" id="connector-label"><span class="msym sm">south</span> IF ALLOWED, ASK ROUTING</span>
+                        <span class="line"></span>
+                    </div>
+
+                    <!-- Result: Routing -->
+                    <div class="stage" id="stage-routing">
+                        <div class="stage-head">
+                            <div class="stage-title">
+                                <span class="stage-num">2</span>
+                                <span class="caps muted">ROUTING</span>
+                                <span class="body-sm dim">which exit?</span>
+                            </div>
+                            <span class="exit-chip" id="routing-exit"></span>
+                        </div>
+                        <div class="matched" id="routing-matched"></div>
+                        <div id="routing-notes" class="col gap-6"></div>
+                        <div class="checked" id="routing-checked"></div>
+                    </div>
+
+                    <!-- One-line result -->
+                    <div class="result" id="final"></div>
+                </div>
+                <div class="win-foot">
+                    <span class="body-sm dim">Routing is only consulted after Access says Allow. A Deny never reaches step 2.</span>
+                    <span class="body-sm dim">Changes to rules appear here immediately.</span>
+                </div>
+            </div>
+        </div>
+
+        <div class="col gap-16" style="max-width:320px;">
+            <div class="anno"><b>Order, not specificity.</b> The rows are numbered exactly as in the Rules tabs. The first rule whose app and destination both match wins; the pinned default row is the last thing checked.</div>
+            <div class="anno"><b>“No rule → default”.</b> The phrase always names the pinned default row (access: Ask; exit: VPN), so the user can jump to the tab and change it.</div>
+            <div class="anno"><b>Skipped rules are shown.</b> A rule with a missing rule set, a disabled rule, or an app that does not match is listed greyed with the reason. This answers “why didn’t my rule fire?”</div>
+            <div class="anno"><b>Unknown app.</b> When the process could not be proven, rules that name an app never match (fail closed). Rules with no app constraint still apply.</div>
+            <div class="anno"><b>Unknown destination.</b> Domain rules can’t match; IP rules and sets still can, because the IP address is always known.</div>
+        </div>
+    </div>
+</div>
+
+<script>
+    // ------------------------------------------------------------------
+    // Fixture: same rules and sets as access_routing_settings.html.
+    // A real Explain asks the daemon; this page only shows the presentation.
+    // ------------------------------------------------------------------
+    const ACCESS_RULES = [
+        { id: '7c1e9a20', rank: 1, enabled: true,  app: 'firefox',   dest: { t: 'wildcard', v: 'mozilla.com' }, action: 'ALLOW' },
+        { id: 'b71e0a44', rank: 2, enabled: true,  app: 'curl',      dest: { t: 'cidr', v: '142.250.0.0/15' }, action: 'DENY' },
+        { id: 'd94a1b0e', rank: 3, enabled: true,  app: 'steam',     dest: { t: 'any' },                       action: 'ASK' },
+        { id: 'a3f9c2d1', rank: 4, enabled: true,  app: null,        dest: { t: 'wildcard', v: 'telemetry.example.com' }, action: 'DENY' },
+        { id: 'c02d9f77', rank: 5, enabled: false, app: 'firewalld', dest: { t: 'cidr', v: '192.168.1.0/24' }, action: 'ALLOW' },
+    ];
+    const DEFAULT_ACCESS = 'ASK';
+
+    const ROUTING_RULES = [
+        { id: 'e4b10c88', rank: 1, enabled: true, app: 'steam', dest: { t: 'any' },                exit: 'VPN',    via: 'wg0' },
+        { id: '5a7d3f12', rank: 2, enabled: true, app: null,    dest: { t: 'set', set: 'geoip:ir' }, exit: 'Direct', via: 'wlan0' },
+        { id: '9c02ab31', rank: 3, enabled: true, app: null,    dest: { t: 'set', set: 'geosite:ir' }, exit: 'Direct', via: 'wlan0' },
+        { id: 'c19f0d3e', rank: 4, enabled: true, app: null,    dest: { t: 'set', set: 'geoip:ru' }, exit: 'Direct', via: 'wlan0' },
+    ];
+    const DEFAULT_EXIT = { exit: 'VPN', via: 'wg0' };
+    const EXIT_COLOR = { VPN: 'var(--green)', Direct: 'var(--primary)', 'Work SOCKS5': 'var(--teal)' };
+    const ACTION_COLOR = { ALLOW: 'var(--green)', DENY: 'var(--error)', ASK: 'var(--orange)' };
+
+    const SETS = {
+        'geoip:ir':   { type: 'geoip',   status: 'loaded', cidrs: ['2.144.0.0/16', '5.22.0.0/16', '78.38.0.0/15', '185.105.184.0/22'] },
+        'geosite:ir': { type: 'geosite', status: 'loaded', domains: ['digikala.com', 'aparat.com', 'varzesh3.com', 'github.ir'] },
+        'geoip:ru':   { type: 'geoip',   status: 'missing', cidrs: [] },
+        'geosite:cn': { type: 'geosite', status: 'corrupt', domains: [] },
+    };
+
+    // ------------------------------------------------------------------
+    // Matching helpers (IPv4 only, as the mockup's CIDR editor is)
+    // ------------------------------------------------------------------
+    const ipToInt = s => s.trim().split('.').reduce((a, o) => (a << 8) + (Number(o) & 255), 0) >>> 0;
+    function inCidr(ip, cidr) {
+        if (!/^\d+\.\d+\.\d+\.\d+$/.test(ip)) return false;
+        const [net, bitsStr] = cidr.split('/');
+        const bits = bitsStr === undefined ? 32 : Number(bitsStr);
+        const mask = bits === 0 ? 0 : (0xFFFFFFFF << (32 - bits)) >>> 0;
+        return (ipToInt(ip) & mask) === (ipToInt(net) & mask);
+    }
+    const domainMatches = (domain, ruleDomain) => domain === ruleDomain || domain.endsWith('.' + ruleDomain);
+
+    function destLabel(d) {
+        if (d.t === 'any') return 'any destination';
+        if (d.t === 'set') return d.set;
+        if (d.t === 'wildcard') return '*.' + d.v;
+        return d.v;
+    }
+    function appLabel(app, ruleApp) {
+        return ruleApp ? ruleApp : 'any app';
+    }
+
+    // Returns { ok, why, skip? } describing whether a rule's condition matches the query.
+    function matchDest(d, q) {
+        switch (d.t) {
+            case 'any': return { ok: true, why: 'any destination' };
+            case 'exact':
+                return q.domain && q.domain === d.v
+                    ? { ok: true, why: 'domain matches' }
+                    : { ok: false, why: q.domain ? 'domain is not ' + d.v : 'no domain known' };
+            case 'wildcard':
+                return q.domain && domainMatches(q.domain, d.v)
+                    ? { ok: true, why: 'domain matches *.' + d.v }
+                    : { ok: false, why: q.domain ? 'domain is not *.' + d.v : 'no domain known' };
+            case 'cidr':
+                return inCidr(q.ip, d.v) ? { ok: true, why: 'IP in ' + d.v } : { ok: false, why: 'IP not in ' + d.v };
+            case 'set': {
+                const set = SETS[d.set];
+                if (!set || set.status !== 'loaded') {
+                    return { ok: false, skip: true, why: 'set ' + d.set + ' is ' + (set ? set.status : 'missing') };
+                }
+                if (set.type === 'geoip') {
+                    return set.cidrs.some(c => inCidr(q.ip, c))
+                        ? { ok: true, why: 'IP in ' + d.set }
+                        : { ok: false, why: 'not in ' + d.set };
+                }
+                return q.domain && set.domains.some(dom => domainMatches(q.domain, dom))
+                    ? { ok: true, why: 'domain in ' + d.set }
+                    : { ok: false, why: q.domain ? 'not in ' + d.set : 'no domain known' };
+            }
+        }
+    }
+
+    function matchRule(rule, q) {
+        if (!rule.enabled) return { ok: false, why: 'disabled' };
+        if (rule.app) {
+            if (!q.app) return { ok: false, why: 'app not proven — app rule skipped' };
+            if (rule.app !== q.app) return { ok: false, why: 'app is ' + q.app };
+        }
+        const dm = matchDest(rule.dest, q);
+        if (!dm.ok) return dm;
+        return { ok: true, why: 'matches' };
+    }
+
+    // ------------------------------------------------------------------
+    // Evaluate and render
+    // ------------------------------------------------------------------
+    function evaluate() {
+        const raw = document.getElementById('in-dest').value.trim().toLowerCase();
+        const q = {
+            app: document.getElementById('in-app').value || null,
+            domain: /^\d+\.\d+\.\d+\.\d+$/.test(raw) ? null : (raw || null),
+            ip: /^\d+\.\d+\.\d+\.\d+$/.test(raw) ? raw : null,
+        };
+        document.querySelectorAll('#examples .example').forEach(b =>
+            b.classList.toggle('active', b.dataset.app === (document.getElementById('in-app').value) && b.dataset.dest === raw));
+
+        // ---------- 1. Access ----------
+        const accessRows = [];
+        let accessWin = null, accessWinWhy = '';
+        for (const r of ACCESS_RULES) {
+            const m = matchRule(r, q);
+            if (m.ok) { accessWin = r; accessWinWhy = m.why; accessRows.push({ r, m, win: true }); break; }
+            accessRows.push({ r, m, win: false });
+        }
+        const accessAction = accessWin ? accessWin.action : DEFAULT_ACCESS;
+        const accessColor = ACTION_COLOR[accessAction];
+
+        document.getElementById('access-verdict').innerHTML =
+            `<span class="msym lg fill" style="color:${accessColor};">${accessAction === 'ALLOW' ? 'gpp_good' : accessAction === 'DENY' ? 'gpp_bad' : 'help'}</span><span style="color:${accessColor};">${accessAction}</span>`;
+
+        document.getElementById('access-matched').innerHTML = accessWin
+            ? `Matched access rule <code>${accessWin.id}</code> — <b>${appLabel(q.app, accessWin.app)} → ${destLabel(accessWin.dest)} → ${accessWin.action}</b>`
+            : `No access rule matched (all rules above checked) → <b>default access: ${DEFAULT_ACCESS.charAt(0) + DEFAULT_ACCESS.slice(1).toLowerCase()}</b>`;
+
+        const accChk = [];
+        accessRows.forEach(({ r, m, win }) => {
+            accChk.push(chkRow(r, m, win));
+        });
+        if (!accessWin) {
+            accChk.push(`<div class="chk win"><span class="id">—</span><span class="id">default</span><span class="cond">any app → any destination</span><span class="why">no rule matched → ${accessAction}</span><span class="mark"><span class="msym sm primary">check</span></span></div>`);
+        }
+        document.getElementById('access-checked').innerHTML =
+            `<div class="checked-head"><span class="msym sm">list</span>RULES CHECKED IN ORDER</div>` + accChk.join('');
+
+        // ---------- 2. Routing ----------
+        const routingStage = document.getElementById('stage-routing');
+        const connector = document.getElementById('connector-label');
+        const routingExit = document.getElementById('routing-exit');
+        const routingMatched = document.getElementById('routing-matched');
+        const routingNotes = document.getElementById('routing-notes');
+        const routingChecked = document.getElementById('routing-checked');
+
+        if (accessAction === 'DENY') {
+            connector.innerHTML = `<span class="msym sm">block</span> NOT CONSULTED — CONNECTION DENIED`;
+            routingExit.innerHTML = `<span class="data sm dim">no exit</span>`;
+            routingMatched.innerHTML = `Access said <b class="error">Deny</b> (rule <code>${accessWin.id}</code>), so routing rules are never evaluated. This connection is dropped.`;
+            routingNotes.innerHTML = '';
+            routingChecked.innerHTML = '';
+            routingChecked.classList.add('hidden');
+            routingStage.classList.add('dim');
+        } else {
+            routingStage.classList.remove('dim');
+            routingChecked.classList.remove('hidden');
+            connector.innerHTML = accessAction === 'ASK'
+                ? `<span class="msym sm">south</span> IF ALLOWED, ROUTING RETURNS`
+                : `<span class="msym sm">south</span> ALLOWED → ROUTING RETURNS`;
+
+            const routingRows = [];
+            let routingWin = null;
+            for (const r of ROUTING_RULES) {
+                const m = matchRule(r, q);
+                if (m.ok) { routingWin = r; routingRows.push({ r, m, win: true }); break; }
+                routingRows.push({ r, m, win: false });
+            }
+            const exit = routingWin ? { exit: routingWin.exit, via: routingWin.via } : DEFAULT_EXIT;
+            routingExit.innerHTML = `<span class="dot" style="background:${EXIT_COLOR[exit.exit]};"></span><span class="name">${exit.exit}</span><span class="data xs dim">${exit.via}</span><span class="badge green" style="padding:1px 6px;">UP</span>`;
+
+            routingMatched.innerHTML = routingWin
+                ? `Matched routing rule <code>${routingWin.id}</code> — <b>${appLabel(q.app, routingWin.app)} → ${destLabel(routingWin.dest)} → ${routingWin.exit}</b>`
+                : `No routing rule matched → <b>default exit: ${exit.exit}</b> (${exit.via})`;
+
+            // notes: skipped rules due to a missing/corrupt set
+            const skippedSets = routingRows.filter(({ r, m }) => !m.ok && m.skip);
+            routingNotes.innerHTML = skippedSets.map(({ r, m }) =>
+                `<div class="callout warn" style="padding:8px 10px;"><span class="msym sm error">error</span><div class="grow">Rule <code>${r.id}</code> (${destLabel(r.dest)} → ${r.exit}) was skipped: ${m.why}. It matches nothing until the set is imported or reloaded.</div></div>`).join('');
+
+            const rChk = routingRows.map(({ r, m, win }) => chkRow(r, m, win));
+            if (!routingWin) {
+                rChk.push(`<div class="chk win"><span class="id">—</span><span class="id">default</span><span class="cond">everything else</span><span class="why">no rule matched → ${exit.exit}</span><span class="mark"><span class="msym sm primary">check</span></span></div>`);
+            }
+            routingChecked.innerHTML = `<div class="checked-head"><span class="msym sm">list</span>RULES CHECKED IN ORDER</div>` + rChk.join('');
+        }
+
+        // Exit from the routing stage (null when Access = Deny)
+        const routingExitText = routingExit.querySelector('.name') ? routingExit.querySelector('.name').textContent : '—';
+
+        // ---------- Final sentence ----------
+        const fin = document.getElementById('final');
+        if (accessAction === 'DENY') {
+            fin.style.borderColor = 'rgba(255,180,171,.35)';
+            fin.innerHTML = `<span class="msym lg error">block</span><div><div class="big">Denied — no dialog, no exit.</div><div class="body-sm muted">Access rule <code class="why-id">${accessWin.id}</code> matches and denies. Nothing is routed.</div></div>`;
+        } else {
+            const exitNow = routingExitText;
+            if (accessAction === 'ALLOW') {
+                fin.style.borderColor = 'rgba(34,197,94,.35)';
+                fin.innerHTML = `<span class="msym lg green">check_circle</span><div><div class="big">Allowed — exits via ${exitNow}.</div><div class="body-sm muted">Access rule <code class="why-id">${accessWin.id}</code> allows; routing rule ${routingWin ? '<code class="why-id">' + routingWin.id + '</code>' : 'default'} picks the exit. No dialog.</div></div>`;
+            } else {
+                fin.style.borderColor = 'rgba(249,115,22,.35)';
+                fin.innerHTML = `<span class="msym lg orange">help</span><div><div class="big">Dialog shown (default access: Ask). If allowed, exits via ${exitNow}.</div><div class="body-sm muted">No access rule matched. The user’s Allow creates an access rule for this scope; the exit follows routing unless the dialog pins one.</div></div>`;
+            }
+        }
+    }
+
+    function chkRow(r, m, win) {
+        const label = r.exit ? `${destLabel(r.dest)} → ${r.exit}` : `${destLabel(r.dest)} → ${r.action}`;
+        const app = r.app || 'any app';
+        const mark = win
+            ? `<span class="msym sm primary">check</span>`
+            : (m.skip ? `<span class="msym sm error">error</span>` : `<span class="msym sm dim">remove</span>`);
+        return `<div class="chk ${win ? 'win' : ''} ${m.skip ? 'skip' : ''}"><span class="id">#${r.rank}</span><span class="id">${r.id}</span><span class="cond">${app} → ${label}</span><span class="why">${m.ok ? m.why : m.why}</span><span class="mark">${mark}</span></div>`;
+    }
+
+    function pickExample(btn) {
+        document.getElementById('in-app').value = btn.dataset.app;
+        document.getElementById('in-dest').value = btn.dataset.dest;
+        evaluate();
+    }
+
+    document.getElementById('in-dest').addEventListener('keydown', e => { if (e.key === 'Enter') evaluate(); });
+    document.getElementById('in-app').addEventListener('change', evaluate);
+    evaluate();
+</script>
+</body>
+</html>

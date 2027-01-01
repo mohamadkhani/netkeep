@@ -60,6 +60,14 @@ pub enum DestinationMatcher {
     DomainWildcard(String),
     /// Matches any destination — only valid when a process constraint is present.
     Any,
+    /// Matches destinations belonging to an imported rule set, e.g.
+    /// `geoip:ir` or `geosite:ir`. The set is resolved by id against the
+    /// daemon's `SetIndex`; the matching semantics (IP ranges or domains)
+    /// depend on the set's format. A missing or corrupt set fails closed on
+    /// an access rule (see `policy_engine::SetError`).
+    RuleSet {
+        set_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -91,6 +99,80 @@ pub struct Rule {
 
 fn default_priority() -> f64 {
     1.0
+}
+
+/// Phase-1 rule-set file formats. One `geoip.dat` / `geosite.dat` file holds
+/// many named sets (e.g. `geoip:ir`, `geosite:ads`); a rule references one
+/// set by its id (`<format>:<code>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleSetFormat {
+    Geoip,
+    Geosite,
+}
+
+impl RuleSetFormat {
+    /// Lowercase prefix used in set ids and on the CLI.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuleSetFormat::Geoip => "geoip",
+            RuleSetFormat::Geosite => "geosite",
+        }
+    }
+
+    /// Parse `geoip` / `geosite` (case-insensitive).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "geoip" => Some(RuleSetFormat::Geoip),
+            "geosite" => Some(RuleSetFormat::Geosite),
+            _ => None,
+        }
+    }
+}
+
+/// Parse a set id like `geoip:ir` / `geosite:ads` into `(format, code)`.
+/// The code is lowercased; ids with an unknown prefix, an empty code or a
+/// second colon return `None`.
+pub fn parse_set_id(set_id: &str) -> Option<(RuleSetFormat, String)> {
+    let (prefix, code) = set_id.split_once(':')?;
+    let format = RuleSetFormat::parse(prefix)?;
+    let code = code.trim();
+    if code.is_empty() || code.contains(':') {
+        return None;
+    }
+    Some((format, code.to_ascii_lowercase()))
+}
+
+/// Canonical stored form of a set id (`geoip:ir`), or `None` when the prefix
+/// is unknown.
+pub fn normalize_set_id(set_id: &str) -> Option<String> {
+    parse_set_id(set_id).map(|(f, c)| format!("{}:{c}", f.as_str()))
+}
+
+/// One imported set: the `rule_sets` row plus a copy of the source file.
+///
+/// `id` is `<format>:<code>` in lowercase (e.g. `geoip:ir`). `digest` is the
+/// hex SHA-256 of the file bytes `source_path` points at; a change of digest
+/// invalidates the daemon's cached parse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleSetMeta {
+    pub id: String,
+    pub name: String,
+    pub format: RuleSetFormat,
+    pub source_path: String,
+    pub digest: String,
+    /// Number of entries in the set (CIDRs merged for geoip, domains for
+    /// geosite). Display-only.
+    pub entry_count: u64,
+    pub updated_at_secs: u64,
+}
+
+/// A loaded set the flow belongs to (display-only, for the decision dialog).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetMatch {
+    pub set_id: String,
+    pub set_type: RuleSetFormat,
+    pub entry_count: u64,
 }
 
 /// Creation-time choice for process-only rules (destination = `Any`).
@@ -435,6 +517,10 @@ pub enum EgressAlertKind {
     /// A rule routed traffic to an egress whose targets exist but none of
     /// them is currently available (no interface up, no proxy enabled).
     NoAvailableTarget,
+    /// A rule references a rule set that is missing or failed to load. On an
+    /// Access rule the flow is denied (fail closed); the alert tells the user
+    /// which set broke.
+    RuleSetUnavailable,
 }
 
 impl EgressAlertKind {
@@ -446,6 +532,7 @@ impl EgressAlertKind {
             EgressAlertKind::NoResolver => "egress has no resolver",
             EgressAlertKind::FakeDns => "fake DNS answer",
             EgressAlertKind::NoAvailableTarget => "egress has no available target",
+            EgressAlertKind::RuleSetUnavailable => "rule set unavailable",
         }
     }
 }
@@ -504,6 +591,11 @@ pub struct PendingDecision {
     pub flow: FlowContext,
     pub created_at_secs: u64,
     pub deadline_at_secs: u64,
+    /// Loaded rule sets the flow belongs to, computed **after** the verdict
+    /// for the decision dialog (display only). Never fed into rule matching;
+    /// `#[serde(default)]` for pendings stored before rule sets existed.
+    #[serde(default)]
+    pub matched_sets: Vec<SetMatch>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
