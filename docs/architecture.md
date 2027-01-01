@@ -113,12 +113,13 @@ Shared data models, no dependencies on other crates.
 - `FlowContext` — network flow metadata (process, IPs, domain, protocol, direction, port)
 - `PendingDecision` — user decision queue item
 - `FlowEvent` — audit log entry
-- `RuleAction` — {Allow, Deny, Ask, Route}
+- `RuleAction` — {Allow, Deny, Ask} (routing is separate; `Route` was removed in the access/routing split)
 - `RouteTarget` — {Tun(name), Device(name), Proxy(id)} — concrete routing target resolved from an Egress at enforcement time
 - `ProxyConfig` — proxy endpoint (SOCKS5/HTTP/Shadowsocks) with host, port, auth
 - `ProxyProtocol` — {Socks5, Http, Shadowsocks}
 - `ProxyAuth` — {None, Basic{username, password}, Shadowsocks{method, password}}
-- `Egress` — named route entity with an ordered list of `RouteTarget`s; the first available target is used at enforcement time. Bound to a `Rule` via `Rule.egress_id`.
+- `Egress` — named route entity with an ordered list of `RouteTarget`s; the first available target is used at enforcement time. Bound to a `RouteRule` via `RouteRule.egress_id`.
+- `RouteRule` — routing-list entry {id, enabled, process_name, process_exe, destination, egress_id, duration, priority}; consulted only after access resolves to Allow, first match wins.
 - `RuleDuration` — {UntilRestart, Permanent}
 - `DestinationMatcher` — {IpExact, Cidr, DomainExact, DomainWildcard, Any, RuleSet{set_id}} — `Any` matches every destination and is only meaningful alongside a process constraint; `RuleSet` matches destinations belonging to an imported geoip/geosite set (stored as `destination_kind = 5`)
 - `RuleSetFormat` — {Geoip, Geosite} — the two v2ray `.dat` formats phase 1 supports
@@ -160,7 +161,7 @@ Deliberate orderings: **wildcard > CIDR** on both axes (a domain wildcard constr
 **Rule-set destinations (`policy-engine::SetIndex`):** `resolve_action`, `rule_matches` and `matching_sets` take `sets: &dyn SetIndex` (`available`, `contains_ip`, `contains_domain`, each fallible with `SetError { Missing, Corrupt, WrongKind }`). `NoSets` is the empty implementation for callers without sets. Fail-closed semantics differ by list:
 
 - **Access rule** whose set is missing or corrupt matches **as Deny**: the flow is dropped (`FlowDecision::RuleSetUnavailable`, counter `netkeep.packets.dropped{reason="rule_set_unavailable"}`, `netkeep.control.immediate_verdicts{action="rule_set_unavailable"}`) and a `RuleSetUnavailable` alert is raised. A Deny over a set never stops denying, and an Allow over a set never silently falls through to the default row.
-- **Routing rule** whose set fails to load is skipped and evaluation falls through to the next rule or the default exit (the access decision already resolved to Allow). Only the access side exists in PR A; the `DestMatch::SetUnavailable` path already handles `RuleAction::Route` as skip.
+- **Routing rule** whose set fails to load is skipped and evaluation falls through to the next rule or the default exit (the access decision already resolved to Allow). `resolve_route` is the routing-list resolver (highest `priority`, then greater `id`).
 - A geoip set matches `destination_ip` only and never fabricates a domain; a geosite set matches only an **in-band** domain (`Sni` / `Host`), so a DNS-only name can never decide a TLS SYN or match a domain set.
 - `matching_sets(sets, loaded, ip, domain, domain_source)` returns the loaded sets a flow belongs to for the decision dialog (`PendingDecision::matched_sets`, `ControlRequest::PendingSets`). Display only: computed after the verdict, never fed back into `resolve_action`.
 
@@ -709,3 +710,12 @@ apps/gpui/src/settings/
 - Config file support (TOML/YAML)
 - Rate limiting / anomaly detection
 - Audit logging (syslog integration)
+
+
+## Decision 19: routing is separate from access (PR B, 2027-01-01)
+
+Policy is two independent ordered lists, each with one pinned default row. **Access rules** (`rules` table) answer "is this connection allowed?" with Allow / Deny / Ask; **routing rules** (`route_rules` table) answer "where does an allowed connection go?" with a condition and an egress. Routing is consulted only after access resolves to Allow; Deny and Ask never consult it. First match wins (`priority` descending, then greater `id`). The pinned default exit lives in `routing_default` (`egress_id NULL` = system route).
+
+Existing `RuleAction::Route` rows migrate eagerly at DB open via `PRAGMA user_version = 3`: each becomes an Allow rule plus a `RouteRule` with the same process, destination, duration and egress; the route rule keeps its original priority and the Allow rule is re-seeded from the ladder. Wire compatibility: `ControlRequest` no longer carries `Route`; `control_api::decode_request` translates a legacy `AddRule` / `ResolvePendingWithRule` carrying Route + `egress_id` into Allow + `RouteRule`, and rejects legacy `ResolvePending` with Route.
+
+Fail-closed routing: a winning route rule (or default exit) naming a missing egress drops the flow (`FlowDecision::RouteEgressMissing`, counter `netkeep.packets.dropped{reason="route_egress_missing"}`, `RouteEgressUnavailable` alert); an egress with no available target drops under `no_target`. Both drops are never cached by NFQUEUE, and `routing_revision` bumps on routing-rule, default-exit, rule-set and egress changes so a cached SYN verdict re-resolves. Policy logs gain `route_rule=<id|default>` and `egress=<id>` (system route prints `egress=system`). `ControlService::explain_flow` is the single pure explanation used by `netkeep-cli explain`, the Settings Explain tab and (with the same inputs) `register`.

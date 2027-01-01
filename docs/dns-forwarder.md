@@ -59,7 +59,7 @@ fn lookup(&self, src_ip: Ipv4Addr, src_port: u16) -> Option<DnsQueryInfo>
 ```
 1. recvfrom() — receive DNS query, note src_ip:src_port
 2. eBPF lookup → (process_name, domain)
-3. Rule match — (process, domain) against ControlService → egress
+3. Routing match — the routing list is consulted directly (no access rule on the DNS path) with a domain-only context (`destination_ip` empty, `domain_source = Dns`). A domain-set route rule steers DNS; an IP-set route rule cannot match an empty IP. The winning egress uses `first_available_target` so DNS and packets pick the same target; a missing egress or one with no available target returns `None` and the query follows the default path below.
 4. Resolve through egress's DNS servers:
      - Proxy   → SOCKS5 CONNECT to dns_server:53, send raw query, relay response
      - Tun     → UDP socket with SO_MARK, hickory-resolver to egress DNS servers

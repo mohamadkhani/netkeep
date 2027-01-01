@@ -182,3 +182,16 @@ only `IpRanges`/`Domains` lookups run.
 - [ ] Coverage threshold:
   - policy and decision crates: ≥ 95%
   - rest of workspace: ≥ 85%
+
+
+## Routing split (PR B) tests
+
+- `legacy_route_rows_migrate_to_allow_and_route_rule_once` — user_version 3 migration.
+- `resolve_route_first_match_disabled_and_default`, `domain_set_route_rule_does_not_match_dns_only_name_on_syn` — routing resolver.
+- `allow_plus_matching_route_rule_routes`, `allow_with_no_route_rule_uses_the_default_exit`, `deny_never_consults_routing_rules`, `ask_never_consults_routing_and_does_not_defer_to_route`, `missing_route_egress_egress_fails_closed`, `route_egress_with_all_targets_down_fails_closed` — `FlowRegistrar::register` entry point.
+- `routing_rule_change_bumps_the_routing_revision`, `routing_revision_change_resolves_next_syn_again`, `failed_exit_drops_are_not_cached` — cache invalidation and drop counters.
+- `dns_egress_uses_routing_list_and_only_domain_sets_match`, `domain_set_route_rule_steers_dns_and_ip_set_cannot` — DNS egress resolver.
+- `explain_matches_register_for_access_routing_and_egress`, `policy_line_names_route_rule_and_egress` — explainability.
+- `legacy_add_rule_with_route_translates_to_allow_plus_route_rule`, `route_rule_requests_validate_and_round_trip` — control-api wire compatibility.
+- `build_dest_matcher_returns_rule_set_for_a_set_chip`, `is_too_broad_blocks_processless_whole_set_allow` — decision dialog purity.
+- e2e (`#[ignore]`, needs a live daemon): `allow_plus_route_rule_steers_traffic`, `route_rule_alone_never_allows`.
