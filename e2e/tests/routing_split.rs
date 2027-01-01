@@ -105,11 +105,14 @@ fn route_rule_alone_never_allows() {
     ])
     .expect("add route rule");
     // No Allow rule exists for this process/destination: Explain must not
-    // report Allow, whatever the routing list says.
+    // report Allow, whatever the routing list says. For an Ask verdict the
+    // routing section is a preview of what happens *if* the user allows, so
+    // `routing` may be present — but the verdict stays Ask and `target` (the
+    // exit the packet path would use now) is not filled.
     let explained = expect_variant(
         &run_cli_json(&["explain", "--process", "curl", "example.com"]).expect("explain"),
         "Explain",
     );
     assert_ne!(explained["access"]["action"], "Allow");
-    assert!(explained["routing"].is_null());
+    assert!(explained["target"].is_null());
 }

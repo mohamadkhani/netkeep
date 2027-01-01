@@ -370,6 +370,239 @@ fn action_rank(action: &RuleAction) -> u8 {
     }
 }
 
+/// Why one rule did not match a flow, for the Explain view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleMiss {
+    Disabled,
+    /// The process could not be proven for this flow, so an app-pinned rule
+    /// cannot match it (fail closed).
+    AppNotProven,
+    /// The flow's proved app differs from the app the rule pins.
+    AppMismatch,
+    /// The flow has no destination name the rule can match against.
+    NoDomain,
+    /// The rule's destination matcher does not match the flow's IP/domain.
+    DestinationMismatch,
+    /// The rule names a rule set that is missing or corrupt. On an Access
+    /// rule this forces Deny (fail closed); on a Routing rule the rule is
+    /// skipped and traffic falls through.
+    SetUnavailable(SetError),
+}
+
+impl RuleMiss {
+    /// Short human sentence for the Explain view's "why not" column.
+    pub fn reason(&self) -> String {
+        match self {
+            RuleMiss::Disabled => "disabled".to_string(),
+            RuleMiss::AppNotProven => "app not proven — app rule skipped".to_string(),
+            RuleMiss::AppMismatch => "app does not match".to_string(),
+            RuleMiss::NoDomain => "no domain known".to_string(),
+            RuleMiss::DestinationMismatch => "destination does not match".to_string(),
+            RuleMiss::SetUnavailable(err) => match err {
+                SetError::Missing { set_id } => format!("set {set_id} is missing"),
+                SetError::Corrupt { set_id, .. } => format!("set {set_id} is corrupt"),
+                SetError::WrongKind { set_id } => format!("set {set_id} has the wrong kind"),
+            },
+        }
+    }
+}
+
+/// One Access rule as Explain walked it, in evaluation order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessCheck {
+    pub rule_id: String,
+    pub action: RuleAction,
+    /// `Some` for the deciding rule (the first match in priority order — the
+    /// same rule `resolve_action` returns).
+    pub matched: bool,
+    /// Set when the match came from a rule whose set is unavailable; the
+    /// effective action is then Deny (fail closed).
+    pub set_unavailable: Option<SetError>,
+    pub miss: Option<RuleMiss>,
+}
+
+/// One Routing rule as Explain walked it, in evaluation order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteCheck {
+    pub rule_id: String,
+    pub egress_id: String,
+    pub matched: bool,
+    /// A routing rule whose set is unavailable is skipped, not failed closed.
+    pub miss: Option<RuleMiss>,
+}
+
+/// Explain the Access list: the deciding rule (same choice as
+/// [`resolve_action`]) plus a row per rule in the order it was checked.
+///
+/// The winner is the highest-priority matching rule. Because the caller's
+/// list may not be sorted, the rows are ordered by the same key the resolver
+/// uses (priority descending, then id), so the winning row is always first
+/// among matches.
+pub fn explain_action(
+    rules: &[Rule],
+    flow: &FlowContext,
+    sets: &dyn SetIndex,
+) -> (Vec<AccessCheck>, Option<ResolvedRule>) {
+    let mut ordered: Vec<&Rule> = rules.iter().collect();
+    ordered.sort_by(|a, b| {
+        b.priority
+            .partial_cmp(&a.priority)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let resolved = resolve_action(rules, flow, sets);
+    let winner_id = resolved.as_ref().map(|r| r.rule_id.clone());
+    let mut rows = Vec::with_capacity(ordered.len());
+    let mut decided = false;
+    for r in ordered {
+        let (_matched, effective_action, set_unavailable, miss) = if !r.enabled {
+            (false, r.action.clone(), None, Some(RuleMiss::Disabled))
+        } else if let Some(why) = process_miss(r, flow) {
+            (false, r.action.clone(), None, Some(why))
+        } else {
+            match destination_matches(r, flow, sets) {
+                DestMatch::Yes => (true, r.action.clone(), None, None),
+                DestMatch::No => (
+                    false,
+                    r.action.clone(),
+                    None,
+                    Some(destination_miss(r, flow)),
+                ),
+                DestMatch::SetUnavailable(err) => (true, RuleAction::Deny, Some(err.clone()), None),
+            }
+        };
+        // Only the resolver's chosen rule is the deciding row, even when
+        // several lower-priority rules also happen to match (the resolver
+        // picks by priority, then action rank, then id).
+        let is_winner = !decided && winner_id.as_deref() == Some(r.id.as_str());
+        if is_winner {
+            decided = true;
+        }
+        rows.push(AccessCheck {
+            rule_id: r.id.clone(),
+            action: effective_action,
+            matched: is_winner,
+            set_unavailable: if is_winner { set_unavailable } else { None },
+            miss,
+        });
+    }
+    (rows, resolved)
+}
+
+/// Explain the Routing list: the deciding rule (same choice as
+/// [`resolve_route`]) plus a row per rule in the order it was checked.
+pub fn explain_route(
+    rules: &[RouteRule],
+    default_egress: Option<&str>,
+    flow: &FlowContext,
+    sets: &dyn SetIndex,
+) -> (Vec<RouteCheck>, RouteOutcome) {
+    let mut ordered: Vec<&RouteRule> = rules.iter().collect();
+    ordered.sort_by(|a, b| {
+        b.priority
+            .partial_cmp(&a.priority)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let outcome = resolve_route(rules, default_egress, flow, sets);
+    let winner_id = match &outcome {
+        RouteOutcome::Matched { rule_id, .. } => Some(rule_id.as_str()),
+        RouteOutcome::Default { .. } => None,
+    };
+    let mut rows = Vec::with_capacity(ordered.len());
+    let mut decided = false;
+    for r in ordered {
+        let miss = if !r.enabled {
+            Some(RuleMiss::Disabled)
+        } else if let Some(why) =
+            process_miss_fields(r.process_exe.as_deref(), r.process_name.as_deref(), flow)
+        {
+            Some(why)
+        } else {
+            let probe = Rule {
+                id: r.id.clone(),
+                enabled: true,
+                action: RuleAction::Allow,
+                duration: r.duration,
+                process_name: None,
+                process_exe: None,
+                destination: r.destination.clone(),
+                priority: 0.0,
+            };
+            match destination_matches(&probe, flow, sets) {
+                DestMatch::Yes => None,
+                DestMatch::No => Some(destination_miss(&probe, flow)),
+                DestMatch::SetUnavailable(err) => Some(RuleMiss::SetUnavailable(err)),
+            }
+        };
+        let is_winner = !decided && miss.is_none() && winner_id == Some(r.id.as_str());
+        if is_winner {
+            decided = true;
+        }
+        rows.push(RouteCheck {
+            rule_id: r.id.clone(),
+            egress_id: r.egress_id.clone(),
+            matched: is_winner,
+            miss,
+        });
+    }
+    (rows, outcome)
+}
+
+/// Why the process field of `rule` does not match `flow` (if it does not).
+fn process_miss(rule: &Rule, flow: &FlowContext) -> Option<RuleMiss> {
+    process_miss_fields(
+        rule.process_exe.as_deref(),
+        rule.process_name.as_deref(),
+        flow,
+    )
+}
+
+fn process_miss_fields(
+    rule_exe: Option<&str>,
+    rule_name: Option<&str>,
+    flow: &FlowContext,
+) -> Option<RuleMiss> {
+    let pins = rule_exe.is_some() || rule_name.is_some();
+    if !pins {
+        return None;
+    }
+    if flow.process_name.is_none() && flow.process_exe.is_none() {
+        return Some(RuleMiss::AppNotProven);
+    }
+    if process_matches_fields(rule_exe, rule_name, flow) {
+        None
+    } else {
+        Some(RuleMiss::AppMismatch)
+    }
+}
+
+/// A short reason the destination of `rule` does not match `flow`.
+fn destination_miss(rule: &Rule, flow: &FlowContext) -> RuleMiss {
+    match &rule.destination {
+        DestinationMatcher::Any => RuleMiss::DestinationMismatch,
+        DestinationMatcher::IpExact(_) | DestinationMatcher::Cidr(_) => {
+            RuleMiss::DestinationMismatch
+        }
+        DestinationMatcher::DomainExact(_) | DestinationMatcher::DomainWildcard(_) => {
+            if flow.destination_domain.is_none() {
+                RuleMiss::NoDomain
+            } else {
+                RuleMiss::DestinationMismatch
+            }
+        }
+        DestinationMatcher::RuleSet { set_id } => match parse_set_id(set_id) {
+            Some((RuleSetFormat::Geosite, _)) if flow.destination_domain.is_none() => {
+                RuleMiss::NoDomain
+            }
+            Some((RuleSetFormat::Geosite, _)) if !flow.domain_source.is_in_band() => {
+                RuleMiss::DestinationMismatch
+            }
+            _ => RuleMiss::DestinationMismatch,
+        },
+    }
+}
+
 /// True when `rule` is enabled and every field it pins matches the flow.
 ///
 /// A `RuleSet` that cannot be evaluated counts as **not matching** here
@@ -1896,6 +2129,131 @@ mod tests {
                 egress_id: Some("eg-default".into())
             }
         );
+    }
+
+    #[test]
+    fn explain_action_reports_each_rule_in_order_and_marks_the_winner() {
+        let mut flow = flow_unknown_proc(Some("example.com"), "1.1.1.1");
+        flow.process_name = Some("firefox".into());
+        let mut disabled = mk_rule_at(
+            "disabled",
+            RuleAction::Allow,
+            Some("firefox"),
+            DestinationMatcher::Any,
+            9.0,
+        );
+        disabled.enabled = false;
+        let wrong_app = mk_rule_at(
+            "wrong-app",
+            RuleAction::Allow,
+            Some("curl"),
+            DestinationMatcher::Any,
+            8.0,
+        );
+        let missing = mk_rule_at(
+            "missing-set",
+            RuleAction::Allow,
+            Some("firefox"),
+            DestinationMatcher::RuleSet {
+                set_id: "geoip:ru".into(),
+            },
+            7.0,
+        );
+        let winner = mk_rule_at(
+            "winner",
+            RuleAction::Allow,
+            Some("firefox"),
+            DestinationMatcher::DomainExact("example.com".into()),
+            6.0,
+        );
+        let loser = mk_rule_at(
+            "also-matches",
+            RuleAction::Deny,
+            None,
+            DestinationMatcher::Any,
+            1.0,
+        );
+        let rules = vec![loser, winner, missing, wrong_app, disabled];
+        let (rows, resolved) = explain_action(&rules, &flow, &NoSets);
+        let resolved = resolved.expect("must resolve");
+        assert_eq!(resolved.rule_id, "missing-set");
+        // Access rules fail closed on a missing set: the deciding row is Deny.
+        assert_eq!(resolved.action, RuleAction::Deny);
+        assert!(resolved.set_unavailable.is_some());
+        let order: Vec<&str> = rows.iter().map(|r| r.rule_id.as_str()).collect();
+        assert_eq!(
+            order,
+            vec![
+                "disabled",
+                "wrong-app",
+                "missing-set",
+                "winner",
+                "also-matches"
+            ]
+        );
+        assert_eq!(rows[0].miss, Some(RuleMiss::Disabled));
+        assert_eq!(rows[1].miss, Some(RuleMiss::AppMismatch));
+        assert!(rows[2].matched);
+        assert_eq!(rows[2].action, RuleAction::Deny);
+        assert!(rows[2].set_unavailable.is_some());
+        assert!(!rows[3].matched);
+        assert!(!rows[4].matched);
+    }
+
+    #[test]
+    fn explain_route_skips_missing_set_and_marks_the_winner() {
+        let sets = FakeSetIndex::default()
+            .with_ip("geoip:ir", &["2.144.0.1"])
+            .with_broken(
+                "geoip:xx",
+                SetError::Missing {
+                    set_id: "geoip:xx".into(),
+                },
+            );
+        let mut missing = mk_route(
+            "missing-set",
+            None,
+            DestinationMatcher::RuleSet {
+                set_id: "geoip:xx".into(),
+            },
+            "eg-a",
+        );
+        missing.priority = 7.0;
+        let mut winner = mk_route(
+            "set-match",
+            None,
+            DestinationMatcher::RuleSet {
+                set_id: "geoip:ir".into(),
+            },
+            "eg-b",
+        );
+        winner.priority = 6.0;
+        let mut low = mk_route("low-any", None, DestinationMatcher::Any, "eg-c");
+        low.priority = 1.0;
+        let (rows, outcome) = explain_route(
+            &[low, winner, missing],
+            Some("eg-default"),
+            &flow_unknown_proc(None, "2.144.0.1"),
+            &sets,
+        );
+        assert_eq!(
+            outcome,
+            RouteOutcome::Matched {
+                rule_id: "set-match".into(),
+                egress_id: "eg-b".into()
+            }
+        );
+        let order: Vec<&str> = rows.iter().map(|r| r.rule_id.as_str()).collect();
+        assert_eq!(order, vec!["missing-set", "set-match", "low-any"]);
+        // A routing rule with a missing set is skipped, not failed closed.
+        assert_eq!(
+            rows[0].miss,
+            Some(RuleMiss::SetUnavailable(SetError::Missing {
+                set_id: "geoip:xx".into()
+            }))
+        );
+        assert!(rows[1].matched);
+        assert!(!rows[2].matched);
     }
 
     /// A domain-set route rule must not match a DNS-only name on a SYN.

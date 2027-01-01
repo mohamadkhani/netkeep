@@ -1804,7 +1804,7 @@ impl<R: Repository> ControlService<R> {
         let rules = self.repo.list_rules();
         let route_rules = self.repo.list_route_rules();
         self.prepare_sets(&rules, &route_rules, now_secs);
-        let resolved = resolve_action(&rules, flow, &self.sets);
+        let (access_checks, resolved) = policy_engine::explain_action(&rules, flow, &self.sets);
         let access = match &resolved {
             Some(r) => control_api::AccessExplain {
                 rule_id: Some(r.rule_id.clone()),
@@ -1817,12 +1817,24 @@ impl<R: Repository> ControlService<R> {
                 is_default: true,
             },
         };
+        let access_rows: Vec<control_api::AccessRuleCheck> = access_checks
+            .into_iter()
+            .map(|c| control_api::AccessRuleCheck {
+                rule_id: c.rule_id,
+                action: c.action,
+                matched: c.matched,
+                reason: c.miss.map(|m| m.reason()),
+                set_unavailable: c.set_unavailable.is_some(),
+            })
+            .collect();
         let mut result = control_api::ExplainResult {
             access: access.clone(),
             routing: None,
             egress_id: None,
             target: None,
             summary: String::new(),
+            access_checks: access_rows,
+            route_checks: Vec::new(),
         };
         match access.action {
             RuleAction::Deny => {
@@ -1833,21 +1845,23 @@ impl<R: Repository> ControlService<R> {
                 };
                 return Ok(result);
             }
-            RuleAction::Ask => {
-                result.summary = if access.is_default {
-                    "Dialog shown (default access: Ask). If allowed, routing decides the exit."
-                        .to_string()
-                } else {
-                    "Dialog shown (access rule: Ask). If allowed, routing decides the exit."
-                        .to_string()
-                };
-                return Ok(result);
-            }
-            RuleAction::Allow => {}
+            RuleAction::Allow | RuleAction::Ask => {}
         }
+        // Routing is previewed for Ask too ("if allowed, exits via…"), but
+        // the packet path only consults routing after an Allow verdict.
+        let asked = access.action == RuleAction::Ask;
         let default = self.repo.get_default_route();
-        let outcome =
-            policy_engine::resolve_route(&route_rules, default.as_deref(), flow, &self.sets);
+        let (route_checks, outcome) =
+            policy_engine::explain_route(&route_rules, default.as_deref(), flow, &self.sets);
+        result.route_checks = route_checks
+            .into_iter()
+            .map(|c| control_api::RouteRuleCheck {
+                rule_id: c.rule_id,
+                egress_id: c.egress_id,
+                matched: c.matched,
+                reason: c.miss.map(|m| m.reason()),
+            })
+            .collect();
         let (rule_id, egress_id) = match outcome {
             policy_engine::RouteOutcome::Matched { rule_id, egress_id } => {
                 (Some(rule_id), Some(egress_id))
@@ -1863,30 +1877,60 @@ impl<R: Repository> ControlService<R> {
             no_available_target: false,
         };
         let mut summary;
+        let ask_prefix = if asked {
+            if access.is_default {
+                Some("Dialog shown (default access: Ask).")
+            } else {
+                Some("Dialog shown (access rule: Ask).")
+            }
+        } else {
+            None
+        };
         match &egress_id {
             None => {
-                summary = "Allowed — exits via the system route (default exit).".to_string();
+                summary = match ask_prefix {
+                    Some(p) => {
+                        format!("{p} If allowed, exits via the system route (default exit).")
+                    }
+                    None => "Allowed — exits via the system route (default exit).".to_string(),
+                };
             }
             Some(id) => match self.repo.get_egress(id) {
                 None => {
                     routing.egress_missing = true;
-                    summary = format!(
-                        "Allowed, but exit '{id}' does not exist — the connection is dropped."
-                    );
+                    summary = match ask_prefix {
+                        Some(p) => format!(
+                            "{p} If allowed, exit '{id}' does not exist — the connection would be dropped."
+                        ),
+                        None => format!(
+                            "Allowed, but exit '{id}' does not exist — the connection is dropped."
+                        ),
+                    };
                 }
                 Some(egress) => {
                     routing.egress_name = Some(egress.name.clone());
                     let target = self.first_available_target(&egress);
                     if target.is_none() && !egress.targets.is_empty() {
                         routing.no_available_target = true;
-                        summary = format!(
-                            "Allowed, but exit '{}' has no available target — the connection is dropped.",
-                            egress.name
-                        );
+                        summary = match ask_prefix {
+                            Some(p) => format!(
+                                "{p} If allowed, exit '{}' has no available target — the connection would be dropped.",
+                                egress.name
+                            ),
+                            None => format!(
+                                "Allowed, but exit '{}' has no available target — the connection is dropped.",
+                                egress.name
+                            ),
+                        };
                     } else {
                         routing.target = target.clone();
-                        result.target = target;
-                        summary = format!("Allowed — exits via {}.", egress.name);
+                        if !asked {
+                            result.target = target;
+                        }
+                        summary = match ask_prefix {
+                            Some(p) => format!("{p} If allowed, exits via {}.", egress.name),
+                            None => format!("Allowed — exits via {}.", egress.name),
+                        };
                     }
                 }
             },
@@ -4994,6 +5038,46 @@ mod tests {
                 other => panic!("unexpected decision {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn explain_ask_previews_routing_and_lists_checked_rules() {
+        let mut service = route_test_service();
+        service.handle(ControlRequest::AddRouteRule(test_route_rule(
+            "route-vpn",
+            Some("curl"),
+            DestinationMatcher::Any,
+            "eg-vpn",
+        )));
+        // No access rule matches curl: default access is Ask.
+        let flow = host_flow("curl", "example.com");
+        let explained = service.explain_flow(&flow, 10).expect("explain");
+        assert_eq!(explained.access.action, RuleAction::Ask);
+        assert!(explained.access.is_default);
+        // Preview of the exit if the user allows; no packet-path target.
+        assert_eq!(explained.egress_id.as_deref(), Some("eg-vpn"));
+        assert!(explained.target.is_none());
+        let routing = explained.routing.expect("routing previewed for Ask");
+        assert_eq!(routing.rule_id.as_deref(), Some("route-vpn"));
+        assert!(explained.summary.contains("Dialog shown"));
+        assert!(explained.summary.contains("exits via eg-vpn"));
+        assert!(explained.access_checks.is_empty());
+        assert_eq!(explained.route_checks.len(), 1);
+        assert!(explained.route_checks[0].matched);
+        // A Deny never previews routing.
+        service.handle(ControlRequest::AddRule(any_destination_rule(
+            "deny-other",
+            Some("other"),
+            RuleAction::Deny,
+        )));
+        let denied = service
+            .explain_flow(&host_flow("other", "example.com"), 10)
+            .expect("explain");
+        assert_eq!(denied.access.action, RuleAction::Deny);
+        assert!(denied.routing.is_none());
+        assert!(denied.route_checks.is_empty());
+        assert_eq!(denied.access_checks.len(), 1);
+        assert!(denied.access_checks[0].matched);
     }
 
     #[test]

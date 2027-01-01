@@ -264,6 +264,36 @@ pub enum ControlResponse {
     Explain(ExplainResult),
 }
 
+/// One Access rule as Explain checked it, in evaluation order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccessRuleCheck {
+    pub rule_id: String,
+    pub action: RuleAction,
+    /// The rule that decides the flow (the first match in priority order).
+    pub matched: bool,
+    /// Why an earlier rule did not match; `None` for the deciding row and
+    /// for rules that also matched below the winner.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// True when the deciding rule matched only because its rule set is
+    /// unavailable — the action is then Deny (fail closed).
+    #[serde(default)]
+    pub set_unavailable: bool,
+}
+
+/// One Routing rule as Explain checked it, in evaluation order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteRuleCheck {
+    pub rule_id: String,
+    pub egress_id: String,
+    /// The rule that decides the exit (the first match in priority order).
+    pub matched: bool,
+    /// Why the rule was skipped; `None` for the deciding row and for rules
+    /// that also matched below the winner.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 /// Result of `ControlRequest::Explain`. Access is resolved first; routing is
 /// consulted only when access resolves to Allow (or would, for Ask).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -280,6 +310,13 @@ pub struct ExplainResult {
     pub target: Option<RouteTarget>,
     /// Human sentence summarising the outcome.
     pub summary: String,
+    /// Every Access rule in the order Explain checked it.
+    #[serde(default)]
+    pub access_checks: Vec<AccessRuleCheck>,
+    /// Every Routing rule in the order Explain checked it. Empty when
+    /// routing was not consulted (Access = Deny).
+    #[serde(default)]
+    pub route_checks: Vec<RouteRuleCheck>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
