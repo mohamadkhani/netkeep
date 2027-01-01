@@ -2,6 +2,10 @@
 //!
 //! Routing rules only choose where an *allowed* connection exits. They never
 //! allow or deny anything; the Access tab owns that verdict.
+//!
+//! The delegate holds the *filtered* view (see `routing_filter.rs`); the rank
+//! column shows the real evaluation position (`priority_rank`), not the row
+//! index, so a filter never renumbers the list.
 
 use control_api::{ControlRequest, ControlResponse, RuleSetStatusRecord};
 use core_types::{Egress, RouteRule};
@@ -23,7 +27,11 @@ use super::{fetch_and_apply, SettingsState};
 // ── Delegate ───────────────────────────────────────────────────────────
 
 pub struct RoutingDelegate {
+    /// Filtered view shown in the table, in evaluation order.
     pub rules: Vec<RouteRule>,
+    /// Every routing rule in evaluation order, for real rank numbers and
+    /// neighbor lookups when reordering inside a filtered view.
+    pub all_rules: Vec<RouteRule>,
     pub egresses: Vec<Egress>,
     pub rule_sets: Vec<RuleSetStatusRecord>,
     pub proxies: Vec<core_types::ProxyConfig>,
@@ -42,6 +50,7 @@ impl RoutingDelegate {
         socket_path: String,
     ) -> Self {
         Self {
+            all_rules: rules.clone(),
             rules,
             egresses,
             rule_sets,
@@ -73,6 +82,38 @@ pub fn rule_set_unavailable(rule: &RouteRule, rule_sets: &[RuleSetStatusRecord])
         Some(row) => Some(format!("set {id} is {}", row.status)),
         None => Some(format!("set {id} is missing")),
     }
+}
+
+/// Real evaluation position (1-based) of `rule_id` in the full route list.
+/// Falls back to `fallback` when the rule is not found (e.g. a stale view).
+pub fn route_rank(all_rules: &[RouteRule], rule_id: &str, fallback: usize) -> usize {
+    all_rules
+        .iter()
+        .position(|r| r.id == rule_id)
+        .map(|i| i + 1)
+        .unwrap_or(fallback)
+}
+
+/// Neighbor ids for a reorder step in the full evaluation order:
+/// `(above_above, above, below, below_below)` around `rule_id`.
+/// Moving up places the rule between `above_above` and `above`; moving down
+/// between `below` and `below_below` (daemon `MoveRouteRule` semantics).
+pub fn route_neighbors(
+    all_rules: &[RouteRule],
+    rule_id: &str,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let pos = all_rules.iter().position(|r| r.id == rule_id);
+    let id_at = |i: usize| all_rules.get(i).map(|r| r.id.clone());
+    let above = pos.and_then(|p| p.checked_sub(1)).and_then(id_at);
+    let above_above = pos.and_then(|p| p.checked_sub(2)).and_then(id_at);
+    let below = pos.and_then(|p| id_at(p + 1));
+    let below_below = pos.and_then(|p| id_at(p + 2));
+    (above_above, above, below, below_below)
 }
 
 /// Short "name · target" label for an egress picker option.
@@ -166,6 +207,9 @@ impl TableDelegate for RoutingDelegate {
             return h_flex().into_any_element();
         };
         let dimmed = !rule.enabled;
+        // Real evaluation position in the full list; falls back to the row
+        // index when the rule is somehow not in `all_rules`.
+        let rank = route_rank(&self.all_rules, &rule.id, row_ix + 1);
 
         match col_ix {
             // Rank: restriction strip + order number
@@ -178,7 +222,7 @@ impl TableDelegate for RoutingDelegate {
                     colors::priority_color(rule.priority)
                 }))
                 .child(
-                    Label::new(format!("{}", row_ix + 1))
+                    Label::new(format!("{}", rank))
                         .text_size(px(11.))
                         .text_color(colors::muted()),
                 )
@@ -323,16 +367,11 @@ impl TableDelegate for RoutingDelegate {
 
             // Controls: edit, enable/disable, up/down, delete
             5 => {
-                let above = row_ix
-                    .checked_sub(1)
-                    .and_then(|i| self.rules.get(i))
-                    .map(|r| r.id.clone());
-                let above_above = row_ix
-                    .checked_sub(2)
-                    .and_then(|i| self.rules.get(i))
-                    .map(|r| r.id.clone());
-                let below = self.rules.get(row_ix + 1).map(|r| r.id.clone());
-                let below_below = self.rules.get(row_ix + 2).map(|r| r.id.clone());
+                // Reorder neighbors come from the full evaluation order, not
+                // the filtered view: "move up" means one step up in the real
+                // list even while a filter hides the rule above it.
+                let (above_above, above, below, below_below) =
+                    route_neighbors(&self.all_rules, &rule.id);
 
                 let rule_toggle = rule.clone();
                 let sock_toggle = self.socket_path.clone();
@@ -588,6 +627,43 @@ mod tests {
             duration: RuleDuration::Permanent,
             priority: 1.0,
         }
+    }
+
+    #[test]
+    fn rank_uses_full_list_not_filtered_row_index() {
+        let rules = vec![
+            route("r1", Some("a"), DestinationMatcher::Any, "eg"),
+            route("r2", Some("b"), DestinationMatcher::Any, "eg"),
+            route("r3", Some("c"), DestinationMatcher::Any, "eg"),
+        ];
+        assert_eq!(route_rank(&rules, "r1", 9), 1);
+        assert_eq!(route_rank(&rules, "r3", 9), 3);
+        assert_eq!(route_rank(&rules, "gone", 9), 9);
+    }
+
+    #[test]
+    fn neighbors_come_from_the_full_evaluation_order() {
+        let rules = vec![
+            route("r1", Some("a"), DestinationMatcher::Any, "eg"),
+            route("r2", Some("b"), DestinationMatcher::Any, "eg"),
+            route("r3", Some("c"), DestinationMatcher::Any, "eg"),
+        ];
+        // Middle: nothing two steps up, r1 above, r3 below, nothing two steps down.
+        assert_eq!(
+            route_neighbors(&rules, "r2"),
+            (None, Some("r1".into()), Some("r3".into()), None)
+        );
+        // Top: nothing above; below=r2, below_below=r3.
+        assert_eq!(
+            route_neighbors(&rules, "r1"),
+            (None, None, Some("r2".into()), Some("r3".into()))
+        );
+        // Bottom: above=r2, above_above=r1, nothing below.
+        assert_eq!(
+            route_neighbors(&rules, "r3"),
+            (Some("r1".into()), Some("r2".into()), None, None)
+        );
+        assert_eq!(route_neighbors(&rules, "gone"), (None, None, None, None));
     }
 
     #[test]

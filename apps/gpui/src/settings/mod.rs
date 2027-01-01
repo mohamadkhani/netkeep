@@ -7,6 +7,7 @@ mod egress_form;
 mod egress_tab;
 mod helpers;
 mod proxies_tab;
+mod routing_filter;
 mod routing_tab;
 mod rule_sets_tab;
 mod rules_filter;
@@ -80,6 +81,55 @@ fn apply_status(label: &str, f: &mut rules_filter::RulesFilter) {
     };
 }
 
+/// Facet selects for the Routing tab toolbar.
+#[derive(Clone)]
+struct RoutingFacetSelects {
+    exit: Entity<SelectState<Vec<String>>>,
+    duration: Entity<SelectState<Vec<String>>>,
+    status: Entity<SelectState<Vec<String>>>,
+}
+
+fn apply_routing_duration(label: &str, f: &mut routing_filter::RoutingFilter) {
+    use routing_filter::RoutingDurationFilter;
+    f.duration = match label {
+        "Forever" => Some(RoutingDurationFilter::Permanent),
+        "Session" => Some(RoutingDurationFilter::UntilRestart),
+        _ => None,
+    };
+}
+
+fn apply_routing_status(label: &str, f: &mut routing_filter::RoutingFilter) {
+    f.status = match label {
+        "Enabled" => Some(true),
+        "Disabled" => Some(false),
+        _ => None,
+    };
+}
+
+fn apply_routing_exit(label: &str, f: &mut routing_filter::RoutingFilter, egresses: &[Egress]) {
+    // "Any" = index 0; otherwise the label is the egress name, resolved to id.
+    f.exit = match label {
+        "Any" => None,
+        other => egresses
+            .iter()
+            .find(|e| e.name == other)
+            .map(|e| e.id.clone()),
+    };
+}
+
+/// Exit select items: "All exits" first, then one entry per named egress in
+/// stable order, then "(missing)" when a rule names an egress that is gone.
+fn routing_exit_items(egresses: &[Egress]) -> Vec<String> {
+    let mut items = vec!["All exits".to_string()];
+    items.extend(
+        egresses
+            .iter()
+            .filter(|e| !e.is_system_default)
+            .map(|e| e.name.clone()),
+    );
+    items
+}
+
 // ── Tab enum ───────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, PartialEq)]
@@ -127,6 +177,8 @@ pub struct SettingsState {
 
     /// Rules table filter state — survives tab switches, resets on restart.
     pub rules_filter: rules_filter::RulesFilter,
+    /// Routing table filter state — survives tab switches, resets on restart.
+    pub routing_filter: routing_filter::RoutingFilter,
     /// Set by Test button in proxy table rows; drained by SettingsApp observer.
     pub proxy_test_request: Option<ProxyConfig>,
     /// Set by Test button in egress table rows; drained by SettingsApp observer.
@@ -152,6 +204,7 @@ impl SettingsState {
         Self {
             rules: Vec::new(),
             rules_filter: rules_filter::RulesFilter::default(),
+            routing_filter: routing_filter::RoutingFilter::default(),
             egresses: Vec::new(),
             proxies: Vec::new(),
             rule_sets: Vec::new(),
@@ -197,6 +250,10 @@ pub struct SettingsApp {
     state: Entity<SettingsState>,
     rules_search_input: Entity<InputState>,
     rules_facets: rules_toolbar::FacetSelects,
+    routing_search_input: Entity<InputState>,
+    routing_facets: RoutingFacetSelects,
+    /// Items the exit facet select was last built from (names can change).
+    routing_exit_items_snapshot: Vec<String>,
     /// Egress (id, name) snapshot the Route select was last built from;
     /// items are only rebuilt when this changes.
     rules_table: Entity<TableState<RulesDelegate>>,
@@ -293,6 +350,91 @@ impl SettingsApp {
                 },
             ));
         }
+        // Routing tab: search input + exit / duration / status facets.
+        let routing_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search app, destination, exit, ID…")
+        });
+        subscriptions.push(cx.subscribe_in(
+            &routing_search_input,
+            window,
+            |this, _, event: &gpui_component::input::InputEvent, _, cx| {
+                if let gpui_component::input::InputEvent::Change = event {
+                    let text = this.routing_search_input.read(cx).value().to_string();
+                    cx.update_entity(&this.state, |s, cx| {
+                        s.routing_filter.search = text;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+        let routing_facets = RoutingFacetSelects {
+            exit: cx.new(|cx| {
+                SelectState::new(
+                    routing_exit_items(&state.read(cx).egresses),
+                    None,
+                    window,
+                    cx,
+                )
+            }),
+            duration: cx.new(|cx| {
+                SelectState::new(
+                    facet_items(&["Any", "Forever", "Session"]),
+                    None,
+                    window,
+                    cx,
+                )
+            }),
+            status: cx.new(|cx| {
+                SelectState::new(
+                    facet_items(&["Any", "Enabled", "Disabled"]),
+                    None,
+                    window,
+                    cx,
+                )
+            }),
+        };
+        for (select, apply) in [
+            (
+                &routing_facets.duration,
+                (|label: &str, f: &mut routing_filter::RoutingFilter, _: &[Egress]| {
+                    apply_routing_duration(label, f)
+                }) as fn(&str, &mut routing_filter::RoutingFilter, &[Egress]),
+            ),
+            (
+                &routing_facets.status,
+                (|label: &str, f: &mut routing_filter::RoutingFilter, _: &[Egress]| {
+                    apply_routing_status(label, f)
+                }) as fn(&str, &mut routing_filter::RoutingFilter, &[Egress]),
+            ),
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                select,
+                window,
+                move |this, _, event: &SelectEvent<Vec<String>>, _, cx| {
+                    if let SelectEvent::Confirm(Some(label)) = event {
+                        let label = label.clone();
+                        cx.update_entity(&this.state, |s, cx| {
+                            apply(&label, &mut s.routing_filter, &s.egresses);
+                            cx.notify();
+                        });
+                    }
+                },
+            ));
+        }
+        subscriptions.push(cx.subscribe_in(
+            &routing_facets.exit,
+            window,
+            |this, _, event: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(label)) = event {
+                    let label = label.clone();
+                    cx.update_entity(&this.state, |s, cx| {
+                        apply_routing_exit(&label, &mut s.routing_filter, &s.egresses);
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
         // Create table delegates
         let rules_table = cx.new(|cx| {
             TableState::new(
@@ -366,7 +508,7 @@ impl SettingsApp {
         // Observe state changes: refresh tables, handle edit requests, re-render.
         // Note: do NOT call cx.notify() when clearing request fields — that would re-trigger this observer.
         cx.observe_in(&state, window, |this, _, window, cx| {
-            this.sync_tables(cx);
+            this.sync_tables(window, cx);
             cx.notify();
 
             // Drain rule edit request → open pre-filled rule form.
@@ -507,10 +649,14 @@ impl SettingsApp {
         })
         .detach();
 
+        let routing_exit_items_snapshot = routing_exit_items(&state.read(cx).egresses);
         Self {
             state,
             rules_search_input,
             rules_facets,
+            routing_search_input,
+            routing_facets,
+            routing_exit_items_snapshot,
             rules_table,
             egress_table,
             targets_table,
@@ -525,19 +671,50 @@ impl SettingsApp {
     }
 
     /// Sync table delegate data from the shared state entity.
-    fn sync_tables(&mut self, cx: &mut Context<Self>) {
-        let (rules, egresses, proxies, route_rules, rule_sets, weak, socket) = {
+    fn sync_tables(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (rules, egresses, proxies, route_rules, all_route_rules, rule_sets, weak, socket) = {
             let state = self.state.read(cx);
+            let filtered_routes = state
+                .routing_filter
+                .apply(&state.route_rules, &state.egresses);
             (
                 state.rules_filter.apply(&state.rules),
                 state.egresses.clone(),
                 state.proxies.clone(),
+                filtered_routes,
                 state.route_rules.clone(),
                 state.rule_sets.clone(),
                 self.state.downgrade(),
                 state.socket_path.clone(),
             )
         };
+        // Keep the exit facet items in step with the egress list (names can
+        // change after an edit or refresh). A selected exit that no longer
+        // exists resets the filter so the table never hides every row by a
+        // stale choice.
+        let exit_items = routing_exit_items(&egresses);
+        if exit_items != self.routing_exit_items_snapshot {
+            let prev_selected = self.routing_facets.exit.read(cx).selected_value().cloned();
+            let still_valid = prev_selected
+                .as_ref()
+                .is_some_and(|v| exit_items.contains(v));
+            self.routing_facets.exit.update(cx, |select, cx| {
+                select.set_items(exit_items.clone(), window, cx);
+                match (&prev_selected, still_valid) {
+                    (Some(v), true) => select.set_selected_value(v, window, cx),
+                    _ => select.set_selected_index(None, window, cx),
+                }
+            });
+            if !still_valid && prev_selected.is_some() {
+                cx.update_entity(&self.state, |s, cx| {
+                    let mut f = s.routing_filter.clone();
+                    f.exit = None;
+                    s.routing_filter = f;
+                    cx.notify();
+                });
+            }
+            self.routing_exit_items_snapshot = exit_items;
+        }
 
         self.rules_table.update(cx, |table, _| {
             table.delegate_mut().rules = rules;
@@ -558,6 +735,7 @@ impl SettingsApp {
         });
         self.routing_table.update(cx, |table, _| {
             table.delegate_mut().rules = route_rules;
+            table.delegate_mut().all_rules = all_route_rules;
             table.delegate_mut().egresses = egresses.clone();
             table.delegate_mut().rule_sets = rule_sets;
             table.delegate_mut().proxies = proxies.clone();
@@ -3902,7 +4080,7 @@ impl SettingsApp {
 
 impl Render for SettingsApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_tables(cx);
+        self.sync_tables(window, cx);
 
         let (status, socket_path, active_tab, preferences) = {
             let state = self.state.read(cx);
@@ -3996,14 +4174,58 @@ impl Render for SettingsApp {
                 });
 
                 let toolbar = rules_toolbar::RulesToolbar {
-                    filter: &filter,
                     search_input: &self.rules_search_input,
-                    facets: &self.rules_facets,
+                    facets: vec![
+                        rules_toolbar::ToolbarFacet {
+                            state: &self.rules_facets.action,
+                            id: "filter-action",
+                            placeholder: "Action",
+                            width: 104.,
+                        },
+                        rules_toolbar::ToolbarFacet {
+                            state: &self.rules_facets.duration,
+                            id: "filter-duration",
+                            placeholder: "Duration",
+                            width: 104.,
+                        },
+                        rules_toolbar::ToolbarFacet {
+                            state: &self.rules_facets.status,
+                            id: "filter-status",
+                            placeholder: "Status",
+                            width: 104.,
+                        },
+                    ],
                     shown,
                     total,
-                    on_clear,
+                    active: filter.is_active(),
+                    on_clear: on_clear.clone(),
                 }
                 .render();
+
+                // CLEAR in the empty state resets the same things as the
+                // toolbar's CLEAR (search text, facets, filter state).
+                let on_clear_empty = Rc::new(
+                    move |_this: &mut SettingsApp,
+                          window: &mut gpui::Window,
+                          cx: &mut Context<SettingsApp>| {
+                        let state_entity = _this.state.clone();
+                        let search_input = _this.rules_search_input.clone();
+                        let facets = _this.rules_facets.clone();
+                        state_entity.update(cx, |s, cx| {
+                            s.rules_filter.clear();
+                            cx.notify();
+                        });
+                        search_input.update(cx, |input, cx| {
+                            input.set_value("", window, cx);
+                        });
+                        for st in [&facets.action, &facets.duration, &facets.status] {
+                            st.update(cx, |st, cx| {
+                                st.set_selected_index(None, window, cx);
+                            });
+                        }
+                    },
+                );
+                let on_clear_empty = Rc::new(on_clear_empty);
 
                 let table = gpui_component::table::DataTable::new(&self.rules_table)
                     .stripe(true)
@@ -4038,14 +4260,8 @@ impl Render for SettingsApp {
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .cursor_pointer()
                                 .child("CLEAR FILTERS")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    cx.update_entity(&this.state, |s, cx| {
-                                        s.rules_filter.clear();
-                                        cx.notify();
-                                    });
-                                    this.rules_search_input.update(cx, |input, cx| {
-                                        input.set_value("", window, cx);
-                                    });
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_clear_empty(this, window, cx);
                                 })),
                         )
                         .into_any_element()
@@ -4062,23 +4278,151 @@ impl Render for SettingsApp {
                     .into_any_element()
             }
             SettingsTab::Routing => {
-                let (rules, default_id, egresses, proxies, rule_sets, socket) = {
+                let (all_rules, rules, default_id, egresses, proxies, rule_sets, socket, filter) = {
                     let st = self.state.read(cx);
                     (
                         st.route_rules.clone(),
+                        st.routing_filter.apply(&st.route_rules, &st.egresses),
                         st.default_egress_id.clone(),
                         st.egresses.clone(),
                         st.proxies.clone(),
                         st.rule_sets.clone(),
                         st.socket_path.clone(),
+                        st.routing_filter.clone(),
                     )
                 };
                 let summary =
-                    routing_tab::routing_summary_line(&rules, default_id.as_deref(), &egresses);
-                let missing_sets: Vec<String> = rules
+                    routing_tab::routing_summary_line(&all_rules, default_id.as_deref(), &egresses);
+                let missing_sets: Vec<String> = all_rules
                     .iter()
                     .filter_map(|r| routing_tab::rule_set_unavailable(r, &rule_sets))
                     .collect();
+
+                // CLEAR resets the routing filter state, the search input and
+                // every facet select.
+                let state_entity = self.state.clone();
+                let search_input = self.routing_search_input.clone();
+                let facets = self.routing_facets.clone();
+                let on_clear = Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                    state_entity.update(cx, |s, cx| {
+                        s.routing_filter.clear();
+                        cx.notify();
+                    });
+                    search_input.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                    });
+                    for st in [&facets.exit, &facets.duration, &facets.status] {
+                        st.update(cx, |st, cx| {
+                            st.set_selected_index(None, window, cx);
+                        });
+                    }
+                });
+
+                let toolbar = rules_toolbar::RulesToolbar {
+                    search_input: &self.routing_search_input,
+                    facets: vec![
+                        rules_toolbar::ToolbarFacet {
+                            state: &self.routing_facets.exit,
+                            id: "route-filter-exit",
+                            placeholder: "Exit",
+                            width: 130.,
+                        },
+                        rules_toolbar::ToolbarFacet {
+                            state: &self.routing_facets.duration,
+                            id: "route-filter-duration",
+                            placeholder: "Duration",
+                            width: 104.,
+                        },
+                        rules_toolbar::ToolbarFacet {
+                            state: &self.routing_facets.status,
+                            id: "route-filter-status",
+                            placeholder: "Status",
+                            width: 104.,
+                        },
+                    ],
+                    shown: rules.len(),
+                    total: all_rules.len(),
+                    active: filter.is_active(),
+                    on_clear: on_clear.clone(),
+                }
+                .render();
+
+                let body: gpui::AnyElement = if all_rules.is_empty() {
+                    h_flex()
+                        .gap(px(8.))
+                        .p(px(10.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(colors::border())
+                        .child(
+                            Label::new(
+                                "No routing rules yet. Every allowed connection follows \
+                                 the default exit below. Add a rule to send an app or a \
+                                 destination somewhere else.",
+                            )
+                            .text_size(px(11.))
+                            .text_color(colors::muted()),
+                        )
+                        .into_any_element()
+                } else if rules.is_empty() {
+                    // Filters hide every row — keep the table out of the way
+                    // and offer the same reset as the toolbar.
+                    v_flex()
+                        .id("routing-empty")
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.))
+                        .py(px(40.))
+                        .child(
+                            Label::new("No routing rules match your filters")
+                                .text_size(px(12.))
+                                .text_color(colors::muted()),
+                        )
+                        .child(
+                            div()
+                                .id("routing-empty-clear")
+                                .flex()
+                                .items_center()
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(colors::primary())
+                                .text_color(colors::primary())
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .cursor_pointer()
+                                .child("CLEAR FILTERS")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.update_entity(&this.state, |s, cx| {
+                                        s.routing_filter.clear();
+                                        cx.notify();
+                                    });
+                                    this.routing_search_input.update(cx, |input, cx| {
+                                        input.set_value("", window, cx);
+                                    });
+                                    let facets = this.routing_facets.clone();
+                                    for st in [&facets.exit, &facets.duration, &facets.status] {
+                                        st.update(cx, |st, cx| {
+                                            st.set_selected_index(None, window, cx);
+                                        });
+                                    }
+                                })),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_h(px(120.))
+                        .child(
+                            gpui_component::table::DataTable::new(&self.routing_table)
+                                .stripe(true)
+                                .bordered(true),
+                        )
+                        .into_any_element()
+                };
+
                 let mut col = v_flex()
                     .id("routing-tab")
                     .flex_1()
@@ -4097,8 +4441,12 @@ impl Render for SettingsApp {
                             .child(
                                 Label::new(format!(
                                     "first match wins · {} {}",
-                                    rules.len(),
-                                    if rules.len() == 1 { "rule" } else { "rules" }
+                                    all_rules.len(),
+                                    if all_rules.len() == 1 {
+                                        "rule"
+                                    } else {
+                                        "rules"
+                                    }
                                 ))
                                 .text_size(px(10.))
                                 .text_color(colors::muted()),
@@ -4122,33 +4470,8 @@ impl Render for SettingsApp {
                                 .text_color(colors::muted()),
                             ),
                     )
-                    .child(
-                        div().flex_1().min_h(px(120.)).child(
-                            gpui_component::table::DataTable::new(&self.routing_table)
-                                .stripe(true)
-                                .bordered(true),
-                        ),
-                    );
-
-                if rules.is_empty() {
-                    col = col.child(
-                        h_flex()
-                            .gap(px(8.))
-                            .p(px(10.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(colors::border())
-                            .child(
-                                Label::new(
-                                    "No routing rules yet. Every allowed connection follows \
-                                     the default exit below. Add a rule to send an app or a \
-                                     destination somewhere else.",
-                                )
-                                .text_size(px(11.))
-                                .text_color(colors::muted()),
-                            ),
-                    );
-                }
+                    .child(toolbar)
+                    .child(body);
 
                 for msg in missing_sets.iter().take(3) {
                     col = col.child(

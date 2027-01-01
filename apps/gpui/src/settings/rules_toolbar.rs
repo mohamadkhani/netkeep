@@ -1,4 +1,5 @@
-//! Rules tab filter toolbar — search input + facet selects + clear button.
+//! Filter toolbar shared by the Access and Routing tabs — search input +
+//! facet selects + count + clear button.
 //!
 //! Matches the design mockup in `design/rules_filter_sort.html`: quiet
 //! controls in the existing design language, active facets tinted, live
@@ -24,8 +25,6 @@ use gpui_component::select::SelectState;
 use crate::colors;
 use crate::components::action_btn;
 
-use super::rules_filter::RulesFilter;
-
 /// Clear-button callback: resets filter state, search input, and facets.
 type OnClear = Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>;
 
@@ -37,13 +36,23 @@ pub struct FacetSelects {
     pub status: gpui::Entity<SelectState<Vec<String>>>,
 }
 
+/// One facet select in a toolbar: entity, stable element id, placeholder and
+/// pixel width.
+pub struct ToolbarFacet<'a> {
+    pub state: &'a gpui::Entity<SelectState<Vec<String>>>,
+    pub id: &'static str,
+    pub placeholder: &'static str,
+    pub width: f32,
+}
+
 pub struct RulesToolbar<'a> {
-    pub filter: &'a RulesFilter,
     pub search_input: &'a gpui::Entity<InputState>,
-    pub facets: &'a FacetSelects,
+    pub facets: Vec<ToolbarFacet<'a>>,
     /// "34 of 217 rules"
     pub shown: usize,
     pub total: usize,
+    /// Active filter → CLEAR button is shown.
+    pub active: bool,
     /// Called with (window, cx) when CLEAR is clicked — resets filter state,
     /// search input, and facet selects.
     pub on_clear: OnClear,
@@ -58,26 +67,15 @@ impl<'a> RulesToolbar<'a> {
         // `Select` hardcodes `.size_full()` on its wrapper in this
         // gpui-component rev, so its own width styles are ignored —
         // constrain the parent div instead.
-        let facet = |state: &'a gpui::Entity<SelectState<Vec<String>>>,
-                     id: &'static str,
-                     placeholder: &'static str,
-                     w: f32| {
-            div()
-                .id(id)
-                .w(px(w))
-                .h(px(28.))
-                .child(Select::new(state).placeholder(placeholder))
-        };
-
-        row = row
-            .child(facet(&self.facets.action, "filter-action", "Action", 104.))
-            .child(facet(
-                &self.facets.duration,
-                "filter-duration",
-                "Duration",
-                104.,
-            ))
-            .child(facet(&self.facets.status, "filter-status", "Status", 104.));
+        for facet in &self.facets {
+            row = row.child(
+                div()
+                    .id(facet.id)
+                    .w(px(facet.width))
+                    .h(px(28.))
+                    .child(Select::new(facet.state).placeholder(facet.placeholder)),
+            );
+        }
 
         row = row.child(
             Label::new(format!("{} of {} rules", self.shown, self.total))
@@ -86,7 +84,7 @@ impl<'a> RulesToolbar<'a> {
                 .ml(px(4.)),
         );
 
-        if self.filter.is_active() {
+        if self.active {
             let on_clear = self.on_clear.clone();
             row = row.child(
                 action_btn("filter-clear", "CLEAR", colors::primary())
