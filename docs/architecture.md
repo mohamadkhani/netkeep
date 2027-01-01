@@ -306,9 +306,10 @@ SQLite-backed persistence.
 - `rules` table — id, enabled, action, duration, process_name, destination, egress_id, **priority**, created_at, updated_at
 - `flow_events` table — id, process_name, device_label, destination_ip, destination_domain, protocol, state, timestamp_secs
 - `pending_decisions` table — id, flow_id, created_at, deadline_at, default_action
-- `egresses` table — id, name, color, is_system_default
+- `egresses` table — id, name, color, is_system_default, **dns_egress_id** (default DNS path, resolved per query), **dns_target_kind / dns_target_value** (raw pinned target; NULL = the egress's own path)
 - `egress_targets` table — target kind/value, **position** per egress (the routing order: `first_available_target()` walks it front to back)
 - `egress_dns_servers` table — DNS resolver IPs per egress
+- `egress_fake_ip_ranges` table — CIDR ranges whose DNS answers count as forged; read from the system-default egress only
 - `proxies` table — id, name, protocol, host, port, auth_type, auth_data (JSON), enabled
 - `rule_sets` table — id (`geoip:ir`), name, format (1 geoip / 2 geosite), source_path, digest (SHA-256 hex), entry_count, updated_at_secs
 

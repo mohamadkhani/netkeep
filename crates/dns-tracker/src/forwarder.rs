@@ -1,11 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_types::{
-    EgressAlert, EgressAlertKind, EgressAlertSink, ProxyConfig, RouteTarget, TransportProtocol,
+    Egress, EgressAlert, EgressAlertKind, EgressAlertSink, IpRange, ProxyConfig, RouteTarget,
+    TransportProtocol,
 };
 use flow_classifier::{proc_resolver::ProcProcessResolver, ProcessResolver, SniDnsCache};
 use state_store::ProxyRepository;
@@ -134,7 +135,84 @@ pub type FwmarkResolver = Arc<dyn Fn(&RouteTarget) -> Option<u32> + Send + Sync>
 /// Servers used when no rule matches, or when the matched egress has no
 /// resolvers of its own. Shared with the control service so the settings UI
 /// can update it without restarting the forwarder.
-pub type DefaultDns = Arc<Mutex<Vec<String>>>;
+///
+/// The system-default egress is the single source: its `dns_servers` list is
+/// [`DnsDefaults::servers`], `dns_target` says how to reach them, and its
+/// `fake_ip_ranges` are the ranges whose answers count as forged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DnsDefaults {
+    pub servers: Vec<String>,
+    /// How to reach `servers`. `None` = the direct system path.
+    pub target: Option<RouteTarget>,
+    /// Egress whose path (first available target) and resolvers the default
+    /// DNS uses. Resolved at query time, so a tunnel change needs no edit.
+    /// Wins over `target` when set.
+    pub egress_id: Option<String>,
+    /// Parsed fake-IP ranges. Empty turns replacement off; a forged answer is
+    /// still hinted at in the activity log.
+    pub fake_ip_ranges: Vec<IpRange>,
+}
+
+impl DnsDefaults {
+    /// Read the machine-wide DNS settings from the system-default egress.
+    /// A range that does not parse is skipped and logged: the write path
+    /// (`ControlService::UpsertEgress`) rejects it, so this only happens for a
+    /// row edited outside the daemon.
+    pub fn from_egress(egress: Option<&Egress>) -> Self {
+        let Some(egress) = egress else {
+            return Self::default();
+        };
+        let fake_ip_ranges = egress
+            .fake_ip_ranges
+            .iter()
+            .filter_map(|raw| match raw.parse::<IpRange>() {
+                Ok(range) => Some(range),
+                Err(e) => {
+                    eprintln!("dns-forwarder: ignoring fake-IP range {raw:?}: {e}");
+                    None
+                }
+            })
+            .collect();
+        Self {
+            servers: egress.dns_servers.clone(),
+            target: egress.dns_target.clone(),
+            egress_id: egress.dns_egress_id.clone(),
+            fake_ip_ranges,
+        }
+    }
+}
+
+pub type DefaultDns = Arc<Mutex<DnsDefaults>>;
+
+/// A tunnel-backed resolver the forwarder may retry a forged answer through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackResolver {
+    /// Egress name, for the log line and the activity row.
+    pub label: String,
+    pub target: RouteTarget,
+    pub servers: Vec<String>,
+}
+
+/// Picks a non-default egress whose resolvers are reached through a tunnel, so
+/// a forged answer from the local resolver can be asked again on a path the
+/// ISP (or the LAN) does not poison. The argument is the target that produced
+/// the forged answer, which must not be picked again; `None` = there is
+/// nothing to retry with.
+pub type FallbackDns = Arc<dyn Fn(Option<&RouteTarget>) -> Option<FallbackResolver> + Send + Sync>;
+
+/// A named egress resolved to the concrete path its DNS is asked through:
+/// first available target, plus the egress's own resolvers (possibly empty).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressDns {
+    pub label: String,
+    pub target: RouteTarget,
+    pub servers: Vec<String>,
+}
+
+/// Resolves an egress id to its current DNS path. Used for the default DNS
+/// egress, so the stored choice is a name, not a snapshot of a target that
+/// can go away.
+pub type EgressDnsResolver = Arc<dyn Fn(&str) -> Option<EgressDns> + Send + Sync>;
 
 /// Whether the daemon is currently intercepting packets (NFQUEUE live).
 /// Shared with the control service so a tray toggle is seen by the forwarder
@@ -149,6 +227,12 @@ pub struct DnsForwarderConfig {
     pub fwmark_resolver: FwmarkResolver,
     pub system_dns: Option<SystemDns>,
     pub default_dns: DefaultDns,
+    /// Picks a tunnel resolver for a forged answer. `None` in tests and when
+    /// the daemon has no egress source.
+    pub fallback_dns: Option<FallbackDns>,
+    /// Resolves the egress named by the default DNS settings (its current
+    /// first available target and own resolvers). `None` in tests.
+    pub egress_dns: Option<EgressDnsResolver>,
     pub dns_cache: SniDnsCache,
     pub daemon_mark: u32,
     pub alerts: Option<EgressAlertSink>,
@@ -169,15 +253,121 @@ enum DnsPlan {
     System,
 }
 
-fn select_dns_plan(egress_dns: Option<&[String]>, default_dns: &[String]) -> DnsPlan {
+fn select_dns_plan(egress_dns: Option<&[String]>, defaults: &DnsDefaults) -> DnsPlan {
+    // A default DNS egress carries its own resolvers, so an empty server list
+    // is still a configured default: requiring the list here sent every query
+    // to system DNS and made the egress choice inert.
+    let has_default = !defaults.servers.is_empty() || defaults.egress_id.is_some();
     match egress_dns {
         Some(servers) if !servers.is_empty() => DnsPlan::Egress,
-        Some(_) if !default_dns.is_empty() => DnsPlan::Default,
+        Some(_) if has_default => DnsPlan::Default,
         Some(_) => DnsPlan::System,
-        None if !default_dns.is_empty() => DnsPlan::Default,
+        None if has_default => DnsPlan::Default,
         None => DnsPlan::System,
     }
 }
+
+/// A DNS response together with the path that produced it. The path decides
+/// whether a forged answer may be retried elsewhere (see
+/// [`DnsForwarder::guard_forged`]).
+#[derive(Debug)]
+struct Answer {
+    response: Vec<u8>,
+    origin: AnswerOrigin,
+    /// Concrete target the answer came through, when there was one. The
+    /// forged-answer guard uses it to avoid retrying the same path.
+    via: Option<RouteTarget>,
+}
+
+impl Answer {
+    fn new(response: Vec<u8>, origin: AnswerOrigin) -> Self {
+        Self {
+            response,
+            origin,
+            via: None,
+        }
+    }
+
+    fn via(response: Vec<u8>, origin: AnswerOrigin, via: Option<RouteTarget>) -> Self {
+        Self {
+            response,
+            origin,
+            via,
+        }
+    }
+}
+
+/// Where an answer came from, in the order the forwarder selects upstreams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnswerOrigin {
+    /// The configured default resolvers over the direct system path.
+    DefaultDirect,
+    /// The configured default resolvers through their configured target.
+    DefaultTarget,
+    /// The default DNS through a named egress (its first available target and
+    /// own resolvers, when it has any).
+    DefaultEgress,
+    /// The system resolver — the last resort.
+    System,
+    /// The system resolver used because the configured default (or its
+    /// target) failed. The same path must not be retried for a forged answer.
+    SystemFallback,
+    /// A rule pinned the query to an egress; the answer came through it.
+    Egress,
+}
+
+impl AnswerOrigin {
+    /// Human wording for the log line and the activity row.
+    fn label(self) -> &'static str {
+        match self {
+            AnswerOrigin::DefaultDirect => "the default DNS",
+            AnswerOrigin::DefaultTarget => "the default DNS target",
+            AnswerOrigin::DefaultEgress => "the default DNS egress",
+            AnswerOrigin::System => "the system resolver",
+            AnswerOrigin::SystemFallback => "the system resolver (after the default DNS failed)",
+            AnswerOrigin::Egress => "the rule's egress",
+        }
+    }
+
+    /// Whether the configured default path was already asked for this query.
+    fn used_default_path(self) -> bool {
+        matches!(
+            self,
+            AnswerOrigin::DefaultTarget
+                | AnswerOrigin::DefaultEgress
+                | AnswerOrigin::SystemFallback
+        )
+    }
+}
+
+/// How many hinted domains are remembered before the set is cleared.
+const HINT_CACHE_MAX: usize = 512;
+
+/// Whether a `recv_from` error means "try again" rather than "stop serving".
+///
+/// A blocking socket returns `Interrupted` whenever a signal is delivered to
+/// the thread, and `TimedOut`/`WouldBlock` on the configured read timeout.
+/// Treating `Interrupted` as fatal killed the forwarder at 18:04:49 on
+/// 2026-12-30: the socket closed, systemd-resolved fell back to the ISP
+/// resolver, and blocked names went back to the block page. Nothing else in
+/// the daemon noticed, because the thread exited cleanly.
+fn recv_error_is_retryable(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// How long a resolved default-DNS egress path is reused before the daemon is
+/// asked again.
+const EGRESS_DNS_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Quiet period after a failed forged-answer retry. A dead tunnel must not be
+/// asked once per query: a single page load produces many lookups, and each
+/// retry can block a forwarder worker for the whole DNS timeout.
+const FORGED_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
 /// The system DNS address to use when no rule matches.
 /// Read from `/etc/resolv.conf` before we bind on port 53.
@@ -258,6 +448,23 @@ pub struct DnsForwarder {
     /// Configured default resolvers (from the settings UI). Used before
     /// system DNS for unmatched queries and for egresses with no resolvers.
     default_dns: DefaultDns,
+    /// Picks a tunnel resolver when the default answer is forged.
+    fallback_dns: Option<FallbackDns>,
+    /// Resolves the default DNS egress id to its current path.
+    egress_dns: Option<EgressDnsResolver>,
+    /// Last resolved default-DNS egress, cached briefly. Resolving means a
+    /// control-service lock and a full egress listing; that must not happen on
+    /// every unmatched lookup, and five seconds of staleness is invisible to
+    /// the user while a tunnel comes up.
+    egress_dns_cache: Mutex<Option<(Instant, String, Option<EgressDns>)>>,
+    /// Domains already hinted at as forged answers, so a name resolved in a
+    /// loop does not repeat the hint. Bounded by [`HINT_CACHE_MAX`].
+    hinted_domains: Mutex<HashSet<String>>,
+    /// When the last forged-answer retry failed. While recent, further forged
+    /// answers keep their original reply instead of queueing on a dead tunnel:
+    /// one page load asks a dozen names, and each retry can hold a worker for
+    /// the whole DNS timeout.
+    retry_gate: Mutex<Option<Instant>>,
     dns_cache: SniDnsCache,
     /// Cache of proxy configs keyed by proxy_id to avoid per-query SQLite opens.
     proxy_cache: Arc<Mutex<HashMap<String, ProxyConfig>>>,
@@ -296,6 +503,8 @@ impl DnsForwarder {
             fwmark_resolver,
             system_dns,
             default_dns,
+            fallback_dns,
+            egress_dns,
             dns_cache,
             daemon_mark,
             alerts,
@@ -315,6 +524,11 @@ impl DnsForwarder {
             fwmark_resolver,
             system_dns,
             default_dns,
+            fallback_dns,
+            egress_dns,
+            egress_dns_cache: Mutex::new(None),
+            hinted_domains: Mutex::new(HashSet::new()),
+            retry_gate: Mutex::new(None),
             dns_cache,
             proxy_cache: Arc::new(Mutex::new(HashMap::new())),
             daemon_mark,
@@ -336,12 +550,7 @@ impl DnsForwarder {
             let mut buf = [0u8; DNS_BUF];
             let (len, peer) = match shared.socket.recv_from(&mut buf) {
                 Ok(v) => v,
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::TimedOut
-                        || e.kind() == std::io::ErrorKind::WouldBlock =>
-                {
-                    continue;
-                }
+                Err(e) if recv_error_is_retryable(e.kind()) => continue,
                 Err(e) => {
                     eprintln!("dns-forwarder: recv_from error: {e}");
                     break;
@@ -374,6 +583,7 @@ impl DnsForwarder {
     fn handle_query(&self, query: Vec<u8>, peer: SocketAddr) -> Result<(), String> {
         // Parse domain from query.
         let domain = parse_qname_from_query(&query).unwrap_or_default();
+        let defaults = self.defaults();
 
         // With interception off the daemon makes no policy decisions: there
         // is no rule to honour for this query, so attributing the process,
@@ -381,99 +591,30 @@ impl DnsForwarder {
         // work — and a misattributed answer cached under an app's name would
         // outlive the toggle. Answer through the same upstream the off state
         // would pick anyway: configured default DNS, then system DNS.
-        if !self.interception.load(Ordering::Relaxed) {
-            let default_dns = self
-                .default_dns
-                .lock()
-                .map(|servers| servers.clone())
-                .unwrap_or_default();
-            let response = match select_dns_plan(None, &default_dns) {
-                DnsPlan::Default => self.resolve_via_default(&query, &default_dns)?,
-                _ => self.forward_system(&query)?,
-            };
-            return self
-                .socket
-                .send_to(&response, peer)
-                .map(|_| ())
-                .map_err(|e| format!("send_to {peer}: {e}"));
-        }
-
-        // Identify source process.
-        let app = self.resolve_process(peer, &domain);
-
-        eprintln!(
-            "dns-forwarder: {} process={} domain={}",
-            peer,
-            app.as_ref().map(|a| a.name.as_str()).unwrap_or("?"),
-            domain
-        );
-
-        // Resolve with the egress's own resolvers when it has any. A matched
-        // egress with no resolvers, and a query with no matching rule, use the
-        // configured default DNS before the network resolver. The default is
-        // an explicit user choice; system DNS remains the last resort so a
-        // broken default does not take the whole machine offline.
-        let default_dns = self
-            .default_dns
-            .lock()
-            .map(|servers| servers.clone())
-            .unwrap_or_default();
-        let response = if let Some(app) = &app {
-            let matched = (self.egress_resolver)(&app.name, app.exe.as_deref(), &domain);
-            match select_dns_plan(
-                matched.as_ref().map(|(_, dns)| dns.as_slice()),
-                &default_dns,
-            ) {
-                DnsPlan::Egress => {
-                    let Some((target, dns_servers)) = matched else {
-                        return Err("internal error: egress plan without a match".to_string());
-                    };
-                    self.resolve_via_egress(&query, &target, &dns_servers)?
-                }
-                DnsPlan::Default => {
-                    if let Some((target, _)) = matched.as_ref() {
-                        eprintln!(
-                            "dns-forwarder: egress {target:?} matched for '{domain}' but has no DNS servers configured; using default DNS {default_dns:?}"
-                        );
-                    }
-                    self.resolve_via_default(&query, &default_dns)?
-                }
-                DnsPlan::System => {
-                    if let Some((target, _)) = matched.as_ref() {
-                        // The egress cannot resolve on its own path. Answering
-                        // SERVFAIL here used to be the only option, but once
-                        // exe-pinned Route rules started matching DNS queries
-                        // that turned into a machine-wide outage: every domain
-                        // covered by such a rule failed to resolve (1 205
-                        // SERVFAIL lines on 2026-11-15, 9 972 on 2026-11-16).
-                        // Prefer a working resolver and say so; the query
-                        // leaves the egress's path, which is what the old code
-                        // was trying to prevent.
-                        eprintln!(
-                            "dns-forwarder: egress {target:?} matched for '{domain}' but has no DNS servers configured; resolving through system DNS instead (configure DNS servers on this egress, or a default DNS in settings, to keep the query on its path)"
-                        );
-                        if let Some(alerts) = &self.alerts {
-                            alerts(EgressAlert {
-                                kind: EgressAlertKind::NoResolver,
-                                target_id: Some(route_target_id(target)),
-                                detail: domain.clone(),
-                            });
-                        }
-                    } else {
-                        self.warn_rules_not_evaluated(&domain, Some(&app.name));
-                    }
-                    self.forward_system(&query)?
-                }
-            }
+        let interception_on = self.interception.load(Ordering::Relaxed);
+        let (answer, app) = if interception_on {
+            let app = self.resolve_process(peer, &domain);
+            eprintln!(
+                "dns-forwarder: {} process={} domain={}",
+                peer,
+                app.as_ref().map(|a| a.name.as_str()).unwrap_or("?"),
+                domain
+            );
+            (
+                self.answer_with_rules(&query, &domain, app.as_ref(), &defaults)?,
+                app,
+            )
         } else {
-            match select_dns_plan(None, &default_dns) {
-                DnsPlan::Default => self.resolve_via_default(&query, &default_dns)?,
-                _ => {
-                    self.warn_rules_not_evaluated(&domain, None);
-                    self.forward_system(&query)?
-                }
-            }
+            (self.answer_unmatched(&query, &defaults)?, None)
         };
+
+        // A forged answer (block page, proxy fake-IP pool) must be visible
+        // even when a rule pinned its path, and retried off the local resolver
+        // when the query had no rule to keep it there. `None` means "keep the
+        // answer"; the caller owns the bytes and no copy is made.
+        let response = self
+            .guard_forged(&query, &domain, &defaults, &answer)
+            .unwrap_or(answer.response);
 
         // Populate SniDnsCache: extract (ip, domain, ttl) from DNS response
         // A/AAAA records. TTL-honored so bindings expire with the answer, and
@@ -481,7 +622,8 @@ impl DnsForwarder {
         // answer for a different process. A stub resolver only relayed the
         // query — it never opens the connection — so its identity is stored
         // as "no owner" rather than as an owner that would block every app.
-        if !domain.is_empty() {
+        // Interception off answers without recording (see above).
+        if interception_on && !domain.is_empty() {
             let answer_owner = cache_owner(app.as_ref().map(|a| a.name.as_str()));
             let pairs = parse_dns_response_ips(&response);
             for (ip, d, ttl) in &pairs {
@@ -508,6 +650,315 @@ impl DnsForwarder {
             .map_err(|e| format!("send_to {peer}: {e}"))?;
 
         Ok(())
+    }
+
+    /// A copy of the machine-wide DNS settings (default resolvers, how to
+    /// reach them, fake-IP ranges), so a settings change mid-query cannot
+    /// switch upstreams half way through.
+    fn defaults(&self) -> DnsDefaults {
+        self.default_dns
+            .lock()
+            .map(|defaults| defaults.clone())
+            .unwrap_or_default()
+    }
+
+    /// Answer a query that no rule covers: the configured default DNS, then
+    /// the system resolver.
+    fn answer_unmatched(&self, query: &[u8], defaults: &DnsDefaults) -> Result<Answer, String> {
+        match select_dns_plan(None, defaults) {
+            DnsPlan::Default => self.resolve_via_default(query, defaults),
+            _ => self
+                .forward_system(query)
+                .map(|response| Answer::new(response, AnswerOrigin::System)),
+        }
+    }
+
+    /// Answer a query with policy enabled: a rule-pinned egress wins, then the
+    /// configured default DNS, then system DNS.
+    fn answer_with_rules(
+        &self,
+        query: &[u8],
+        domain: &str,
+        app: Option<&ResolvedApp>,
+        defaults: &DnsDefaults,
+    ) -> Result<Answer, String> {
+        let Some(app) = app else {
+            return match select_dns_plan(None, defaults) {
+                DnsPlan::Default => self.resolve_via_default(query, defaults),
+                _ => {
+                    self.warn_rules_not_evaluated(domain, None);
+                    self.forward_system(query)
+                        .map(|response| Answer::new(response, AnswerOrigin::System))
+                }
+            };
+        };
+
+        let matched = (self.egress_resolver)(&app.name, app.exe.as_deref(), domain);
+        match select_dns_plan(matched.as_ref().map(|(_, dns)| dns.as_slice()), defaults) {
+            DnsPlan::Egress => {
+                let Some((target, dns_servers)) = matched else {
+                    return Err("internal error: egress plan without a match".to_string());
+                };
+                self.resolve_via_egress(query, &target, &dns_servers)
+            }
+            DnsPlan::Default => {
+                if let Some((target, _)) = matched.as_ref() {
+                    eprintln!(
+                        "dns-forwarder: egress {target:?} matched for '{domain}' but has no DNS servers configured; using default DNS {:?}",
+                        defaults.servers
+                    );
+                }
+                self.resolve_via_default(query, defaults)
+            }
+            DnsPlan::System => {
+                if let Some((target, _)) = matched.as_ref() {
+                    // The egress cannot resolve on its own path. Answering
+                    // SERVFAIL here used to be the only option, but once
+                    // exe-pinned Route rules started matching DNS queries
+                    // that turned into a machine-wide outage: every domain
+                    // covered by such a rule failed to resolve (1 205
+                    // SERVFAIL lines on 2026-11-15, 9 972 on 2026-11-16).
+                    // Prefer a working resolver and say so; the query
+                    // leaves the egress's path, which is what the old code
+                    // was trying to prevent.
+                    eprintln!(
+                        "dns-forwarder: egress {target:?} matched for '{domain}' but has no DNS servers configured; resolving through system DNS instead (configure DNS servers on this egress, or a default DNS in settings, to keep the query on its path)"
+                    );
+                    if let Some(alerts) = &self.alerts {
+                        alerts(EgressAlert {
+                            kind: EgressAlertKind::NoResolver,
+                            target_id: Some(route_target_id(target)),
+                            detail: domain.to_string(),
+                        });
+                    }
+                } else {
+                    self.warn_rules_not_evaluated(domain, Some(&app.name));
+                }
+                self.forward_system(query)
+                    .map(|response| Answer::new(response, AnswerOrigin::System))
+            }
+        }
+    }
+
+    /// Report a forged answer and retry it away from the local resolver.
+    ///
+    /// Returns `Some(response)` only when a clean answer replaced the forged
+    /// one; `None` means "keep the answer you have".
+    ///
+    /// Runs for every answer, whatever produced it:
+    /// * every address inside a configured range → the answer is forged;
+    /// * no ranges configured → a *hint* only (log + activity row) when the
+    ///   answer looks like a block page, so the user learns which range to
+    ///   add. The answer itself is never replaced on a guess.
+    ///
+    /// A forged answer from a rule-pinned egress is reported, not retried:
+    /// the rule chose that path, and asking anywhere else would send the
+    /// domain past the rule. An unmatched query is retried through the
+    /// configured default target when it was not used yet, otherwise through
+    /// the first available tunnel egress. When no clean answer comes back, the
+    /// original one is kept — a visible block page beats a DNS outage.
+    fn guard_forged(
+        &self,
+        query: &[u8],
+        domain: &str,
+        defaults: &DnsDefaults,
+        answer: &Answer,
+    ) -> Option<Vec<u8>> {
+        let Some(fake_ip) = forged_address(&answer.response, &defaults.fake_ip_ranges) else {
+            if defaults.fake_ip_ranges.is_empty() {
+                self.hint_forged(domain, answer);
+            }
+            return None;
+        };
+        let source = answer.origin.label();
+
+        if answer.origin == AnswerOrigin::Egress {
+            self.report_fake(
+                domain,
+                fake_ip,
+                source,
+                "the answer was kept because a rule pins this domain to that egress — give that \
+                 egress its own DNS servers, or remove the rule, to resolve it elsewhere",
+            );
+            return None;
+        }
+
+        let Some((retry_label, target, servers)) =
+            self.retry_source(defaults, answer.origin, answer.via.as_ref())
+        else {
+            self.report_fake(
+                domain,
+                fake_ip,
+                source,
+                "no tunnel resolver is available to retry through: configure a default DNS target, \
+                 or give a proxy/tun egress its own DNS servers",
+            );
+            return None;
+        };
+        if !self.retry_allowed() {
+            // The last retry failed moments ago; that failure is already in
+            // the log, and a page load must not queue on the same dead tunnel.
+            return None;
+        }
+
+        match self.send_via_target(query, &target, &servers) {
+            Ok(clean) if forged_address(&clean, &defaults.fake_ip_ranges).is_none() => {
+                self.note_retry(true);
+                let real = answer_addresses(&clean)
+                    .first()
+                    .map(IpAddr::to_string)
+                    .unwrap_or_else(|| "no address".to_string());
+                let detail = format!(
+                    "{domain} → {fake_ip} from {source} (fake range); retried via {retry_label} → {real}"
+                );
+                eprintln!("dns-forwarder: fake DNS answer: {detail}");
+                self.emit_fake_alert(detail);
+                Some(clean)
+            }
+            Ok(still_forged) => {
+                self.note_retry(false);
+                let still = forged_address(&still_forged, &defaults.fake_ip_ranges)
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                self.report_fake(
+                    domain,
+                    fake_ip,
+                    source,
+                    &format!("retried via {retry_label} but that answer is forged too ({still})"),
+                );
+                None
+            }
+            Err(e) => {
+                self.note_retry(false);
+                self.report_fake(
+                    domain,
+                    fake_ip,
+                    source,
+                    &format!("retrying via {retry_label} failed: {e}"),
+                );
+                None
+            }
+        }
+    }
+
+    /// Which resolver to retry a forged default answer through.
+    ///
+    /// The configured default target comes first when the direct path produced
+    /// the forged answer; a tunnel egress is the fallback when no target is
+    /// configured or the target is what answered. The same path is never tried
+    /// twice.
+    fn retry_source(
+        &self,
+        defaults: &DnsDefaults,
+        origin: AnswerOrigin,
+        via: Option<&RouteTarget>,
+    ) -> Option<(String, RouteTarget, Vec<String>)> {
+        if !origin.used_default_path() {
+            if let Some(target) = defaults.target.as_ref() {
+                if !defaults.servers.is_empty() {
+                    return Some((
+                        "the configured default DNS target".to_string(),
+                        target.clone(),
+                        defaults.servers.clone(),
+                    ));
+                }
+            }
+        }
+        let fallback = (self.fallback_dns.as_ref()?)(via)?;
+        // Never ask the path that just answered again: either the target that
+        // produced the forged answer, or the configured default target that
+        // failed and sent the query to the system resolver.
+        let same_path = via == Some(&fallback.target)
+            || (origin == AnswerOrigin::SystemFallback
+                && defaults.target.as_ref() == Some(&fallback.target));
+        if same_path {
+            return None;
+        }
+        Some((fallback.label, fallback.target, fallback.servers))
+    }
+
+    /// Hint a *suspected* forged answer when the user has configured no range.
+    ///
+    /// The hint never changes the answer: a private address can be a real LAN
+    /// host, so guessing would break split-horizon DNS. It is limited to
+    /// names that cannot be a LAN host (a dotted, non-local-suffix name) and
+    /// to ranges a public name can never legitimately resolve to, and it is
+    /// reported once per domain.
+    fn hint_forged(&self, domain: &str, answer: &Answer) {
+        if answer.origin == AnswerOrigin::Egress
+            || domain.is_empty()
+            || looks_like_local_name(domain)
+        {
+            return;
+        }
+        let addrs = answer_addresses(&answer.response);
+        if addrs.is_empty() || !addrs.iter().all(|ip| is_common_fake_ip(*ip)) {
+            return;
+        }
+        let first = addrs[0];
+        if !self.note_hint(domain) {
+            return;
+        }
+        let suggestion = IpRange::suggested_for(first);
+        let detail = format!(
+            "{domain} → {first} from {} looks like a block page, not the real host. \
+             No fake-IP range is configured; if your provider answers blocked domains with \
+             this range, add {suggestion} in Settings → Egress → Default Route (Fake-IP ranges) \
+             and Netkeep will retry through a tunnel.",
+            answer.origin.label()
+        );
+        eprintln!("dns-forwarder: suspected fake DNS answer: {detail}");
+        self.emit_fake_alert(detail);
+    }
+
+    /// Report a forged answer that was kept, with the reason.
+    fn report_fake(&self, domain: &str, fake_ip: IpAddr, source: &str, outcome: &str) {
+        let detail = format!("{domain} → {fake_ip} from {source} (fake range): {outcome}.");
+        eprintln!("dns-forwarder: fake DNS answer: {detail}");
+        self.emit_fake_alert(detail);
+    }
+
+    fn emit_fake_alert(&self, detail: String) {
+        if let Some(alerts) = &self.alerts {
+            alerts(EgressAlert {
+                kind: EgressAlertKind::FakeDns,
+                target_id: Some("default-dns".to_string()),
+                detail,
+            });
+        }
+    }
+
+    /// Remember that `domain` was hinted. Returns `false` when it already was,
+    /// and starts over once the cache is full so a long-running daemon does
+    /// not accumulate names forever.
+    fn note_hint(&self, domain: &str) -> bool {
+        let Ok(mut hinted) = self.hinted_domains.lock() else {
+            return false;
+        };
+        if hinted.contains(domain) {
+            return false;
+        }
+        if hinted.len() >= HINT_CACHE_MAX {
+            hinted.clear();
+        }
+        hinted.insert(domain.to_string());
+        true
+    }
+
+    /// Whether a forged-answer retry may run now (see [`FORGED_RETRY_BACKOFF`]).
+    fn retry_allowed(&self) -> bool {
+        self.retry_gate
+            .lock()
+            .map(|last| last.is_none_or(|at| at.elapsed() >= FORGED_RETRY_BACKOFF))
+            .unwrap_or(true)
+    }
+
+    /// Record how the last retry went: a success clears the gate, a failure
+    /// (or a second forged answer) starts the backoff.
+    fn note_retry(&self, recovered: bool) {
+        if let Ok(mut gate) = self.retry_gate.lock() {
+            *gate = (!recovered).then(Instant::now);
+        }
     }
 
     /// Surface the wrong-egress hazard: when attribution lands on a local
@@ -643,13 +1094,17 @@ impl DnsForwarder {
         pick_behind_resolver_comm(candidates).map(ResolvedApp::name_only)
     }
 
-    fn resolve_via_egress(
+    /// Exchange a query through one target: SOCKS5 for a proxy, SO_MARK for a
+    /// tun (so the kernel's policy route applies), SO_BINDTODEVICE otherwise.
+    /// Errors are returned as-is; callers decide whether that means SERVFAIL
+    /// (rule-pinned) or a fallback (default DNS).
+    fn send_via_target(
         &self,
         query: &[u8],
         target: &RouteTarget,
         dns_servers: &[String],
     ) -> Result<Vec<u8>, String> {
-        let result = match target {
+        match target {
             RouteTarget::Proxy(id) => self.resolve_via_proxy(query, dns_servers, id),
             RouteTarget::Tun(iface) => {
                 let fwmark = (self.fwmark_resolver)(target).unwrap_or(0);
@@ -658,7 +1113,16 @@ impl DnsForwarder {
             RouteTarget::Device(iface) => {
                 resolve_via_bindtodevice(query, dns_servers, iface, self.daemon_mark)
             }
-        };
+        }
+    }
+
+    fn resolve_via_egress(
+        &self,
+        query: &[u8],
+        target: &RouteTarget,
+        dns_servers: &[String],
+    ) -> Result<Answer, String> {
+        let result = self.send_via_target(query, target, dns_servers);
         // Fail closed: never fall back to system DNS when the egress fails.
         // A rule that routes a domain through a private egress (proxy, tun,
         // device) means the caller does not want the local network's resolver
@@ -666,7 +1130,11 @@ impl DnsForwarder {
         // system DNS would hand the routed domain to the very path the rule
         // steers traffic away from.
         match result {
-            ok @ Ok(_) => ok,
+            Ok(response) => Ok(Answer::via(
+                response,
+                AnswerOrigin::Egress,
+                Some(target.clone()),
+            )),
             Err(e) => {
                 eprintln!(
                     "dns-forwarder: egress DNS failed via {target:?} (servers: {dns_servers:?}): {e}; answering SERVFAIL (system DNS fallback disabled to prevent domain leak)"
@@ -678,9 +1146,17 @@ impl DnsForwarder {
                         detail: e.to_string(),
                     });
                 }
-                build_dns_error_response(query, RCODE_SERVFAIL).ok_or_else(|| {
-                    format!("egress DNS failed ({e}) and malformed query prevented SERVFAIL reply")
-                })
+                let response =
+                    build_dns_error_response(query, RCODE_SERVFAIL).ok_or_else(|| {
+                        format!(
+                            "egress DNS failed ({e}) and malformed query prevented SERVFAIL reply"
+                        )
+                    })?;
+                Ok(Answer::via(
+                    response,
+                    AnswerOrigin::Egress,
+                    Some(target.clone()),
+                ))
             }
         }
     }
@@ -693,27 +1169,90 @@ impl DnsForwarder {
         forward_udp(query, upstream.addr, self.daemon_mark)
     }
 
-    /// Resolve through the configured default DNS servers. A failure is
-    /// reported and falls back to the system resolver: the default is an
-    /// explicit preference, not a rule-pinned egress, so it must not make the
-    /// machine unresolvable when it is temporarily down.
-    fn resolve_via_default(&self, query: &[u8], dns_servers: &[String]) -> Result<Vec<u8>, String> {
-        match forward_to_servers(query, dns_servers, self.daemon_mark) {
-            Ok(response) => Ok(response),
+    /// Resolve through the configured default DNS servers, on their configured
+    /// target when one is set (a censored network's resolver list is often
+    /// only honest when asked through the tunnel). A failure is reported and
+    /// falls back to the system resolver: the default is an explicit
+    /// preference, not a rule-pinned egress, so it must not make the machine
+    /// unresolvable when it is temporarily down.
+    fn resolve_via_default(&self, query: &[u8], defaults: &DnsDefaults) -> Result<Answer, String> {
+        let (route, servers, origin) = self.default_dns_route(defaults);
+        let result = match route.as_ref() {
+            Some(target) => self.send_via_target(query, target, &servers),
+            None => forward_to_servers(query, &servers, self.daemon_mark),
+        };
+        match result {
+            Ok(response) => Ok(Answer::via(response, origin, route)),
             Err(e) => {
                 eprintln!(
-                    "dns-forwarder: default DNS failed (servers: {dns_servers:?}): {e}; using system DNS"
+                    "dns-forwarder: default DNS failed (route: {route:?}, servers: {servers:?}): {e}; using system DNS"
                 );
                 if let Some(alerts) = &self.alerts {
                     alerts(EgressAlert {
                         kind: EgressAlertKind::DnsFailed,
                         target_id: Some("default-dns".to_string()),
-                        detail: format!("default DNS {dns_servers:?}: {e}"),
+                        detail: format!("default DNS {servers:?}: {e}"),
                     });
                 }
                 self.forward_system(query)
+                    .map(|response| Answer::new(response, AnswerOrigin::SystemFallback))
             }
         }
+    }
+
+    /// The default DNS egress's current path, cached for
+    /// [`EGRESS_DNS_CACHE_TTL`]. A `None` result is cached too: an egress with
+    /// no target up should not cost a service round-trip per lookup.
+    fn resolve_default_egress(&self, id: &str) -> Option<EgressDns> {
+        let Ok(mut cache) = self.egress_dns_cache.lock() else {
+            return self.egress_dns.as_ref().and_then(|resolve| resolve(id));
+        };
+        if let Some((at, cached_id, resolved)) = cache.as_ref() {
+            if cached_id == id && at.elapsed() < EGRESS_DNS_CACHE_TTL {
+                return resolved.clone();
+            }
+        }
+        let resolved = self.egress_dns.as_ref().and_then(|resolve| resolve(id));
+        *cache = Some((Instant::now(), id.to_string(), resolved.clone()));
+        resolved
+    }
+
+    /// The concrete path the default resolvers are asked through, and the list
+    /// to ask, in precedence order: a named egress (its first available target
+    /// and its own resolvers when it has any), a pinned target, then direct.
+    fn default_dns_route(
+        &self,
+        defaults: &DnsDefaults,
+    ) -> (Option<RouteTarget>, Vec<String>, AnswerOrigin) {
+        if let Some(id) = defaults.egress_id.as_deref() {
+            if let Some(egress) = self.resolve_default_egress(id) {
+                let servers = if egress.servers.is_empty() {
+                    defaults.servers.clone()
+                } else {
+                    egress.servers
+                };
+                return (Some(egress.target), servers, AnswerOrigin::DefaultEgress);
+            }
+            // The chosen egress is gone or has no target up. Say so, then use
+            // the pinned target or the direct path instead of failing every
+            // lookup; the user can see why the chosen path was skipped.
+            eprintln!(
+                "dns-forwarder: default DNS egress '{id}' is not available (deleted, or no target up); using the pinned target or the system path"
+            );
+            if let Some(alerts) = &self.alerts {
+                alerts(EgressAlert {
+                    kind: EgressAlertKind::NoAvailableTarget,
+                    target_id: Some(format!("egress:{id}")),
+                    detail: "default DNS egress has no available target".to_string(),
+                });
+            }
+        }
+        let origin = if defaults.target.is_some() {
+            AnswerOrigin::DefaultTarget
+        } else {
+            AnswerOrigin::DefaultDirect
+        };
+        (defaults.target.clone(), defaults.servers.clone(), origin)
     }
 
     /// Send DNS query via SOCKS5 (DNS-over-SOCKS5).
@@ -834,9 +1373,10 @@ fn resolve_via_so_mark(
     use std::os::unix::io::AsRawFd;
 
     for dns_server in dns_servers {
-        let addr: SocketAddr = format!("{dns_server}:53")
-            .parse()
-            .map_err(|e: std::net::AddrParseError| e.to_string())?;
+        let Some(addr) = dns_server_addr(dns_server) else {
+            eprintln!("dns-forwarder: invalid tun DNS server '{dns_server}'");
+            continue;
+        };
 
         let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
 
@@ -894,9 +1434,10 @@ fn resolve_via_bindtodevice(
     use std::os::unix::io::AsRawFd;
 
     for dns_server in dns_servers {
-        let addr: SocketAddr = format!("{dns_server}:53")
-            .parse()
-            .map_err(|e: std::net::AddrParseError| e.to_string())?;
+        let Some(addr) = dns_server_addr(dns_server) else {
+            eprintln!("dns-forwarder: invalid device DNS server '{dns_server}'");
+            continue;
+        };
 
         let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
 
@@ -1135,6 +1676,96 @@ pub fn parse_qname_from_query(data: &[u8]) -> Option<String> {
     }
 }
 
+/// All A/AAAA addresses in a DNS response.
+fn answer_addresses(data: &[u8]) -> Vec<IpAddr> {
+    parse_dns_response_ips(data)
+        .into_iter()
+        .map(|(ip, _, _)| ip)
+        .collect()
+}
+
+/// The first answer address when **every** A/AAAA record in the response lies
+/// inside one of `ranges`.
+///
+/// "Every", not "any": a poisoned answer that carries one real address is
+/// still usable, and replacing it would break a host that really has both a
+/// LAN and a public address. An empty answer is not forged — there is nothing
+/// to connect to either way.
+fn forged_address(response: &[u8], ranges: &[IpRange]) -> Option<IpAddr> {
+    if ranges.is_empty() {
+        return None;
+    }
+    let addresses = answer_addresses(response);
+    if addresses.is_empty() {
+        return None;
+    }
+    let mut first = None;
+    for ip in addresses {
+        if !ranges.iter().any(|range| range.contains(ip)) {
+            return None;
+        }
+        first.get_or_insert(ip);
+    }
+    first
+}
+
+/// Ranges where a *public* dotted name can never legitimately resolve, used
+/// only to decide whether to hint (never to replace an answer).
+///
+/// `10.0.0.0/8` and `192.168.0.0/16` are deliberately absent: split-horizon
+/// DNS answers public names with LAN addresses on many networks, and a hint
+/// for every such answer would be noise. `10.10.34.0/24` is present because it
+/// is the block-page range observed across Iranian ISPs.
+const HINT_RANGES: &[&str] = &[
+    "0.0.0.0/8",     // sinkhole (0.0.0.0 answers)
+    "127.0.0.0/8",   // loopback answers for a public name
+    "100.64.0.0/10", // CGNAT: never a public host address
+    "198.18.0.0/15", // benchmark space used as a proxy fake-IP pool
+    "10.10.34.0/24", // block page on Iranian ISPs
+];
+
+fn hint_ranges() -> &'static [IpRange] {
+    static RANGES: OnceLock<Vec<IpRange>> = OnceLock::new();
+    RANGES.get_or_init(|| {
+        HINT_RANGES
+            .iter()
+            .filter_map(|range| range.parse().ok())
+            .collect()
+    })
+}
+
+fn is_common_fake_ip(ip: IpAddr) -> bool {
+    hint_ranges().iter().any(|range| range.contains(ip))
+}
+
+/// Whether `domain` names something on this machine or the local network
+/// (single label, `.local`, `.lan`, …). Those legitimately resolve to private
+/// and loopback addresses, so they must never produce a "fake DNS" hint.
+fn looks_like_local_name(domain: &str) -> bool {
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    if !domain.contains('.') {
+        return true;
+    }
+    const LOCAL_SUFFIXES: &[&str] = &[
+        "localhost",
+        "local",
+        "lan",
+        "home",
+        "internal",
+        "localdomain",
+        "home.arpa",
+        "invalid",
+        "test",
+        "onion",
+    ];
+    LOCAL_SUFFIXES.iter().any(|suffix| {
+        domain == *suffix
+            || domain
+                .strip_suffix(suffix)
+                .is_some_and(|rest| rest.ends_with('.'))
+    })
+}
+
 /// Parse A/AAAA records from a DNS response, returning
 /// `(ip, domain, ttl_secs)` triples.
 /// Used to populate the SniDnsCache so subsequent connections to the same IP
@@ -1346,7 +1977,12 @@ mod tests {
             system_dns: Some(SystemDns {
                 addr: upstream_addr,
             }),
-            default_dns: Arc::new(Mutex::new(Vec::new())),
+            default_dns: Arc::new(Mutex::new(DnsDefaults::default())),
+            fallback_dns: None,
+            egress_dns: None,
+            egress_dns_cache: Mutex::new(None),
+            hinted_domains: Mutex::new(HashSet::new()),
+            retry_gate: Mutex::new(None),
             dns_cache: SniDnsCache::new(),
             proxy_cache: Arc::new(Mutex::new(HashMap::new())),
             alerts: None,
@@ -1486,7 +2122,15 @@ mod tests {
     #[test]
     fn dns_plan_prefers_egress_then_default_then_system() {
         let egress = vec!["1.1.1.1".to_string()];
-        let default = vec!["9.9.9.9".to_string()];
+        let default = DnsDefaults {
+            servers: vec!["9.9.9.9".to_string()],
+            ..Default::default()
+        };
+        let none = DnsDefaults::default();
+        let egress_only = DnsDefaults {
+            egress_id: Some("eg-vpn".to_string()),
+            ..Default::default()
+        };
 
         // An egress with resolvers always wins.
         assert_eq!(select_dns_plan(Some(&egress), &default), DnsPlan::Egress);
@@ -1494,9 +2138,25 @@ mod tests {
         assert_eq!(select_dns_plan(Some(&[]), &default), DnsPlan::Default);
         // No egress and a configured default → default.
         assert_eq!(select_dns_plan(None, &default), DnsPlan::Default);
+        // A chosen default-DNS egress is a configured default even when the
+        // server list is empty: its own resolvers answer.
+        assert_eq!(select_dns_plan(Some(&[]), &egress_only), DnsPlan::Default);
+        assert_eq!(select_dns_plan(None, &egress_only), DnsPlan::Default);
         // Nothing configured → system resolver.
-        assert_eq!(select_dns_plan(Some(&[]), &[]), DnsPlan::System);
-        assert_eq!(select_dns_plan(None, &[]), DnsPlan::System);
+        assert_eq!(select_dns_plan(Some(&[]), &none), DnsPlan::System);
+        assert_eq!(select_dns_plan(None, &none), DnsPlan::System);
+    }
+
+    /// A signal interrupts a blocking `recv_from`; that must not stop the
+    /// forwarder for the rest of the boot (it did on 2026-12-30).
+    #[test]
+    fn interrupted_recv_is_retried_not_fatal() {
+        use std::io::ErrorKind;
+        assert!(recv_error_is_retryable(ErrorKind::Interrupted));
+        assert!(recv_error_is_retryable(ErrorKind::WouldBlock));
+        assert!(recv_error_is_retryable(ErrorKind::TimedOut));
+        assert!(!recv_error_is_retryable(ErrorKind::ConnectionRefused));
+        assert!(!recv_error_is_retryable(ErrorKind::PermissionDenied));
     }
 
     #[test]
@@ -1515,5 +2175,487 @@ mod tests {
             Some("[::1]:5353".parse().unwrap())
         );
         assert_eq!(dns_server_addr("not a server"), None);
+    }
+
+    // -------------------------------------------------------------------
+    // Forged answers
+    // -------------------------------------------------------------------
+
+    /// A response for `example.com` carrying `ips`, built from the sample
+    /// query so the ID and question match what the client sent.
+    fn response_with_ips(ips: &[&str]) -> Vec<u8> {
+        let query = sample_query();
+        let mut r = Vec::new();
+        r.extend_from_slice(&query[0..2]); // ID
+        r.extend_from_slice(&[0x81, 0x80]); // QR + RD + RA
+        r.extend_from_slice(&[0, 1]); // QDCOUNT
+        r.extend_from_slice(&(ips.len() as u16).to_be_bytes()); // ANCOUNT
+        r.extend_from_slice(&[0, 0, 0, 0]); // NSCOUNT + ARCOUNT
+        r.extend_from_slice(&query[12..]); // question section
+        for ip in ips {
+            r.extend_from_slice(&[0xC0, 0x0C]); // name → question name
+            match ip.parse::<IpAddr>().expect("test IP") {
+                IpAddr::V4(v4) => {
+                    r.extend_from_slice(&[0, 1, 0, 1]); // A, IN
+                    r.extend_from_slice(&60u32.to_be_bytes());
+                    r.extend_from_slice(&4u16.to_be_bytes());
+                    r.extend_from_slice(&v4.octets());
+                }
+                IpAddr::V6(v6) => {
+                    r.extend_from_slice(&[0, 28, 0, 1]); // AAAA, IN
+                    r.extend_from_slice(&60u32.to_be_bytes());
+                    r.extend_from_slice(&16u16.to_be_bytes());
+                    r.extend_from_slice(&v6.octets());
+                }
+            }
+        }
+        r
+    }
+
+    fn ranges(list: &[&str]) -> Vec<IpRange> {
+        list.iter()
+            .map(|r| r.parse().expect("test range"))
+            .collect()
+    }
+
+    #[test]
+    fn forged_detection_needs_every_answer_address_in_a_range() {
+        let fake = ranges(&["10.10.34.0/24"]);
+        assert_eq!(
+            forged_address(&response_with_ips(&["10.10.34.35"]), &fake),
+            Some("10.10.34.35".parse().unwrap())
+        );
+        // A clean answer is untouched.
+        assert_eq!(
+            forged_address(&response_with_ips(&["142.251.145.6"]), &fake),
+            None
+        );
+        // One real address keeps the answer usable.
+        assert_eq!(
+            forged_address(&response_with_ips(&["10.10.34.35", "142.251.145.6"]), &fake),
+            None
+        );
+        // No configured range means no replacement, ever.
+        assert_eq!(
+            forged_address(&response_with_ips(&["10.10.34.35"]), &[]),
+            None
+        );
+        // An empty answer is not a fake answer.
+        assert_eq!(forged_address(&response_with_ips(&[]), &fake), None);
+    }
+
+    #[test]
+    fn local_names_never_produce_a_fake_dns_hint() {
+        for local in [
+            "localhost",
+            "router",
+            "printer.local",
+            "nas.lan",
+            "daemon.internal",
+            "x.home.arpa",
+        ] {
+            assert!(looks_like_local_name(local), "{local} is local");
+        }
+        for public in ["example.com", "i.ytimg.com", "sub.example.co.uk"] {
+            assert!(!looks_like_local_name(public), "{public} is public");
+        }
+    }
+
+    /// A fake answer from the default resolver is replaced by the answer a
+    /// tunnel resolver gives. Both upstreams are local sockets, so this runs
+    /// offline and unprivileged.
+    #[test]
+    fn forged_default_answer_is_replaced_by_the_tunnel_answer() {
+        let forged = response_with_ips(&["10.10.34.35"]);
+        let real = response_with_ips(&["142.251.145.6"]);
+        let direct_upstream = mock_upstream(forged.clone());
+        let tunnel_upstream = mock_upstream(real.clone());
+
+        let alerts: Arc<Mutex<Vec<EgressAlert>>> = Arc::new(Mutex::new(Vec::new()));
+        let alerts_sink = Arc::clone(&alerts);
+        let alert_sink: EgressAlertSink = Arc::new(move |alert| {
+            alerts_sink.lock().unwrap().push(alert);
+        });
+        let tunnel_addr = tunnel_upstream.to_string();
+        let fallback: FallbackDns = Arc::new(move |_via| {
+            Some(FallbackResolver {
+                label: "eg-vpn".to_string(),
+                target: RouteTarget::Tun("lo".into()),
+                servers: vec![tunnel_addr.clone()],
+            })
+        });
+
+        let client = UdpSocket::bind("127.0.0.1:0").expect("bind test client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set client timeout");
+        let forwarder = test_forwarder(
+            Arc::new(Mutex::new(DnsDefaults {
+                servers: vec![direct_upstream.to_string()],
+                target: None,
+                egress_id: None,
+                fake_ip_ranges: ranges(&["10.10.34.0/24"]),
+            })),
+            None,
+            Some(fallback),
+            Some(alert_sink),
+            Arc::new(|_, _, _| None),
+        );
+
+        forwarder
+            .handle_query(sample_query(), client.local_addr().expect("client address"))
+            .expect("forwarder answers query");
+        let mut buf = [0u8; DNS_BUF];
+        let len = client.recv(&mut buf).expect("receive answer");
+        assert_eq!(
+            answer_addresses(&buf[..len]),
+            vec!["142.251.145.6".parse::<IpAddr>().unwrap()],
+            "the tunnel's answer must reach the app"
+        );
+        let alerts = alerts.lock().unwrap();
+        assert_eq!(alerts.len(), 1, "one activity row for the fake answer");
+        assert_eq!(alerts[0].kind, EgressAlertKind::FakeDns);
+        assert!(alerts[0].detail.contains("10.10.34.35"), "{:?}", alerts[0]);
+        assert!(
+            alerts[0].detail.contains("eg-vpn"),
+            "the row names the resolver that recovered: {:?}",
+            alerts[0]
+        );
+    }
+
+    /// With no fake-IP range configured the answer is kept and the activity
+    /// log gets a hint naming the range to add — the two-stage behaviour.
+    #[test]
+    fn forged_answer_without_ranges_is_hinted_not_replaced() {
+        let forged = response_with_ips(&["10.10.34.35"]);
+        let direct_upstream = mock_upstream(forged.clone());
+        let alerts: Arc<Mutex<Vec<EgressAlert>>> = Arc::new(Mutex::new(Vec::new()));
+        let alerts_sink = Arc::clone(&alerts);
+        let alert_sink: EgressAlertSink = Arc::new(move |alert| {
+            alerts_sink.lock().unwrap().push(alert);
+        });
+        let fallback: FallbackDns =
+            Arc::new(|_| panic!("no retry may run without a configured range"));
+
+        let client = UdpSocket::bind("127.0.0.1:0").expect("bind test client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set client timeout");
+        let forwarder = test_forwarder(
+            Arc::new(Mutex::new(DnsDefaults {
+                servers: vec![direct_upstream.to_string()],
+                target: None,
+                egress_id: None,
+                fake_ip_ranges: Vec::new(),
+            })),
+            None,
+            Some(fallback),
+            Some(alert_sink),
+            Arc::new(|_, _, _| None),
+        );
+
+        forwarder
+            .handle_query(sample_query(), client.local_addr().expect("client address"))
+            .expect("forwarder answers query");
+        let mut buf = [0u8; DNS_BUF];
+        let len = client.recv(&mut buf).expect("receive answer");
+        assert_eq!(
+            answer_addresses(&buf[..len]),
+            vec!["10.10.34.35".parse::<IpAddr>().unwrap()],
+            "the answer must not change on a guess"
+        );
+        let alerts = alerts.lock().unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].kind, EgressAlertKind::FakeDns);
+        assert!(
+            alerts[0].detail.contains("10.10.34.0/24"),
+            "the hint names the range to configure: {:?}",
+            alerts[0]
+        );
+    }
+
+    /// A rule pinned this domain to an egress; its fake answer is reported but
+    /// never replaced, because the replacement would leave the pinned path.
+    #[test]
+    fn rule_pinned_fake_answer_is_reported_not_retried() {
+        let forged = response_with_ips(&["10.10.34.35"]);
+        let alerts: Arc<Mutex<Vec<EgressAlert>>> = Arc::new(Mutex::new(Vec::new()));
+        let alerts_sink = Arc::clone(&alerts);
+        let alert_sink: EgressAlertSink = Arc::new(move |alert| {
+            alerts_sink.lock().unwrap().push(alert);
+        });
+        let fallback: FallbackDns =
+            Arc::new(|_| panic!("a rule-pinned answer must not be retried"));
+        let forwarder = test_forwarder(
+            Arc::new(Mutex::new(DnsDefaults {
+                servers: Vec::new(),
+                target: None,
+                egress_id: None,
+                fake_ip_ranges: ranges(&["10.10.34.0/24"]),
+            })),
+            None,
+            Some(fallback),
+            Some(alert_sink),
+            Arc::new(|_, _, _| None),
+        );
+        let defaults = forwarder.defaults();
+        let answer = Answer::new(forged, AnswerOrigin::Egress);
+
+        let response = forwarder.guard_forged(&sample_query(), "example.com", &defaults, &answer);
+
+        assert!(
+            response.is_none(),
+            "the rule's answer must be kept, not replaced"
+        );
+        let alerts = alerts.lock().unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].kind, EgressAlertKind::FakeDns);
+        assert!(
+            alerts[0].detail.contains("rule pins"),
+            "the row says why it was kept: {:?}",
+            alerts[0]
+        );
+    }
+
+    /// A default target that just failed must not be asked again for a forged
+    /// answer; the tunnel egress is the retry, and the same path is skipped.
+    #[test]
+    fn default_dns_egress_is_resolved_once_per_ttl() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_in = Arc::clone(&calls);
+        let mut forwarder = test_forwarder(
+            Arc::new(Mutex::new(DnsDefaults::default())),
+            None,
+            None,
+            None,
+            Arc::new(|_, _, _| None),
+        );
+        forwarder.egress_dns = Some(Arc::new(move |id| {
+            calls_in.fetch_add(1, AtomicOrdering::SeqCst);
+            Some(EgressDns {
+                label: id.to_string(),
+                target: RouteTarget::Tun("wg0".into()),
+                servers: vec!["1.1.1.1".into()],
+            })
+        }));
+
+        assert!(forwarder.resolve_default_egress("eg-vpn").is_some());
+        assert!(forwarder.resolve_default_egress("eg-vpn").is_some());
+        assert_eq!(
+            calls.load(AtomicOrdering::SeqCst),
+            1,
+            "a lookup must not cost a service round-trip"
+        );
+    }
+
+    /// The default DNS follows the chosen egress: its current target and,
+    /// when it has any, its own resolvers.
+    #[test]
+    fn default_dns_asks_the_chosen_egress() {
+        let answer = response_with_ips(&["142.251.145.6"]);
+        let upstream = mock_upstream(answer.clone());
+        let servers = vec![upstream.to_string()];
+        let resolver: EgressDnsResolver = Arc::new(move |id| {
+            assert_eq!(id, "eg-vpn");
+            Some(EgressDns {
+                label: "VPN".to_string(),
+                target: RouteTarget::Tun("lo".into()),
+                servers: servers.clone(),
+            })
+        });
+        let client = UdpSocket::bind("127.0.0.1:0").expect("bind test client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set client timeout");
+        let mut forwarder = test_forwarder(
+            Arc::new(Mutex::new(DnsDefaults {
+                servers: vec!["9.9.9.9".into()],
+                target: None,
+                egress_id: Some("eg-vpn".into()),
+                fake_ip_ranges: Vec::new(),
+            })),
+            None,
+            None,
+            None,
+            Arc::new(|_, _, _| None),
+        );
+        forwarder.egress_dns = Some(resolver);
+
+        forwarder
+            .handle_query(sample_query(), client.local_addr().expect("client address"))
+            .expect("forwarder answers query");
+        let mut buf = [0u8; DNS_BUF];
+        let len = client.recv(&mut buf).expect("receive answer");
+        assert_eq!(&buf[..len], answer.as_slice());
+    }
+
+    /// A deleted egress (or one with every target down) must not take DNS
+    /// down with it: the query uses the pinned/default path and the failure
+    /// reaches the activity log.
+    #[test]
+    fn a_missing_default_dns_egress_falls_back_and_reports() {
+        let answer = response_with_ips(&["9.9.9.9"]);
+        let upstream = mock_upstream(answer.clone());
+        let alerts: Arc<Mutex<Vec<EgressAlert>>> = Arc::new(Mutex::new(Vec::new()));
+        let alerts_sink = Arc::clone(&alerts);
+        let alert_sink: EgressAlertSink = Arc::new(move |alert| {
+            alerts_sink.lock().unwrap().push(alert);
+        });
+        let client = UdpSocket::bind("127.0.0.1:0").expect("bind test client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set client timeout");
+        let mut forwarder = test_forwarder(
+            Arc::new(Mutex::new(DnsDefaults {
+                servers: vec![upstream.to_string()],
+                target: None,
+                egress_id: Some("eg-gone".into()),
+                fake_ip_ranges: Vec::new(),
+            })),
+            None,
+            None,
+            Some(alert_sink),
+            Arc::new(|_, _, _| None),
+        );
+        forwarder.egress_dns = Some(Arc::new(|_| None));
+
+        forwarder
+            .handle_query(sample_query(), client.local_addr().expect("client address"))
+            .expect("forwarder answers query");
+        let mut buf = [0u8; DNS_BUF];
+        let len = client.recv(&mut buf).expect("receive answer");
+        assert_eq!(&buf[..len], answer.as_slice());
+        let alerts = alerts.lock().unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].kind, EgressAlertKind::NoAvailableTarget);
+        assert_eq!(alerts[0].target_id.as_deref(), Some("egress:eg-gone"));
+    }
+
+    #[test]
+    fn a_failed_default_target_is_not_retried_for_a_forged_answer() {
+        let defaults = DnsDefaults {
+            servers: vec!["1.1.1.1".into()],
+            target: Some(RouteTarget::Tun("wg0".into())),
+            egress_id: None,
+            fake_ip_ranges: Vec::new(),
+        };
+        let fallback: FallbackDns = Arc::new(|_via| {
+            Some(FallbackResolver {
+                label: "eg-wg".into(),
+                target: RouteTarget::Tun("wg0".into()),
+                servers: vec!["1.1.1.1".into()],
+            })
+        });
+        let forwarder = test_forwarder(
+            Arc::new(Mutex::new(defaults.clone())),
+            None,
+            Some(fallback),
+            None,
+            Arc::new(|_, _, _| None),
+        );
+
+        assert!(
+            forwarder
+                .retry_source(&defaults, AnswerOrigin::SystemFallback, None)
+                .is_none(),
+            "the path that just failed must not be asked again"
+        );
+        let direct = forwarder
+            .retry_source(&defaults, AnswerOrigin::DefaultDirect, None)
+            .expect("a direct forged answer retries through the configured target");
+        assert_eq!(direct.1, RouteTarget::Tun("wg0".into()));
+    }
+
+    #[test]
+    fn a_failed_retry_backs_off_before_trying_again() {
+        let forwarder = test_forwarder(
+            Arc::new(Mutex::new(DnsDefaults::default())),
+            None,
+            None,
+            None,
+            Arc::new(|_, _, _| None),
+        );
+        assert!(forwarder.retry_allowed());
+        forwarder.note_retry(false);
+        assert!(
+            !forwarder.retry_allowed(),
+            "a dead tunnel must not be asked once per query"
+        );
+        forwarder.note_retry(true);
+        assert!(forwarder.retry_allowed(), "recovery lifts the backoff");
+    }
+
+    #[test]
+    fn dns_defaults_read_the_default_egress() {
+        let egress = Egress {
+            id: "eg-default".into(),
+            name: "Default Route".into(),
+            color: "#6b7280".into(),
+            targets: Vec::new(),
+            dns_servers: vec!["1.1.1.1".into()],
+            dns_target: Some(RouteTarget::Proxy("px-vpn".into())),
+            dns_egress_id: Some("eg-vpn".into()),
+            fake_ip_ranges: vec!["10.10.34.0/24".into(), "not-a-range".into()],
+            is_system_default: true,
+            is_available: true,
+            target_states: Vec::new(),
+        };
+        let defaults = DnsDefaults::from_egress(Some(&egress));
+        assert_eq!(defaults.servers, vec!["1.1.1.1"]);
+        assert_eq!(defaults.target, Some(RouteTarget::Proxy("px-vpn".into())));
+        assert_eq!(defaults.egress_id.as_deref(), Some("eg-vpn"));
+        assert_eq!(
+            defaults.fake_ip_ranges,
+            ranges(&["10.10.34.0/24"]),
+            "an unparseable range is skipped, not fatal"
+        );
+        assert_eq!(DnsDefaults::from_egress(None), DnsDefaults::default());
+    }
+
+    /// Start a one-shot UDP server that answers the first query with
+    /// `response`, and return its address.
+    fn mock_upstream(response: Vec<u8>) -> SocketAddr {
+        let upstream = UdpSocket::bind("127.0.0.1:0").expect("bind mock upstream");
+        let addr = upstream.local_addr().expect("upstream address");
+        std::thread::spawn(move || {
+            let mut query = [0u8; DNS_BUF];
+            let (_len, peer) = upstream.recv_from(&mut query).expect("receive query");
+            upstream
+                .send_to(&response, peer)
+                .expect("send mock response");
+        });
+        addr
+    }
+
+    /// A forwarder with interception off: no attribution, no policy — enough
+    /// to exercise the upstream and forged-answer paths.
+    fn test_forwarder(
+        defaults: DefaultDns,
+        system_dns: Option<SystemDns>,
+        fallback_dns: Option<FallbackDns>,
+        alerts: Option<EgressAlertSink>,
+        egress_resolver: EgressResolver,
+    ) -> DnsForwarder {
+        DnsForwarder {
+            socket: UdpSocket::bind("127.0.0.1:0").expect("bind test forwarder socket"),
+            tracker: DnsTrackerSlot::new(),
+            proc_resolver: ProcProcessResolver::new(),
+            egress_resolver,
+            fwmark_resolver: Arc::new(|_| None),
+            system_dns,
+            default_dns: defaults,
+            fallback_dns,
+            egress_dns: None,
+            egress_dns_cache: Mutex::new(None),
+            hinted_domains: Mutex::new(HashSet::new()),
+            retry_gate: Mutex::new(None),
+            dns_cache: SniDnsCache::new(),
+            proxy_cache: Arc::new(Mutex::new(HashMap::new())),
+            alerts,
+            daemon_mark: 0,
+            interception: Arc::new(AtomicBool::new(false)),
+        }
     }
 }

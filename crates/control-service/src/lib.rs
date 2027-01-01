@@ -1208,6 +1208,35 @@ impl<R: Repository> ControlService<R> {
                 if egress.id == "eg-default" {
                     egress.is_system_default = true;
                 }
+                // The forwarder ignores a range it cannot parse, so a typo
+                // would read as "forged answers are not detected" with no
+                // error anywhere. Reject it at the write instead.
+                for range in &egress.fake_ip_ranges {
+                    if let Err(e) = range.parse::<core_types::IpRange>() {
+                        let response =
+                            ControlResponse::Error(format!("fake-IP range rejected: {e}"));
+                        histogram!("netkeep.control.request.duration", "type" => request_type)
+                            .record(handle_start.elapsed().as_secs_f64());
+                        return response;
+                    }
+                }
+                // The default DNS path is an egress reference, resolved at
+                // query time. An id that does not exist would silently send
+                // every unmatched lookup to the system resolver; reject it
+                // instead of storing a reference the daemon cannot honour.
+                if let Some(dns_egress) = egress.dns_egress_id.as_deref() {
+                    if dns_egress == egress.id {
+                        return ControlResponse::Error(
+                            "the default DNS cannot be asked through the default egress itself"
+                                .to_string(),
+                        );
+                    }
+                    if self.repo.get_egress(dns_egress).is_none() {
+                        return ControlResponse::Error(format!(
+                            "default DNS egress '{dns_egress}' does not exist"
+                        ));
+                    }
+                }
                 self.repo.upsert_egress(&egress);
                 self.routing_revision = self.routing_revision.wrapping_add(1);
                 ControlResponse::Ok
@@ -1224,6 +1253,9 @@ impl<R: Repository> ControlService<R> {
                     }
                 }
                 if self.repo.delete_egress(&id) {
+                    // A deleted egress may be the path the default DNS was
+                    // asked through; a dangling id would outlive it.
+                    self.repo.clear_dns_egress_reference(&id);
                     self.routing_revision = self.routing_revision.wrapping_add(1);
                     ControlResponse::Ok
                 } else {
@@ -2251,7 +2283,8 @@ mod tests {
         TargetState, TransportProtocol,
     };
     use state_store::{
-        InMemoryRuleRepository, ProxyRepository, RouteRepository, RuleSetRepository,
+        EgressRepository, InMemoryRuleRepository, ProxyRepository, RouteRepository,
+        RuleSetRepository,
     };
     use std::sync::Arc;
 
@@ -3299,6 +3332,9 @@ mod tests {
             color: "#6b7280".into(),
             targets: Vec::new(),
             dns_servers: vec!["9.9.9.9".into()],
+            dns_target: None,
+            dns_egress_id: None,
+            fake_ip_ranges: Vec::new(),
             is_system_default: false,
             is_available: true,
             target_states: Vec::new(),
@@ -3314,6 +3350,117 @@ mod tests {
             .expect("default egress");
         assert!(default.is_system_default);
         assert_eq!(default.dns_servers, vec!["9.9.9.9"]);
+    }
+
+    #[test]
+    fn an_unparseable_fake_ip_range_is_rejected_and_not_stored() {
+        let mut service = ControlService::new(InMemoryRuleRepository::default());
+        let response = service.handle(ControlRequest::UpsertEgress(Egress {
+            id: "eg-default".into(),
+            name: "Default Route".into(),
+            color: "#6b7280".into(),
+            targets: Vec::new(),
+            dns_servers: vec!["1.1.1.1".into()],
+            dns_target: None,
+            dns_egress_id: None,
+            fake_ip_ranges: vec!["10.10.34.0/33".into()],
+            is_system_default: true,
+            is_available: true,
+            target_states: Vec::new(),
+        }));
+        match response {
+            ControlResponse::Error(message) => {
+                assert!(message.contains("10.10.34.0/33"), "{message}")
+            }
+            other => panic!("expected rejection, got {other:?}"),
+        }
+        assert!(
+            service.repo.get_default_egress().is_none(),
+            "the rejected row must not be written"
+        );
+    }
+
+    #[test]
+    fn a_default_dns_egress_must_exist_and_not_be_itself() {
+        let mut service = ControlService::new(InMemoryRuleRepository::default());
+        let mut default = mk_egress("eg-default", Vec::new());
+        default.name = "Default Route".into();
+        default.is_system_default = true;
+        default.dns_egress_id = Some("eg-missing".into());
+        match service.handle(ControlRequest::UpsertEgress(default.clone())) {
+            ControlResponse::Error(msg) => assert!(msg.contains("eg-missing"), "{msg}"),
+            other => panic!("expected rejection, got {other:?}"),
+        }
+        // Pointing the default DNS at the default row itself is a loop.
+        let mut looped = default;
+        looped.dns_egress_id = Some("eg-default".into());
+        match service.handle(ControlRequest::UpsertEgress(looped)) {
+            ControlResponse::Error(msg) => assert!(msg.contains("itself"), "{msg}"),
+            other => panic!("expected rejection, got {other:?}"),
+        }
+        assert!(service.repo.get_default_egress().is_none());
+    }
+
+    #[test]
+    fn deleting_the_default_dns_egress_clears_the_reference() {
+        let mut service = ControlService::new(InMemoryRuleRepository::default());
+        let mut vpn = mk_egress("eg-vpn", vec![RouteTarget::Tun("wg0".into())]);
+        vpn.dns_servers = vec!["1.1.1.1".into()];
+        service.handle(ControlRequest::UpsertEgress(vpn));
+        let mut default = mk_egress("eg-default", Vec::new());
+        default.name = "Default Route".into();
+        default.is_system_default = true;
+        default.dns_egress_id = Some("eg-vpn".into());
+        service.handle(ControlRequest::UpsertEgress(default));
+
+        assert_eq!(
+            service
+                .repo
+                .get_default_egress()
+                .expect("default")
+                .dns_egress_id
+                .as_deref(),
+            Some("eg-vpn")
+        );
+        match service.handle(ControlRequest::DeleteEgress {
+            id: "eg-vpn".into(),
+        }) {
+            ControlResponse::Ok => {}
+            other => panic!("delete failed: {other:?}"),
+        }
+        assert_eq!(
+            service
+                .repo
+                .get_default_egress()
+                .expect("default")
+                .dns_egress_id,
+            None,
+            "a deleted egress must not stay the default DNS path"
+        );
+    }
+
+    #[test]
+    fn the_default_egress_keeps_its_dns_path_and_fake_ip_ranges() {
+        let mut service = ControlService::new(InMemoryRuleRepository::default());
+        service.handle(ControlRequest::UpsertEgress(Egress {
+            id: "eg-default".into(),
+            name: "Default Route".into(),
+            color: "#6b7280".into(),
+            targets: Vec::new(),
+            dns_servers: vec!["1.1.1.1".into()],
+            dns_target: Some(RouteTarget::Proxy("px-vpn".into())),
+            dns_egress_id: None,
+            fake_ip_ranges: vec!["10.10.34.0/24".into()],
+            is_system_default: true,
+            is_available: true,
+            target_states: Vec::new(),
+        }));
+        let default = service.repo.get_default_egress().expect("default egress");
+        assert_eq!(
+            default.dns_target,
+            Some(RouteTarget::Proxy("px-vpn".into()))
+        );
+        assert_eq!(default.fake_ip_ranges, vec!["10.10.34.0/24"]);
     }
 
     // -------------------------------------------------------------------
@@ -3345,6 +3492,9 @@ mod tests {
             color: "#22c55e".into(),
             targets,
             dns_servers: Vec::new(),
+            dns_target: None,
+            dns_egress_id: None,
+            fake_ip_ranges: Vec::new(),
             is_system_default: false,
             is_available: true,
             target_states: Vec::new(),

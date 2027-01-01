@@ -26,6 +26,7 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::label::Label;
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::select::{SelectEvent, SelectState};
 use gpui_component::switch::Switch;
 use gpui_component::tab::{Tab, TabBar};
@@ -1044,6 +1045,18 @@ impl SettingsApp {
             .as_ref()
             .map(|e| e.dns_servers.join(", "))
             .unwrap_or_default();
+        let init_fake_ranges = existing
+            .as_ref()
+            .map(|e| e.fake_ip_ranges.join(", "))
+            .unwrap_or_default();
+        let init_dns_egress = existing.as_ref().and_then(|e| e.dns_egress_id.clone());
+        // Non-default egresses do not show the DNS-path/forged-range fields,
+        // so their stored values must survive an edit untouched.
+        let stored_dns_target = existing.as_ref().and_then(|e| e.dns_target.clone());
+        let stored_fake_ranges = existing
+            .as_ref()
+            .map(|e| e.fake_ip_ranges.clone())
+            .unwrap_or_default();
 
         let name_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx);
@@ -1060,6 +1073,14 @@ impl SettingsApp {
             s.set_value(init_dns.clone(), window, cx);
             s
         });
+        let fake_ranges_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx);
+            s.set_value(init_fake_ranges.clone(), window, cx);
+            s
+        });
+        // The default DNS path is chosen by egress id, not by a target
+        // snapshot: the egress decides its own target and resolvers.
+        let dns_egress_choice: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(init_dns_egress));
         // Collect available interfaces and proxy options for the add-target selector.
         let (tun_ifaces, dev_ifaces) = crate::daemon::list_net_interfaces();
         let proxy_options: Vec<(String, String)> = self
@@ -1069,9 +1090,22 @@ impl SettingsApp {
             .iter()
             .map(|p| (p.id.clone(), p.name.clone()))
             .collect();
+        // Egresses that can carry the default DNS: everything except the
+        // default row itself, and only rows with a target to route through.
+        let dns_egress_options: Vec<(String, String)> = self
+            .state
+            .read(cx)
+            .egresses
+            .iter()
+            .filter(|e| !e.is_system_default && !e.targets.is_empty())
+            .map(|e| (e.id.clone(), e.name.clone()))
+            .collect();
+        let egress_snapshot: Vec<Egress> = self.state.read(cx).egresses.clone();
         let tun_ifaces = Arc::new(tun_ifaces);
         let dev_ifaces = Arc::new(dev_ifaces);
         let proxy_options = Arc::new(proxy_options);
+        let dns_egress_options = Arc::new(dns_egress_options);
+        let egress_snapshot = Arc::new(egress_snapshot);
 
         // Reactive list of "type:name" target strings; shared with add/remove buttons.
         let targets_list = Arc::new(Mutex::new(egress_form::TargetDraft::new(init_targets_vec)));
@@ -1085,6 +1119,7 @@ impl SettingsApp {
         let name_c = name_input.clone();
         let color_c = color_input.clone();
         let dns_c = dns_input.clone();
+        let fake_ranges_c = fake_ranges_input.clone();
 
         let hdr_icon = if is_edit { "✏" } else { "⊕" };
         let hdr_title = if is_default {
@@ -1096,13 +1131,170 @@ impl SettingsApp {
         };
         let ok_label = if is_edit { "Save" } else { "Add Egress" };
 
-        window.open_dialog(cx, move |dialog, _, _cx| {
+        window.open_dialog(cx, move |dialog, window, _cx| {
+            // The form outgrew the window once the DNS path and fake-IP
+            // ranges landed. The dialog is clipped by the window and has no
+            // scroll container of its own, so the body gets a bounded height
+            // and a scrollbar; without it the last fields are unreachable.
+            let body_max_height = (window.viewport_size().height - px(200.)).max(px(240.));
             // ── Snapshot shared state for this render ───────────────────
             let cur_targets = targets_list.lock().unwrap().targets().to_vec();
             let current_error = form_error.lock().unwrap().clone();
             let cur_tgt_type = new_tgt_type.lock().unwrap().clone();
             let current_color = color_c.read(_cx).value().to_string();
             let color_swatch = colors::hex_to_hsla(&current_color);
+
+            // ── Default DNS path: egress chips (default egress only) ────
+            // The choice is an egress, not a target snapshot: the egress
+            // decides its own first available target and resolvers, so a
+            // tunnel change needs no edit here.
+            let cur_dns_egress = dns_egress_choice.lock().unwrap().clone();
+            let mut egress_choices: Vec<(Option<String>, String)> =
+                vec![(None, "Direct (system path)".to_string())];
+            egress_choices.extend(
+                dns_egress_options
+                    .iter()
+                    .map(|(id, name)| (Some(id.clone()), name.clone())),
+            );
+            let dns_path_chips: Vec<gpui::AnyElement> = egress_choices
+                .iter()
+                .map(|(id, label)| {
+                    let is_selected = cur_dns_egress == *id;
+                    let color = if is_selected {
+                        colors::primary()
+                    } else {
+                        colors::muted()
+                    };
+                    let choice = dns_egress_choice.clone();
+                    let picked = id.clone();
+                    div()
+                        .id(gpui::ElementId::Name(
+                            format!("dns-egress-{}", id.as_deref().unwrap_or("direct")).into(),
+                        ))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(color)
+                        .text_color(color)
+                        .text_size(px(10.))
+                        .cursor_pointer()
+                        .on_click(move |_, win, _| {
+                            *choice.lock().unwrap() = picked.clone();
+                            win.refresh();
+                        })
+                        .child(label.clone())
+                        .into_any_element()
+                })
+                .collect();
+
+            // Target label for the resolved-path line: proxy ids become names.
+            let target_label = |target: &core_types::RouteTarget| -> String {
+                match target {
+                    core_types::RouteTarget::Tun(name) => format!("tun:{name}"),
+                    core_types::RouteTarget::Device(name) => format!("dev:{name}"),
+                    core_types::RouteTarget::Proxy(id) => format!(
+                        "proxy:{}",
+                        proxy_options
+                            .iter()
+                            .find(|(pid, _)| pid == id)
+                            .map(|(_, name)| name.clone())
+                            .unwrap_or_else(|| id.clone())
+                    ),
+                }
+            };
+
+            // What the current choice resolves to right now.
+            let dns_path_summary = match cur_dns_egress
+                .as_ref()
+                .and_then(|id| egress_snapshot.iter().find(|e| e.id == *id))
+            {
+                None => match stored_dns_target.as_ref() {
+                    Some(target) => format!(
+                        "Pinned target: {} (set outside this form; choosing an egress replaces it)",
+                        target_label(target)
+                    ),
+                    None => "Direct system path".to_string(),
+                },
+                Some(egress) => {
+                    let target = egress
+                        .targets
+                        .iter()
+                        .zip(egress.target_states.iter())
+                        .find(|(_, state)| state.is_available())
+                        .map(|(target, _)| target.clone());
+                    match target {
+                        None => format!("{} has no target up right now", egress.name),
+                        Some(target) => {
+                            let resolvers = if egress.dns_servers.is_empty() {
+                                "no servers on it (add them above or on the egress)".to_string()
+                            } else {
+                                egress.dns_servers.join(", ")
+                            };
+                            format!(
+                                "{} → {} → {}",
+                                egress.name,
+                                target_label(&target),
+                                resolvers
+                            )
+                        }
+                    }
+                }
+            };
+
+            // ── Fake-IP range presets (default egress only) ─────────────
+            // Research-backed starting points, offered as one-click chips.
+            // Nothing is enabled until the user picks it: `198.18.0.0/15` and
+            // `127.0.0.1` are also real LAN/service addresses somewhere.
+            const FAKE_RANGE_PRESETS: &[(&str, &str)] = &[
+                ("Iran block page", "10.10.34.0/24"),
+                ("Proxy fake-IP", "198.18.0.0/15"),
+                ("Sinkhole", "0.0.0.0/32,127.0.0.1/32"),
+            ];
+            let fake_range_chips: Vec<gpui::AnyElement> = FAKE_RANGE_PRESETS
+                .iter()
+                .map(|(label, cidrs)| {
+                    let input = fake_ranges_c.clone();
+                    let preset = cidrs.to_string();
+                    div()
+                        .id(gpui::ElementId::Name(
+                            format!("fake-preset-{label}").into(),
+                        ))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(colors::muted())
+                        .text_color(colors::muted())
+                        .text_size(px(10.))
+                        .cursor_pointer()
+                        .on_click(move |_, win, cx| {
+                            input.update(cx, |state, cx| {
+                                let current = state.value().to_string();
+                                let present: Vec<&str> =
+                                    current.split(',').map(str::trim).collect();
+                                let missing: Vec<&str> = preset
+                                    .split(',')
+                                    .map(str::trim)
+                                    .filter(|cidr| !present.contains(cidr))
+                                    .collect();
+                                if missing.is_empty() {
+                                    return;
+                                }
+                                let mut parts: Vec<String> = current
+                                    .split(',')
+                                    .map(str::trim)
+                                    .filter(|part| !part.is_empty())
+                                    .map(str::to_string)
+                                    .collect();
+                                parts.extend(missing.into_iter().map(str::to_string));
+                                state.set_value(parts.join(", "), win, cx);
+                            });
+                        })
+                        .child(label.to_string())
+                        .into_any_element()
+                })
+                .collect();
 
             // ── Preset color swatches ────────────────────────────────────
             const PRESET_COLORS: &[(&str, u32)] = &[
@@ -1296,11 +1488,15 @@ impl SettingsApp {
             let name_i = name_c.clone();
             let color_i = color_c.clone();
             let dns_i = dns_c.clone();
+            let fake_ranges_i = fake_ranges_c.clone();
+            let dns_egress_i = dns_egress_choice.clone();
             let tl_ok = targets_list.clone();
             let error_ok = form_error.clone();
             let state_w = state_weak.clone();
             let sock = socket_path.clone();
             let eid = existing_id.clone();
+            let stored_dns_target = stored_dns_target.clone();
+            let stored_fake_ranges = stored_fake_ranges.clone();
 
             let do_save: Rc<dyn Fn(&mut gpui::App) -> bool> = {
                 Rc::new(move |cx: &mut gpui::App| -> bool {
@@ -1325,6 +1521,29 @@ impl SettingsApp {
                         helpers::parse_targets_csv(&targets_vec.join(","))
                     };
                     let dns = helpers::parse_dns_csv(&dns_s);
+                    // The DNS path and forged-answer ranges describe the
+                    // machine's DNS, so they are edited on the default row
+                    // only. An ordinary egress keeps whatever it stored.
+                    let (dns_egress_id, dns_target, fake_ip_ranges) = if is_default {
+                        let egress_id = dns_egress_i.lock().unwrap().clone();
+                        // Choosing an egress replaces a raw pinned target;
+                        // with no egress chosen, the pinned target (if any)
+                        // is what "Direct" still uses, and the form says so.
+                        let target = if egress_id.is_some() {
+                            None
+                        } else {
+                            stored_dns_target.clone()
+                        };
+                        let ranges =
+                            helpers::parse_dns_csv(fake_ranges_i.read(cx).value().as_ref());
+                        (egress_id, target, ranges)
+                    } else {
+                        (
+                            None,
+                            stored_dns_target.clone(),
+                            stored_fake_ranges.clone(),
+                        )
+                    };
                     let id = eid
                         .clone()
                         .unwrap_or_else(|| format!("eg-{}", crate::daemon::unix_now()));
@@ -1342,6 +1561,9 @@ impl SettingsApp {
                         },
                         targets,
                         dns_servers: dns,
+                        dns_target,
+                        dns_egress_id,
+                        fake_ip_ranges,
                         is_system_default: is_default,
                         is_available: is_default,
                         target_states: Vec::new(),
@@ -1428,6 +1650,9 @@ impl SettingsApp {
                 )
                 .child(
                     v_flex()
+                        .id("egress-form-body")
+                        .max_h(body_max_height)
+                        .overflow_y_scrollbar()
                         .px(px(16.))
                         .py(px(16.))
                         .gap(px(16.))
@@ -1667,7 +1892,70 @@ impl SettingsApp {
                                     "DNS SERVERS  (comma-separated, empty = system)"
                                 }))
                                 .child(Input::new(&dns_c)),
-                        ),
+                        )
+                        // Default DNS path and forged-answer ranges. Both
+                        // belong to the machine-wide DNS, so only the default
+                        // row edits them.
+                        .when(is_default, |el| {
+                            el.child(
+                                v_flex()
+                                    .gap(px(6.))
+                                    .child(field_label("RESOLVE DEFAULT DNS THROUGH"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(6.))
+                                            .children(dns_path_chips),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(colors::muted())
+                                            .child(dns_path_summary),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(colors::muted())
+                                            .child(
+                                                "Direct asks the resolvers over the system route. Choosing \
+                                                 an egress asks them through that egress's first available \
+                                                 target, using the egress's own DNS servers when it has \
+                                                 any, so a censored network's resolver list cannot answer \
+                                                 with a block page.",
+                                            ),
+                                    ),
+                            )
+                        })
+                        .when(is_default, |el| {
+                            el.child(
+                                v_flex()
+                                    .gap(px(6.))
+                                    .child(field_label("FAKE-IP RANGES  (CIDR, COMMA-SEPARATED)"))
+                                    .child(Input::new(&fake_ranges_c))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(6.))
+                                            .children(fake_range_chips),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(colors::muted())
+                                            .child(
+                                                "An answer whose A/AAAA records all fall inside one of \
+                                                 these ranges is treated as forged: Netkeep retries it \
+                                                 through the default DNS target or the first available \
+                                                 tunnel egress, and reports both in the activity log. \
+                                                 Leave empty to only get a hint when an answer looks \
+                                                 like a block page.",
+                                            ),
+                                    ),
+                            )
+                        }),
                 )
                 .on_ok(move |_, _, cx| do_save(cx))
         });

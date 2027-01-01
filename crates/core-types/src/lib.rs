@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 
 /// What an access rule decides. Routing is a separate list (`RouteRule`):
 /// routing never grants or denies access, and an access rule never picks an
@@ -554,6 +555,10 @@ pub enum EgressAlertKind {
     DnsFailed,
     /// A rule sent this lookup to an egress with no DNS servers configured.
     NoResolver,
+    /// The returned addresses all sit inside a configured fake-IP range: the
+    /// answer is a block page or a proxy's synthetic address, not the real
+    /// host. See [`Egress::fake_ip_ranges`].
+    FakeDns,
     /// A rule routed traffic to an egress whose targets exist but none of
     /// them is currently available (no interface up, no proxy enabled).
     NoAvailableTarget,
@@ -575,6 +580,7 @@ impl EgressAlertKind {
             EgressAlertKind::Unreachable => "proxy unreachable",
             EgressAlertKind::DnsFailed => "egress DNS failed",
             EgressAlertKind::NoResolver => "egress has no resolver",
+            EgressAlertKind::FakeDns => "fake DNS answer",
             EgressAlertKind::NoAvailableTarget => "egress has no available target",
             EgressAlertKind::RuleSetUnavailable => "rule set unavailable",
             EgressAlertKind::RouteEgressUnavailable => "route egress missing",
@@ -687,6 +693,154 @@ pub struct FlowEvent {
 }
 
 // ---------------------------------------------------------------------------
+// DNS answer ranges
+// ---------------------------------------------------------------------------
+
+/// An IPv4/IPv6 range in CIDR form, used to recognise forged DNS answers.
+///
+/// Block pages and proxy fake-IP pools answer with addresses from a fixed
+/// range (`10.10.34.0/24` on Iranian ISPs, `198.18.0.0/15` for Clash-style
+/// proxies). An answer is suspicious only when *every* address in it belongs
+/// to such a range, so a mixed answer with one real address is still used.
+///
+/// Parsing accepts a CIDR (`10.10.34.0/24`) or a bare address (`10.10.34.35`,
+/// meaning that single host). The ranges are user-configured: a private range
+/// is also a valid LAN, so nothing here decides on its own that an answer is
+/// fake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IpRange {
+    network: IpAddr,
+    prefix: u8,
+}
+
+impl IpRange {
+    /// The range as `network/prefix`, normalised to the network address.
+    pub fn network(&self) -> IpAddr {
+        self.network
+    }
+
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
+    /// Whether `addr` falls inside this range. A v4 address never matches a
+    /// v6 range or the other way round.
+    pub fn contains(&self, addr: IpAddr) -> bool {
+        match (self.network, addr) {
+            (IpAddr::V4(net), IpAddr::V4(addr)) => prefix_matches(
+                u128::from(u32::from(net)),
+                u128::from(u32::from(addr)),
+                self.prefix,
+                32,
+            ),
+            (IpAddr::V6(net), IpAddr::V6(addr)) => {
+                prefix_matches(u128::from(net), u128::from(addr), self.prefix, 128)
+            }
+            _ => false,
+        }
+    }
+
+    /// A narrow range around `addr` to suggest to the user when no fake-IP
+    /// range is configured: a /24 for IPv4 (block pages cluster in one /24) and
+    /// a /112 for IPv6 (the observed block-page answers
+    /// `2001:4188:2:600:10:10:34:34..36` differ only in the last group).
+    pub fn suggested_for(addr: IpAddr) -> Self {
+        match addr {
+            IpAddr::V4(_) => Self {
+                network: addr,
+                prefix: 24,
+            }
+            .masked(),
+            IpAddr::V6(_) => Self {
+                network: addr,
+                prefix: 112,
+            }
+            .masked(),
+        }
+    }
+
+    /// Normalise the network address: clear the host bits so two ranges with
+    /// the same meaning compare and print the same.
+    fn masked(self) -> Self {
+        let network = match self.network {
+            IpAddr::V4(v4) => {
+                let mask = v4_mask(self.prefix.min(32));
+                IpAddr::V4(std::net::Ipv4Addr::from(u32::from(v4) & mask))
+            }
+            IpAddr::V6(v6) => {
+                let mask = v6_mask(self.prefix.min(128));
+                IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & mask))
+            }
+        };
+        Self { network, ..self }
+    }
+}
+
+impl std::str::FromStr for IpRange {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err("empty address range".to_string());
+        }
+        let (addr_part, prefix_part) = match value.split_once('/') {
+            Some((addr, prefix)) => (addr, Some(prefix)),
+            None => (value, None),
+        };
+        let network: IpAddr = addr_part
+            .trim()
+            .parse()
+            .map_err(|_| format!("'{value}' is not an IP address or CIDR"))?;
+        let max_prefix = match network {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        let prefix = match prefix_part {
+            Some(p) => p
+                .trim()
+                .parse::<u8>()
+                .map_err(|_| format!("'{value}' has an invalid prefix length"))?,
+            None => max_prefix,
+        };
+        if prefix > max_prefix {
+            return Err(format!(
+                "'{value}' prefix /{prefix} is larger than /{max_prefix}"
+            ));
+        }
+        Ok(Self { network, prefix }.masked())
+    }
+}
+
+impl std::fmt::Display for IpRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.network, self.prefix)
+    }
+}
+
+fn prefix_matches(network: u128, addr: u128, prefix: u8, width: u8) -> bool {
+    let shift = width - prefix.min(width);
+    if shift == 128 {
+        return true;
+    }
+    (network >> shift) == (addr >> shift)
+}
+
+fn v4_mask(prefix: u8) -> u32 {
+    match prefix {
+        0 => 0,
+        p => u32::MAX << (32 - p),
+    }
+}
+
+fn v6_mask(prefix: u8) -> u128 {
+    match prefix {
+        0 => 0,
+        p => u128::MAX << (128 - p),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Egress — a named, color-coded exit point for routed traffic
 // ---------------------------------------------------------------------------
 
@@ -703,6 +857,34 @@ pub struct Egress {
     /// Resolver IPs to use for this egress (e.g. ["1.1.1.1", "8.8.8.8"]).
     /// Empty means use system-default DNS behavior.
     pub dns_servers: Vec<String>,
+    /// How to reach `dns_servers`. `None` keeps the historical behaviour:
+    /// through the egress's own first target, or — for the system-default
+    /// egress, which has no targets — directly over the system route.
+    ///
+    /// The field exists because a resolver can be reachable on a path the
+    /// egress itself does not route: the default DNS list of a censored
+    /// network must be asked through a tunnel, not over the ISP link.
+    #[serde(default)]
+    pub dns_target: Option<RouteTarget>,
+    /// Egress the default resolvers are asked through, by id.
+    ///
+    /// Unlike `dns_target`, this is not a snapshot: the concrete target is
+    /// resolved at query time from that egress's ordered target list (first
+    /// available target wins), and the egress's own `dns_servers` are used
+    /// when it has any. The user picks the path by name ("VPN"), so a tunnel
+    /// coming up or a proxy failing needs no settings edit.
+    ///
+    /// Read from the system-default egress only. `dns_egress_id` wins over
+    /// `dns_target` when both are set.
+    #[serde(default)]
+    pub dns_egress_id: Option<String>,
+    /// CIDR ranges whose addresses mark a DNS answer as forged (a block-page
+    /// or proxy fake-IP pool). Read from the system-default egress only: the
+    /// ranges describe the machine's DNS, not one egress's path. Kept here so
+    /// the default row — already the home of the default resolver list — is
+    /// edited and saved through one request.
+    #[serde(default)]
+    pub fake_ip_ranges: Vec<String>,
     pub is_system_default: bool,
     /// Whether the underlying interface is currently up and usable.
     /// Unavailable egresses should still be shown (greyed out) so the user
@@ -748,7 +930,9 @@ pub struct ProxyConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{RouteRule, RouteTarget, RuleAction, RuleDuration, TargetState};
+    use super::{IpRange, RouteRule, RouteTarget, RuleAction, RuleDuration, TargetState};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::str::FromStr;
 
     #[test]
     fn rule_action_wire_form_has_no_route() {
@@ -776,6 +960,67 @@ mod tests {
         assert_eq!(rule.duration, RuleDuration::UntilRestart);
         assert_eq!(rule.priority, 1.0);
         assert_eq!(rule.egress_id, "eg-vpn");
+    }
+
+    #[test]
+    fn cidr_range_accepts_members_and_rejects_neighbours() {
+        let range = IpRange::from_str("10.10.34.0/24").unwrap();
+        assert!(range.contains("10.10.34.35".parse().unwrap()));
+        assert!(range.contains("10.10.34.0".parse().unwrap()));
+        assert!(range.contains("10.10.34.255".parse().unwrap()));
+        assert!(!range.contains("10.10.35.1".parse().unwrap()));
+        assert!(!range.contains("142.251.145.6".parse().unwrap()));
+    }
+
+    #[test]
+    fn cidr_network_is_masked_and_printed_normalised() {
+        let range = IpRange::from_str("10.10.34.35/24").unwrap();
+        assert_eq!(range.network(), IpAddr::V4(Ipv4Addr::new(10, 10, 34, 0)));
+        assert_eq!(range.to_string(), "10.10.34.0/24");
+        // Two spellings of the same range are the same range.
+        assert_eq!(range, IpRange::from_str("10.10.34.7/24").unwrap());
+    }
+
+    #[test]
+    fn bare_address_is_a_single_host() {
+        let range = IpRange::from_str("0.0.0.0").unwrap();
+        assert!(range.contains("0.0.0.0".parse().unwrap()));
+        assert!(!range.contains("0.0.0.1".parse().unwrap()));
+        assert_eq!(range.prefix(), 32);
+    }
+
+    #[test]
+    fn ipv6_block_page_range_matches_its_hosts_only() {
+        let range = IpRange::from_str("2001:4188:2:600:10:10:34::/112").unwrap();
+        assert!(range.contains("2001:4188:2:600:10:10:34:34".parse().unwrap()));
+        assert!(range.contains("2001:4188:2:600:10:10:34:36".parse().unwrap()));
+        assert!(!range.contains("2001:4188:2:600:10:10:35:34".parse().unwrap()));
+        // A v4 address never matches a v6 range.
+        assert!(!range.contains("10.10.34.35".parse().unwrap()));
+    }
+
+    #[test]
+    fn invalid_ranges_are_rejected() {
+        assert!(IpRange::from_str("").is_err());
+        assert!(IpRange::from_str("not-an-ip").is_err());
+        assert!(IpRange::from_str("10.10.34.0/33").is_err());
+        assert!(IpRange::from_str("10.10.34.0/x").is_err());
+        assert!(IpRange::from_str("2001:db8::/129").is_err());
+    }
+
+    #[test]
+    fn suggestion_widens_a_block_page_address_to_its_block() {
+        assert_eq!(
+            IpRange::suggested_for(IpAddr::V4(Ipv4Addr::new(10, 10, 34, 35))).to_string(),
+            "10.10.34.0/24"
+        );
+        assert_eq!(
+            IpRange::suggested_for(IpAddr::V6(
+                "2001:4188:2:600:10:10:34:35".parse::<Ipv6Addr>().unwrap()
+            ))
+            .to_string(),
+            "2001:4188:2:600:10:10:34:0/112"
+        );
     }
 
     #[test]
