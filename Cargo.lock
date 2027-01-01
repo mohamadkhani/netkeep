@@ -1283,7 +1283,9 @@ dependencies = [
  "metrics",
  "policy-engine",
  "proxy-client",
+ "rule-set",
  "state-store",
+ "tempfile",
  "tokio",
 ]
 
@@ -5476,6 +5478,7 @@ version = "0.1.0"
 dependencies = [
  "core-types",
  "metrics",
+ "rule-set",
 ]
 
 [[package]]
@@ -6175,6 +6178,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1964b10c76125c36f8afe190065a4bf9a87bf324842c05701330bba9f1cacbb"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "rule-set"
+version = "0.1.0"
+dependencies = [
+ "core-types",
+ "regex",
+ "serde",
+ "sha2",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

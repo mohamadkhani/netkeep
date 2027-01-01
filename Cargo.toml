@@ -2,6 +2,7 @@
 members = [
   "crates/core-types",
   "crates/policy-engine",
+  "crates/rule-set",
   "crates/decision-engine",
   "crates/flow-classifier",
   "crates/state-store",
