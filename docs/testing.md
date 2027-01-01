@@ -191,7 +191,8 @@ only `IpRanges`/`Domains` lookups run.
 - `allow_plus_matching_route_rule_routes`, `allow_with_no_route_rule_uses_the_default_exit`, `deny_never_consults_routing_rules`, `ask_never_consults_routing_and_does_not_defer_to_route`, `missing_route_egress_egress_fails_closed`, `route_egress_with_all_targets_down_fails_closed` — `FlowRegistrar::register` entry point.
 - `routing_rule_change_bumps_the_routing_revision`, `routing_revision_change_resolves_next_syn_again`, `failed_exit_drops_are_not_cached` — cache invalidation and drop counters.
 - `dns_egress_uses_routing_list_and_only_domain_sets_match`, `domain_set_route_rule_steers_dns_and_ip_set_cannot` — DNS egress resolver.
-- `explain_matches_register_for_access_routing_and_egress`, `policy_line_names_route_rule_and_egress` — explainability.
+- `explain_matches_register_for_access_routing_and_egress`, `explain_ask_previews_routing_and_lists_checked_rules`, `explain_action_reports_each_rule_in_order_and_marks_the_winner`, `explain_route_skips_missing_set_and_marks_the_winner`, `policy_line_names_route_rule_and_egress` — explainability.
+- `summary_reads_rules_then_default_exit`, `summary_caps_long_rule_lists`, `missing_set_is_reported_on_the_row`, `build_explain_flow` tests (`ip_destination_becomes_ip_flow_with_no_domain`, `domain_destination_is_in_band_sni`, `empty_app_is_unresolved_process`) — Settings Routing tab and Explain view helpers.
 - `legacy_add_rule_with_route_translates_to_allow_plus_route_rule`, `route_rule_requests_validate_and_round_trip` — control-api wire compatibility.
 - `build_dest_matcher_returns_rule_set_for_a_set_chip`, `is_too_broad_blocks_processless_whole_set_allow` — decision dialog purity.
 - e2e (`#[ignore]`, needs a live daemon): `allow_plus_route_rule_steers_traffic`, `route_rule_alone_never_allows`.
