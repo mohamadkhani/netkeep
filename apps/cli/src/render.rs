@@ -305,6 +305,7 @@ fn ps_egress(egresses: &[Egress]) -> Result<String, String> {
                 egress.name.clone(),
                 targets,
                 egress.dns_servers.join(","),
+                egress_dns_via(egress, egresses),
                 if egress.is_system_default {
                     "yes"
                 } else {
@@ -322,6 +323,7 @@ fn ps_egress(egresses: &[Egress]) -> Result<String, String> {
             "name",
             "targets",
             "dns_servers",
+            "dns_via",
             "system_default",
             "available",
             "color",
@@ -648,13 +650,34 @@ fn render_flows_table(flows: &[FlowEvent]) -> Result<String, String> {
     Ok(table.to_string())
 }
 
+/// How an egress reaches its DNS servers: the egress it is asked through
+/// (resolved at query time), its explicit `dns_target`, the direct system path
+/// for the default route, or nothing when no resolver is configured.
+fn egress_dns_via(egress: &Egress, all: &[Egress]) -> String {
+    if let Some(id) = egress.dns_egress_id.as_deref() {
+        let name = all
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.name.as_str())
+            .unwrap_or(id);
+        return format!("egress {name}");
+    }
+    match &egress.dns_target {
+        Some(RouteTarget::Tun(v)) => format!("tun: {v}"),
+        Some(RouteTarget::Device(v)) => format!("dev: {v}"),
+        Some(RouteTarget::Proxy(v)) => format!("proxy: {v}"),
+        None if egress.is_system_default => "direct".to_string(),
+        None => String::new(),
+    }
+}
+
 fn render_egress_flat(egresses: &[Egress]) -> Result<String, String> {
     if egresses.is_empty() {
         return Ok("no egresses".to_string());
     }
     let mut out = String::new();
     out.push_str(&flat_header(
-        "id  name   targets   dns_servers   system_default   available   color",
+        "id  name   targets   dns_servers   dns_via   system_default   available   color",
     ));
     for e in egresses {
         let targets: String = e
@@ -669,11 +692,12 @@ fn render_egress_flat(egresses: &[Egress]) -> Result<String, String> {
             .join(",");
         let dns: String = e.dns_servers.join(",");
         out.push_str(&format!(
-            "{}  {}  {}  {}  {}  {}  {}\n",
+            "{}  {}  {}  {}  {}  {}  {}  {}\n",
             e.id,
             e.name,
             targets,
             dns,
+            egress_dns_via(e, egresses),
             if e.is_system_default { "yes" } else { "no" },
             if e.is_available { "yes" } else { "no" },
             e.color,
@@ -692,6 +716,7 @@ fn render_egress_table(egresses: &[Egress]) -> Result<String, String> {
         "name",
         "targets",
         "dns_servers",
+        "dns_via",
         "system_default",
         "available",
         "color",
@@ -712,6 +737,7 @@ fn render_egress_table(egresses: &[Egress]) -> Result<String, String> {
             e.name.as_str(),
             targets.join(", ").as_str(),
             dns.join(", ").as_str(),
+            egress_dns_via(e, egresses).as_str(),
             if e.is_system_default { "yes" } else { "no" },
             if e.is_available { "yes" } else { "no" },
             e.color.as_str(),
@@ -723,7 +749,7 @@ fn render_egress_table(egresses: &[Egress]) -> Result<String, String> {
         paint_status(
             &mut table,
             row,
-            4,
+            5,
             if egress.is_system_default {
                 "yes"
             } else {
@@ -733,7 +759,7 @@ fn render_egress_table(egresses: &[Egress]) -> Result<String, String> {
         paint_status(
             &mut table,
             row,
-            5,
+            6,
             if egress.is_available { "yes" } else { "no" },
         );
     }

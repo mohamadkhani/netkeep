@@ -536,6 +536,21 @@ pub enum EgressAction {
         /// DNS servers to use for this egress (comma-separated), or `system`.
         #[arg(long, default_value = "system")]
         dns: String,
+        /// How to reach those DNS servers: `proxy:<id>`, `tun:<name>` or
+        /// `dev:<name>`. Empty keeps the historical path: through the
+        /// egress's own first target, or directly for `--default`.
+        #[arg(long, default_value = "")]
+        dns_target: String,
+        /// CIDR ranges that mark a DNS answer as forged (comma-separated),
+        /// e.g. `10.10.34.0/24,198.18.0.0/15`. Only read from the
+        /// system-default egress.
+        #[arg(long, default_value = "")]
+        fake_ip_ranges: String,
+        /// Egress id the default DNS is asked through, e.g. `eg-vpn`. The
+        /// egress's first available target and own DNS servers are used at
+        /// query time, so the choice survives a target change.
+        #[arg(long, default_value = "")]
+        dns_egress: String,
     },
 
     /// Delete an egress by ID.

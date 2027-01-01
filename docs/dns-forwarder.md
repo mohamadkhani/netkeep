@@ -17,7 +17,11 @@ A DNS forwarder on `127.0.0.1:53` intercepts all DNS queries from the system, id
 If no rule matches, the query goes to the configured default DNS; when no
 default is configured, it is forwarded to the system default DNS. A matched
 egress with no `dns_servers` uses the same default before falling back to the
-system resolver.
+system resolver. The default resolver list can be reached over the direct system
+route or through a chosen target, and an answer whose addresses all sit in a
+configured fake-IP range is treated as forged and retried off the local
+resolver — both described under [Default DNS](#default-dns) and
+[Forged-answer detection](#forged-answer-detection-fake-ips).
 
 ## Components
 
@@ -64,9 +68,14 @@ fn lookup(&self, src_ip: Ipv4Addr, src_port: u16) -> Option<DnsQueryInfo>
      - Proxy   → SOCKS5 CONNECT to dns_server:53, send raw query, relay response
      - Tun     → UDP socket with SO_MARK, hickory-resolver to egress DNS servers
      - Device  → UDP socket with SO_BINDTODEVICE, hickory-resolver to egress DNS servers
-5. No match  → resolve through the configured default DNS; if none is set, forward the raw query to system default DNS (read from /etc/resolv.conf before we overwrite it)
-6. sendto()  → response back to app
-7. Populate SniDnsCache: ip → domain (helps transparent proxy use hostnames for SOCKS CONNECT)
+5. No match  → resolve through the configured default DNS (direct, or through
+               its `dns_target`); if none is set, forward the raw query to system
+               default DNS (read from /etc/resolv.conf before we overwrite it)
+6. Forged-answer guard → when every answer address is inside a configured
+               fake-IP range, retry off the local resolver (unmatched queries
+               only) and report both answers; see below
+7. sendto()  → response back to app
+8. Populate SniDnsCache: ip → domain (helps transparent proxy use hostnames for SOCKS CONNECT)
 ```
 
 ### Interception off: answer only
@@ -119,30 +128,176 @@ path. The decision is recorded in
 ### Default DNS
 
 The system-default egress (`eg-default`, the "Default Route" row in Settings →
-Egress) carries an optional `dns_servers` list. That list is the machine-wide
-default resolver; it is stored in the same `egress_dns_servers` table as every
-other egress and can be edited from the egress form (the form hides the output
-picker for this row because the default route has no output).
+Egress) carries the machine-wide default resolver: its `dns_servers` list, plus
+two fields that only this row uses:
+
+| Field | Stored as | Meaning |
+|---|---|---|
+| `dns_servers` | `egress_dns_servers` | Resolvers for a query with no matching rule, or a matched egress without resolvers of its own |
+| `dns_egress_id` | `egresses.dns_egress_id` | Egress the resolvers are asked through. Its first available target and its own `dns_servers` are resolved at query time; wins over `dns_target` |
+| `dns_target` | `egresses.dns_target_kind/-_value` | A raw target pinned outside the form (CLI). Used only when no egress is chosen |
+| `fake_ip_ranges` | `egress_fake_ip_ranges` | Ranges whose answers count as forged (see [Forged-answer detection](#forged-answer-detection-fake-ips)) |
+
+All four travel in one `UpsertEgress` request, so the Settings dialog saves the
+default row atomically and the daemon updates the forwarder's shared cell only
+after the write is accepted. `dns_egress_id` must name an existing egress other
+than the default row; deleting that egress clears the reference
+(`EgressRepository::clear_dns_egress_reference`) so no row keeps pointing at a
+path that is gone.
+
+**Why an egress and not a target.** A stored target is a snapshot: the proxy it
+names can be deleted, or the tunnel's first choice can move to another target,
+and the default DNS would keep using a path the user can no longer see. The
+egress reference is resolved per query with the same "first available target"
+rule the enforcer uses, so changing a tunnel needs no settings edit. When the
+egress has no `dns_servers` of its own, the default list above is used; when it
+has no target up, the forwarder reports
+`EgressAlertKind::NoAvailableTarget` with target `egress:<id>` and falls back to
+the pinned target or the system path instead of failing every lookup.
 
 Precedence:
 
-1. A matched egress with `dns_servers` → those servers.
+1. A matched egress with `dns_servers` → those servers, through the egress's own
+   target (or its `dns_target` when set).
 2. A matched egress with no `dns_servers`, or no matching rule → the default
-   DNS list.
+   DNS list, through `dns_egress_id`'s current target when chosen, else
+   `dns_target`, else directly.
 3. No default configured → system DNS.
 
-The default is sent as plain UDP (with the daemon bypass mark), not through a
-proxy. To keep a domain on a proxy path, configure resolvers on that egress or
-add a `Route` rule; the default is the fallback for everything else. A failing
-default is logged, emits an `EgressAlertKind::DnsFailed` alert with target
-`default-dns`, and falls back to system DNS so a temporarily unreachable
-default does not leave the machine unresolvable.
+**Why the default needs a path.** A resolver list is only as honest as the
+network it is asked over. `1.1.1.1` queried directly on a censored link returns
+the ISP's block page; the same query through a tunnel returns the real address.
+The path is chosen as an **egress** ("VPN"), and the form prints what that
+resolves to right now:
+
+```
+RESOLVE DEFAULT DNS THROUGH   [ Direct (system path) ] [ VPN ] [ Wifi ]
+VPN → proxy: Wireproxy → 1.1.1.1
+```
+
+With a failing path the default still falls back to system DNS — the default is
+a preference, not a rule-pinned egress — and the failure is reported as
+`EgressAlertKind::DnsFailed` with target `default-dns`. The Egress table prints
+`1.1.1.1 via egress VPN`.
 
 CLI:
 
 ```bash
+# Default DNS through an egress, with the fake-IP range of the local ISP.
+netkeep-cli egress upsert --id eg-default "Default Route" --default \
+  --dns 1.1.1.1 --dns-egress eg-vpn --fake-ip-ranges 10.10.34.0/24
+
+# A raw target is still accepted for a path with no egress row.
+netkeep-cli egress upsert --id eg-default "Default Route" --default \
+  --dns 1.1.1.1 --dns-target proxy:px-vpn
+
+# Back to the direct path.
 netkeep-cli egress upsert --id eg-default "Default Route" --default --dns 1.1.1.1
 ```
+
+### Forged-answer detection (fake IPs)
+
+A censored or hijacked resolver does not fail; it answers with an address from a
+fixed block (a block page or a proxy's synthetic pool). The app then connects to
+a server that never speaks the protocol, and the failure looks like "the domain
+does not work" rather than "DNS lied". Netkeep detects that shape and, for a
+query no rule pins, retries it on a path the local network does not poison.
+
+```mermaid
+flowchart TD
+    Q["App asks for a domain"] --> R{"Matched rule?"}
+    R -->|yes| E["Resolve via the egress's resolvers"]
+    R -->|no| D["Resolve via the default DNS<br/>(direct or via dns_target)"]
+    D --> F{"Every A/AAAA record inside<br/>a configured fake-IP range?"}
+    E --> F
+    F -->|no| OK["Answer the app and cache the IP→domain binding"]
+    F -->|yes| P{"Rule-pinned egress?"}
+    P -->|yes| W["Report in the activity log<br/>keep the answer (the rule owns the path)"]
+    P -->|no| T{"Retry path available?"}
+    T -->|"default dns_target not used yet"| G["Ask the same resolvers through dns_target"]
+    T -->|"otherwise"| H["Ask the first available proxy/tun egress<br/>that has its own resolvers"]
+    G --> V{"Clean answer?"}
+    H --> V
+    V -->|yes| OK2["Replace the answer<br/>report source and recovery"]
+    V -->|no| W2["Keep the original answer<br/>report the failed retry"]
+```
+
+```mermaid
+sequenceDiagram
+    participant App
+    participant Fwd as DNS forwarder
+    participant ISP as Default DNS (ISP link)
+    participant VPN as Tunnel egress DNS
+    App->>Fwd: A? i.ytimg.com
+    Fwd->>ISP: same query (direct)
+    ISP-->>Fwd: 10.10.34.35 — every address in 10.10.34.0/24
+    Note over Fwd: forged, and no rule pins this query
+    Fwd->>VPN: same query through proxy/tun
+    VPN-->>Fwd: 142.251.145.6
+    Note over Fwd: cache IP→domain<br/>activity log: fake + recovered
+    Fwd-->>App: 142.251.145.6
+```
+
+Rules, in order:
+
+1. **"Every address", not "any".** An answer is forged only when all its A/AAAA
+   records lie inside a configured range. A mixed answer keeps its real address
+   and is used unchanged.
+2. **Ranges are opt-in.** Nothing is enabled out of the box: a private range is
+   also a real LAN, and `198.18.0.0/15` is used by some virtual networks. The
+   Settings form offers research-backed presets as one-click chips:
+
+   | Preset | CIDR | Where it comes from |
+   |---|---|---|
+   | Iran block page | `10.10.34.0/24` | The `10.10.34.34/35/36` answers reported by OONI-style measurements and network-research write-ups |
+   | Proxy fake-IP | `198.18.0.0/15` | The benchmark range Clash/Mihomo and sing-box hand out as fake-IP by default |
+   | Sinkhole | `0.0.0.0/32`, `127.0.0.1/32` | Forged/sinkhole answers used instead of a block page |
+
+   IPv6 is accepted too (`2001:4188:2:600:10:10:34:0/112` is the observed
+   block-page answer family). One range per entry, comma-separated.
+3. **Retry only where the query may go.** An unmatched query may leave the local
+   resolver, so it is retried: first through the configured default `dns_target`
+   when the direct path answered, otherwise through an egress that has its own
+   resolvers and an available target (proxy preferred over tun, tun over a
+   second NIC — a second physical NIC is the same poisoned resolver upstream).
+   A rule-pinned query is reported and kept exactly as the rule asked: retrying
+   it elsewhere would send the domain past the rule.
+4. **Never worse than today.** When the retry fails or is forged too, the
+   original answer is returned. A visible block page beats a DNS outage, and the
+   activity row says which retry failed. A failed retry is not repeated for 30 s
+   (`FORGED_RETRY_BACKOFF`), so one page load cannot queue every lookup on a
+   dead tunnel; the first failure is already the one in the log.
+
+**Two-stage behaviour when no range is configured.** Rather than guess, the
+forwarder logs a hint — once per domain — and emits one `EgressAlertKind::FakeDns`
+row when an answer looks like a block page: every address in a range where a
+*public* dotted name cannot legitimately land (`0.0.0.0/8`, `127.0.0.0/8`,
+`100.64.0.0/10`, `198.18.0.0/15`, `10.10.34.0/24`), and the name is not a local
+one (no dot, or `.local`, `.lan`, `.home`, `.internal`, …). The row names the
+range to add:
+
+```
+i.ytimg.com → 10.10.34.35 from the system resolver looks like a block page, not
+the real host. No fake-IP range is configured; if your provider answers blocked
+domains with this range, add 10.10.34.0/24 in Settings → Egress → Default Route
+(Fake-IP ranges) and Netkeep will retry through a tunnel.
+```
+
+With a range configured, the same alert kind reports the recovery:
+
+```
+i.ytimg.com → 10.10.34.35 from the default DNS (fake range); retried via
+eg-vpn → 142.251.145.6
+```
+
+Both lines appear in the journal and in the GUI activity log (the
+`PushNotification::EgressAlert` path). The control service aggregates them per
+`(kind, target)` with an emit interval, so a name resolved in a loop cannot bury
+other rows; the hint set is bounded the same way in the forwarder
+(`HINT_CACHE_MAX`).
+
+The precedence and the guard apply whether interception is on or off: a forged
+answer is a DNS problem, not a policy problem.
 
 ### 3. Daemon Integration
 
@@ -291,7 +446,6 @@ This is standard DNS client behavior — UDP is unreliable, and resending is the
 
 - TCP DNS (length-prefixed) for DNS-over-TCP clients
 - Response caching in the forwarder to reduce upstream round-trips
-- GPUI settings to configure DNS servers per egress (currently DB-only)
 - Auto-configure `/etc/resolv.conf` or NetworkManager on start
 - IPv6 DNS forwarder: add debug log for dropped queries (eBPF probe filters `AF_INET` only)
 - eBPF BTF: runtime validation of hardcoded `struct sock_common` offsets

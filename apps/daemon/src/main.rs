@@ -13,8 +13,8 @@ mod proxy_routes;
 mod target_health;
 
 use dns_tracker::forwarder::{
-    DefaultDns, DnsForwarder, DnsForwarderConfig, EgressResolver, FwmarkResolver,
-    InterceptionState, SystemDns,
+    DefaultDns, DnsDefaults, DnsForwarder, DnsForwarderConfig, EgressDns, EgressDnsResolver,
+    EgressResolver, FallbackDns, FallbackResolver, FwmarkResolver, InterceptionState, SystemDns,
 };
 use dns_tracker::{DnsTracker, DnsTrackerSlot, SockTracker};
 
@@ -45,6 +45,40 @@ const DEFAULT_PENDING_LIMIT: usize = 100;
 const ROUTED_CONNECT_TIMEOUT_SECS: u64 = 8;
 const DEVICE_ROUTE_FALLBACK_ENV: &str = "NETKEEP_DEVICE_ROUTE_FALLBACK";
 const ROUTE_MARK_BASE_ENV: &str = "NETKEEP_ROUTE_MARK_BASE";
+
+/// The daemon's shared control service handle.
+type DaemonService = Arc<Mutex<ControlService<SqliteRuleRepository>>>;
+
+/// A snapshot of the stored egresses with the daemon's computed per-target
+/// state — the same view `ListEgresses` returns to the GUI and CLI.
+fn egress_snapshot(service: &DaemonService) -> Vec<Egress> {
+    let Ok(mut svc) = service.lock() else {
+        return Vec::new();
+    };
+    match svc.handle(ControlRequest::ListEgresses) {
+        ControlResponse::EgressList(rows) => rows,
+        _ => Vec::new(),
+    }
+}
+
+/// First usable target of an egress, in the user's chosen order. This is the
+/// same rule the enforcer uses for routed traffic.
+fn first_available_target(egress: &Egress) -> Option<RouteTarget> {
+    egress
+        .targets
+        .iter()
+        .zip(egress.target_states.iter())
+        .find(|(_, state)| state.is_available())
+        .map(|(target, _)| target.clone())
+}
+
+/// The machine-wide DNS settings as the forwarder should currently see them.
+fn current_default_dns(service: &DaemonService) -> DnsDefaults {
+    let default = egress_snapshot(service)
+        .into_iter()
+        .find(|egress| egress.is_system_default);
+    DnsDefaults::from_egress(default.as_ref())
+}
 
 struct RoutePolicyState {
     next_mark: u32,
@@ -771,6 +805,9 @@ fn seed_initial_egresses(repo: &mut SqliteRuleRepository) {
                 color: "#3b82f6".to_string(),
                 targets: vec![RouteTarget::Device(iface)],
                 dns_servers: vec![],
+                dns_target: None,
+                dns_egress_id: None,
+                fake_ip_ranges: Vec::new(),
                 is_system_default: false,
                 is_available: true,
                 target_states: Vec::new(),
@@ -791,6 +828,9 @@ fn seed_initial_egresses(repo: &mut SqliteRuleRepository) {
                 color: "#8b5cf6".to_string(),
                 targets: vec![RouteTarget::Tun(iface)],
                 dns_servers: vec![],
+                dns_target: None,
+                dns_egress_id: None,
+                fake_ip_ranges: Vec::new(),
                 is_system_default: false,
                 is_available: true,
                 target_states: Vec::new(),
@@ -1036,14 +1076,19 @@ fn handle_client(
         serde_json::from_str(line.trim_end()).map_err(|e| e.to_string())?;
 
     let is_subscribe = matches!(request, ControlRequest::SubscribeToPending);
+    let deleted_egress = match &request {
+        ControlRequest::DeleteEgress { id } => Some(id.clone()),
+        _ => None,
+    };
     // The system-default egress is where the settings UI stores the fallback
-    // DNS. Pick the new list out before the request is consumed, and apply it
-    // to the shared forwarder cell only after the service accepts the write.
+    // DNS. Pick the new settings out before the request is consumed, and apply
+    // them to the shared forwarder cell only after the service accepts the
+    // write.
     let default_dns_update = match &request {
         ControlRequest::UpsertEgress(egress)
             if egress.is_system_default || egress.id == "eg-default" =>
         {
-            Some(egress.dns_servers.clone())
+            Some(DnsDefaults::from_egress(Some(egress)))
         }
         _ => None,
     };
@@ -1110,9 +1155,18 @@ fn handle_client(
     };
 
     if matches!(&response, ControlResponse::Ok) {
-        if let Some(servers) = default_dns_update {
+        if let Some(defaults) = default_dns_update {
             if let Ok(mut current) = runtime.default_dns.lock() {
-                *current = servers;
+                *current = defaults;
+            }
+        }
+        // The service clears a deleted egress from every default-DNS
+        // reference; the shared forwarder cell must follow, or the daemon
+        // keeps asking a path that no longer exists.
+        if deleted_egress.is_some() {
+            let defaults = current_default_dns(service);
+            if let Ok(mut current) = runtime.default_dns.lock() {
+                *current = defaults;
             }
         }
     }
@@ -1231,6 +1285,9 @@ fn main() {
             color: "#6b7280".to_string(),
             targets: vec![],
             dns_servers: vec![],
+            dns_target: None,
+            dns_egress_id: None,
+            fake_ip_ranges: Vec::new(),
             is_system_default: true,
             is_available: true,
             target_states: Vec::new(),
@@ -1254,14 +1311,13 @@ fn main() {
     // Bug 5: restore pending decisions that haven't expired.
     let live_pending = repo.list_live_pending(startup_now);
 
-    // The system-default egress carries the user-configured fallback DNS.
-    // Read it before the repository moves into the service; the forwarder
-    // shares the cell so a settings change applies without a restart.
-    let default_dns: DefaultDns = Arc::new(Mutex::new(
-        repo.get_default_egress()
-            .map(|egress| egress.dns_servers)
-            .unwrap_or_default(),
-    ));
+    // The system-default egress carries the user-configured fallback DNS,
+    // how to reach it, and the machine's fake-IP ranges. Read it before the
+    // repository moves into the service; the forwarder shares the cell so a
+    // settings change applies without a restart.
+    let default_dns: DefaultDns = Arc::new(Mutex::new(DnsDefaults::from_egress(
+        repo.get_default_egress().as_ref(),
+    )));
 
     let decision_engine = DecisionEngine::new(
         DEFAULT_PENDING_LIMIT,
@@ -1478,8 +1534,13 @@ fn main() {
                     // Resolve egress → target and DNS servers.
                     let repo = state_store::SqliteRuleRepository::open(&db_for_dns).ok()?;
                     let egress = repo.get_egress(&egress_id)?;
-                    // Pick first target.
-                    let target = egress.targets.into_iter().next()?;
+                    // An explicit DNS target wins over the egress's own first
+                    // target: it is the user's statement about how to reach
+                    // those resolvers.
+                    let target = egress
+                        .dns_target
+                        .clone()
+                        .or_else(|| egress.targets.into_iter().next())?;
                     Some((target, egress.dns_servers))
                 }
                 _ => None,
@@ -1490,12 +1551,72 @@ fn main() {
         let fwmark_resolver: FwmarkResolver =
             Arc::new(|target: &RouteTarget| ensure_route_mark(target).ok());
 
+        // The egress the default DNS is asked through, resolved to its
+        // current first available target. Storing the egress id instead of a
+        // target keeps the choice valid when a tunnel comes up or a proxy is
+        // replaced.
+        let egress_dns: EgressDnsResolver = {
+            let service_for_egress_dns = Arc::clone(&service);
+            Arc::new(move |egress_id: &str| {
+                let egress = egress_snapshot(&service_for_egress_dns)
+                    .into_iter()
+                    .find(|egress| egress.id == egress_id && !egress.is_system_default)?;
+                let target = first_available_target(&egress)?;
+                Some(EgressDns {
+                    label: egress.name,
+                    target,
+                    servers: egress.dns_servers,
+                })
+            })
+        };
+
+        // Retry path for a forged answer: the first available egress that
+        // leaves the local network. Proxy first, then tun, then a device —
+        // a second physical NIC is the same poisoned resolver upstream. The
+        // target that produced the forged answer is excluded.
+        let fallback_dns: FallbackDns = {
+            let service_for_fallback = Arc::clone(&service);
+            Arc::new(move |exclude: Option<&RouteTarget>| {
+                egress_snapshot(&service_for_fallback)
+                    .into_iter()
+                    .filter(|egress| !egress.is_system_default && !egress.dns_servers.is_empty())
+                    .filter_map(|egress| {
+                        let target = first_available_target(&egress)?;
+                        if exclude == Some(&target) {
+                            return None;
+                        }
+                        let priority = match target {
+                            RouteTarget::Proxy(_) => 0u8,
+                            RouteTarget::Tun(_) => 1,
+                            RouteTarget::Device(_) => 2,
+                        };
+                        let label = if egress.name.trim().is_empty() {
+                            egress.id
+                        } else {
+                            egress.name
+                        };
+                        Some((
+                            priority,
+                            FallbackResolver {
+                                label,
+                                target,
+                                servers: egress.dns_servers,
+                            },
+                        ))
+                    })
+                    .min_by_key(|(priority, _)| *priority)
+                    .map(|(_, resolver)| resolver)
+            })
+        };
+
         match DnsForwarder::bind(DnsForwarderConfig {
             tracker: dns_tracker_slot,
             egress_resolver,
             fwmark_resolver,
             system_dns,
             default_dns: default_dns.clone(),
+            fallback_dns: Some(fallback_dns),
+            egress_dns: Some(egress_dns),
             dns_cache: dns_cache.clone(),
             daemon_mark: enforcer::DAEMON_BYPASS_MARK,
             alerts: Some(Arc::clone(&alert_sink)),
